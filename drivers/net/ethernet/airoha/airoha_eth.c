@@ -3560,9 +3560,9 @@ static void airoha_disable_qos_for_gdm34(struct net_device *netdev)
 
 	clear_bit(AIROHA_DEV_F_WAN, &dev->flags);
 	airoha_dev_set_qdma(dev);
+	airoha_dev_set_xmit_frame_size(netdev);
 
 	airoha_set_macaddr(dev, netdev->dev_addr);
-	airoha_ppe_set_xmit_frame_size(dev);
 
 	if (netif_running(netdev))
 		airoha_set_gdm_port_fwd_cfg(dev->eth,

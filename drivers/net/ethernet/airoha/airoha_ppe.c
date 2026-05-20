@@ -105,14 +105,21 @@ void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
 {
 	struct airoha_gdm_port *port = dev->port;
 	struct airoha_eth *eth = dev->eth;
+	struct airoha_qdma *qdma;
 	int i, ppe_id, index;
 	u32 len = 0;
 
+	qdma = airoha_qdma_deref(dev);
 	for (i = 0; i < ARRAY_SIZE(port->devs); i++) {
 		struct airoha_gdm_dev *d = port->devs[i];
 		struct net_device *netdev;
+		struct airoha_qdma *q;
 
 		if (!d)
+			continue;
+
+		q = airoha_qdma_deref(d);
+		if (q != qdma)
 			continue;
 
 		netdev = netdev_from_priv(d);
