@@ -31,6 +31,13 @@
 
 #include "../pci.h"
 
+/* SCU */
+#define SCU_PCIC			0x88
+#define SCU_PCIC_PERSTOUT1		BIT(26)
+
+#define SCU_RSTCTRL1			0x834
+#define SCU_RSTCTRL1_PCIE1		BIT(27)
+
 /* PCIe shared registers */
 #define PCIE_SYS_CFG		0x00
 #define PCIE_INT_ENABLE		0x0c
@@ -234,6 +241,8 @@ struct mtk_pcie {
 
 	struct list_head ports;
 	const struct mtk_pcie_soc *soc;
+
+	struct regmap *scu;
 };
 
 static void mtk_pcie_subsys_powerdown(struct mtk_pcie *pcie)
@@ -679,6 +688,22 @@ static int mtk_pcie_startup_port_v2(struct mtk_pcie_port *port)
 	const struct mtk_pcie_soc *soc = port->pcie->soc;
 	u32 val;
 	int err;
+
+	if (device_is_compatible(pcie->dev, "airoha,an7583-pcie")) {
+		pcie->scu = syscon_regmap_lookup_by_phandle_optional(pcie->dev->of_node,
+								"airoha,scu");
+		if (!IS_ERR_OR_NULL(pcie->scu)) {
+			regmap_set_bits(pcie->scu, SCU_RSTCTRL1, SCU_RSTCTRL1_PCIE1);
+
+			regmap_clear_bits(pcie->scu, SCU_PCIC, SCU_PCIC_PERSTOUT1);
+
+			msleep(100);
+
+			regmap_set_bits(pcie->scu, SCU_PCIC, SCU_PCIC_PERSTOUT1);
+
+			regmap_clear_bits(pcie->scu, SCU_RSTCTRL1, SCU_RSTCTRL1_PCIE1);
+		}
+	}
 
 	entry = resource_list_first_type(&host->windows, IORESOURCE_MEM);
 	if (entry)
