@@ -246,6 +246,41 @@ int airoha_eth_set_xpon_datapath(struct net_device *netdev,
 }
 EXPORT_SYMBOL_GPL(airoha_eth_set_xpon_datapath);
 
+int airoha_eth_register_xpon_oam(struct net_device *netdev,
+				 struct airoha_xpon_oam_handler *handler)
+{
+	struct airoha_gdm_dev *dev;
+	int ret;
+
+	if (!handler || !handler->rx)
+		return -EINVAL;
+
+	ret = airoha_eth_get_xpon_gdm2(netdev, &dev);
+	if (ret)
+		return ret;
+	if (rcu_access_pointer(dev->xpon_oam))
+		return -EBUSY;
+
+	rcu_assign_pointer(dev->xpon_oam, handler);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(airoha_eth_register_xpon_oam);
+
+void airoha_eth_unregister_xpon_oam(struct net_device *netdev,
+				    struct airoha_xpon_oam_handler *handler)
+{
+	struct airoha_gdm_dev *dev;
+
+	if (airoha_eth_get_xpon_gdm2(netdev, &dev))
+		return;
+	if (rcu_access_pointer(dev->xpon_oam) != handler)
+		return;
+
+	RCU_INIT_POINTER(dev->xpon_oam, NULL);
+	synchronize_rcu();
+}
+EXPORT_SYMBOL_GPL(airoha_eth_unregister_xpon_oam);
+
 static void airoha_set_gdm_port_fwd_cfg(struct airoha_eth *eth, u32 addr,
 					u32 val)
 {
@@ -1136,6 +1171,10 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 		netdev = netdev_from_priv(dev);
 
 		if (!q->skb) { /* first buffer */
+			u32 msg0 = le32_to_cpu(READ_ONCE(desc->msg0));
+			bool raw = airoha_is(eth, en7523) &&
+				   (msg0 & EN7523_QDMA_ETH_RXMSG_OAM_MASK);
+
 			q->skb = napi_build_skb(e->buf - AIROHA_RX_HEADROOM,
 						q->buf_size);
 			if (!q->skb)
@@ -1148,14 +1187,19 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 			q->skb->ip_summed = CHECKSUM_UNNECESSARY;
 			skb_record_rx_queue(q->skb, qid);
 
-			if (airoha_qdma_lro_rx_skb(q, desc, msg1, len)) {
+			if (!raw && airoha_qdma_lro_rx_skb(q, desc, msg1, len)) {
 				dev_core_stats_rx_dropped_inc(netdev);
 				dev_kfree_skb(q->skb);
 				q->skb = NULL;
 				continue;
 			}
 
-			q->skb->protocol = eth_type_trans(q->skb, netdev);
+			if (raw) {
+				skb_reset_mac_header(q->skb);
+				q->skb->protocol = 0;
+			} else {
+				q->skb->protocol = eth_type_trans(q->skb, netdev);
+			}
 		} else { /* scattered frame */
 			struct skb_shared_info *shinfo = skb_shinfo(q->skb);
 			int nr_frags = shinfo->nr_frags;
@@ -1170,6 +1214,40 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 
 		if (FIELD_GET(QDMA_DESC_MORE_MASK, desc_ctrl))
 			continue;
+
+		if (airoha_is(eth, en7523)) {
+			struct airoha_xpon_oam_handler *handler;
+			u32 msg0 = le32_to_cpu(READ_ONCE(desc->msg0));
+
+			if (msg0 & EN7523_QDMA_ETH_RXMSG_OAM_MASK) {
+				u16 gem_port_id;
+				u32 flags = 0;
+				bool consumed = false;
+
+				gem_port_id = FIELD_GET(EN7523_QDMA_ETH_RXMSG_GEM_MASK, msg0);
+				if (!(msg0 & EN7523_QDMA_ETH_RXMSG_NO_MIC_MASK))
+					flags |= AIROHA_XPON_OAM_RX_F_MIC_PRESENT;
+				if (!(msg0 & EN7523_QDMA_ETH_RXMSG_CRC_ERR_MASK))
+					flags |= AIROHA_XPON_OAM_RX_F_MIC_VALID;
+				else
+					flags |= AIROHA_XPON_OAM_RX_F_CRC_ERROR;
+
+				rcu_read_lock();
+				handler = rcu_dereference(dev->xpon_oam);
+				if (handler && handler->rx)
+					consumed = handler->rx(handler->priv,
+							       q->skb,
+							       gem_port_id,
+							       flags);
+				rcu_read_unlock();
+
+				if (!consumed)
+					dev_kfree_skb_any(q->skb);
+				q->skb = NULL;
+				done++;
+				continue;
+			}
+		}
 
 		if (netdev_uses_dsa(netdev)) {
 			struct airoha_gdm_port *port = dev->port;
@@ -2906,11 +2984,12 @@ static int airoha_dev_set_features(struct net_device *netdev,
 	return 0;
 }
 
-static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
-				   struct net_device *netdev)
+static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
+				     struct net_device *netdev,
+				     bool xpon_oam, u16 gem_port_id)
 {
 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
-	u32 nr_frags, tag, msg0, msg1, len;
+	u32 nr_frags, tag = 0, msg0, msg1, len;
 	struct airoha_queue_entry *e;
 	struct airoha_qdma *qdma;
 	struct netdev_queue *txq;
@@ -2924,25 +3003,35 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
 	rcu_read_lock();
 	qdma = rcu_dereference(dev->qdma);
 	qid = airoha_qdma_get_txq(qdma, skb_get_queue_mapping(skb));
-	tag = airoha_get_dsa_tag(skb, netdev);
-	chn = airoha_get_channel(tag);
+	if (xpon_oam) {
+		if (!airoha_is(qdma->eth, en7523))
+			goto error;
 
-	if (airoha_is(qdma->eth, en7523))
+		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK, 7) |
+		       QDMA_ETH_TXMSG_OAM_MASK |
+		       FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK, 0) |
+		       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, gem_port_id);
+	} else if (airoha_is(qdma->eth, en7523)) {
+		tag = airoha_get_dsa_tag(skb, netdev);
+		chn = airoha_get_channel(tag);
 		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK, chn) |
 		       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag | 0x8000);
-	else
+	} else {
+		tag = airoha_get_dsa_tag(skb, netdev);
+		chn = airoha_get_channel(tag);
 		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
 				  qid / AIROHA_NUM_QOS_QUEUES) |
 		       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
 				  qid % AIROHA_NUM_QOS_QUEUES) |
 		       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag);
-	if (skb->ip_summed == CHECKSUM_PARTIAL)
+	}
+	if (!xpon_oam && skb->ip_summed == CHECKSUM_PARTIAL)
 		msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_TCO_MASK, 1) |
 			FIELD_PREP(QDMA_ETH_TXMSG_UCO_MASK, 1) |
 			FIELD_PREP(QDMA_ETH_TXMSG_ICO_MASK, 1);
 
 	/* TSO: fill MSS info in tcp checksum field */
-	if (skb_is_gso(skb)) {
+	if (!xpon_oam && skb_is_gso(skb)) {
 		if (skb_cow_head(skb, 0))
 			goto error;
 
@@ -3058,12 +3147,42 @@ error_unmap:
 error_unlock:
 	spin_unlock_bh(&q->lock);
 error:
+	if (xpon_oam) {
+		rcu_read_unlock();
+		return NETDEV_TX_BUSY;
+	}
+
 	dev_kfree_skb_any(skb);
 	netdev->stats.tx_dropped++;
 	rcu_read_unlock();
 
 	return NETDEV_TX_OK;
 }
+
+static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
+				   struct net_device *netdev)
+{
+	return __airoha_dev_xmit(skb, netdev, false, 0);
+}
+
+int airoha_eth_xmit_xpon_oam(struct net_device *netdev, struct sk_buff *skb,
+			     u16 gem_port_id)
+{
+	struct airoha_gdm_dev *dev;
+	netdev_tx_t ret;
+	int err;
+
+	err = airoha_eth_get_xpon_gdm2(netdev, &dev);
+	if (err)
+		return err;
+	if (!skb || gem_port_id > FIELD_MAX(QDMA_ETH_TXMSG_SP_TAG_MASK))
+		return -EINVAL;
+
+	skb_set_queue_mapping(skb, 7);
+	ret = __airoha_dev_xmit(skb, netdev, true, gem_port_id);
+	return ret == NETDEV_TX_BUSY ? -EBUSY : 0;
+}
+EXPORT_SYMBOL_GPL(airoha_eth_xmit_xpon_oam);
 
 static void airoha_ethtool_get_drvinfo(struct net_device *netdev,
 				       struct ethtool_drvinfo *info)
