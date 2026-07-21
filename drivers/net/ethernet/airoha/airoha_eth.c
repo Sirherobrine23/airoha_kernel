@@ -2950,22 +2950,28 @@ static int airoha_dev_open(struct net_device *netdev)
 		return -EBUSY;
 	}
 
-	/* xPON owns both the optical PHY and the public link state.
-	 * Do not start phylink without a PHY or fixed-link, otherwise its
-	 * resolver can overwrite the carrier state reported by xPON.
+	/*
+	 * Keep fixed-link and real PHY configurations working, but allow an
+	 * xPON-managed GDM2 to run without either. In the latter case the xPON
+	 * provider owns carrier, speed and duplex.
 	 */
-	if (test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags)) {
-		netif_carrier_off(netdev);
-	} else {
-		err = phylink_of_phy_connect(dev->phylink,
-					     netdev->dev.of_node, 0);
-		if (err) {
+	err = phylink_of_phy_connect(dev->phylink, netdev->dev.of_node, 0);
+	if (err) {
+		if (!test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) ||
+		    err != -ENODEV) {
 			netdev_err(netdev, "could not attach PHY: %d\n", err);
 			return err;
 		}
 
+		netdev_dbg(netdev,
+			   "no PHY or fixed-link, using xPON link state\n");
+	} else {
 		phylink_start(dev->phylink);
+		dev->phylink_started = true;
 	}
+
+	if (test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags))
+		netif_carrier_off(netdev);
 
 	netif_tx_start_all_queues(netdev);
 	err = airoha_set_vip_for_gdm_port(dev, true);
@@ -3023,9 +3029,10 @@ static int airoha_dev_stop(struct net_device *netdev)
 	if (netdev->features & NETIF_F_LRO)
 		airoha_dev_lro_disable(dev);
 
-	if (!test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags)) {
+	if (dev->phylink_started) {
 		phylink_stop(dev->phylink);
 		phylink_disconnect_phy(dev->phylink);
+		dev->phylink_started = false;
 	}
 
 	return 0;
@@ -3838,23 +3845,34 @@ airoha_ethtool_get_link_ksettings(struct net_device *netdev,
 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
 	struct airoha_xpon_link_state state;
 	unsigned long flags;
-	int ret;
 
-	ret = phylink_ethtool_ksettings_get(dev->phylink, cmd);
-	if (ret || !test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags))
-		return ret;
+	if (!test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags))
+		return phylink_ethtool_ksettings_get(dev->phylink, cmd);
 
 	spin_lock_irqsave(&dev->xpon_state_lock, flags);
 	state = dev->xpon_link;
 	spin_unlock_irqrestore(&dev->xpon_state_lock, flags);
 
-	if (!state.valid)
-		return 0;
+	/*
+	 * A legacy fixed-link can still provide settings before the xPON
+	 * provider publishes its first state. PHY-less ports are reported
+	 * directly from the provider and do not depend on phylink.
+	 */
+	if (!state.valid && dev->phylink_started)
+		return phylink_ethtool_ksettings_get(dev->phylink, cmd);
 
-	cmd->base.speed = state.speed;
-	cmd->base.duplex = state.duplex;
+	ethtool_link_ksettings_zero_link_mode(cmd, supported);
+	ethtool_link_ksettings_zero_link_mode(cmd, advertising);
+	ethtool_link_ksettings_zero_link_mode(cmd, lp_advertising);
+	linkmode_set_bit(ETHTOOL_LINK_MODE_FIBRE_BIT,
+			 cmd->link_modes.supported);
+	linkmode_set_bit(ETHTOOL_LINK_MODE_FIBRE_BIT,
+			 cmd->link_modes.advertising);
+
+	cmd->base.speed = state.valid ? state.speed : SPEED_UNKNOWN;
+	cmd->base.duplex = state.valid ? state.duplex : DUPLEX_UNKNOWN;
 	cmd->base.autoneg = AUTONEG_DISABLE;
-	cmd->base.port = state.port;
+	cmd->base.port = state.valid ? state.port : PORT_FIBRE;
 	cmd->base.phy_address = 0xff;
 
 	return 0;
