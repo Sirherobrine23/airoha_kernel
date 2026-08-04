@@ -13,6 +13,8 @@
 #include <linux/ratelimit.h>
 #include <linux/rtnetlink.h>
 #include <linux/tcp.h>
+#include <linux/udp.h>
+#include <linux/if_vlan.h>
 #include <linux/pcs/pcs.h>
 #include <linux/u64_stats_sync.h>
 #include <net/dst_metadata.h>
@@ -1012,13 +1014,15 @@ static void airoha_fe_lro_rxq_enable(struct airoha_eth *eth, int qdma_id,
 				     int lro_queue_index, int qid,
 				     int buf_size)
 {
+	u32 agg_count = airoha_is(eth, en7523) ?
+			EN7523_AIROHA_RXQ_LRO_MAX_AGG_COUNT :
+			AIROHA_RXQ_LRO_MAX_AGG_COUNT;
 	int id = qdma_id + 1;
 
 	airoha_fe_rmw(eth, REG_CDM_LRO_LIMIT(id),
 		      CDM_LRO_AGG_NUM_MASK | CDM_LRO_AGG_SIZE_MASK,
 		      FIELD_PREP(CDM_LRO_AGG_SIZE_MASK, buf_size) |
-		      FIELD_PREP(CDM_LRO_AGG_NUM_MASK,
-				 AIROHA_RXQ_LRO_MAX_AGG_COUNT));
+		      FIELD_PREP(CDM_LRO_AGG_NUM_MASK, agg_count));
 	airoha_fe_rmw(eth, REG_CDM_LRO_AGE_TIME(id),
 		      CDM_LRO_AGE_TIME_MASK | CDM_LRO_AGG_TIME_MASK,
 		      FIELD_PREP(CDM_LRO_AGE_TIME_MASK,
@@ -1104,6 +1108,9 @@ static void airoha_dev_lro_enable(struct airoha_gdm_dev *dev)
 			continue;
 
 		size = SKB_WITH_OVERHEAD(AIROHA_RX_LEN(q->buf_size));
+		if (airoha_is(eth, en7523))
+			size = min_t(u32, size,
+				     EN7523_AIROHA_RXQ_LRO_MAX_AGG_SIZE);
 		size = min_t(u32, size, AIROHA_MAX_RX_SIZE);
 		airoha_fe_lro_rxq_enable(eth, qdma_id, lro_queue_index, i,
 					 size);
@@ -1243,6 +1250,18 @@ static int airoha_fe_init(struct airoha_eth *eth)
 		      FE_GDM_RX_MIB_SPLIT_EN_MASK);
 
 	airoha_fe_crsn_qsel_init(eth);
+
+	/* Match the EN7523 QDMA buffer layout used by the vendor firmware.
+	 * QDMA0/LAN has 32 MiB for 16K 2 KiB payloads, while QDMA1/WAN has
+	 * 16 MiB for 16K 1 KiB payloads.  FAQ thresholds must follow the
+	 * payload size selected for the corresponding QDMA.
+	 */
+	if (airoha_is(eth, en7523)) {
+		airoha_fe_wr(eth, REG_CDM_FAQ_CFG(1), 0x07c7);
+		airoha_fe_wr(eth, REG_CDM_FAQ_THR_CFG(1), 0xc40007f0);
+		airoha_fe_wr(eth, REG_CDM_FAQ_CFG(2), 0x07e7);
+		airoha_fe_wr(eth, REG_CDM_FAQ_THR_CFG(2), 0xc40003f0);
+	}
 
 	airoha_fe_clear(eth, REG_FE_CPORT_CFG, FE_CPORT_QUEUE_XFC_MASK);
 	if (!airoha_is(eth, en7523))
@@ -1521,6 +1540,29 @@ static int airoha_qdma_lro_rx_skb(struct airoha_queue *q,
 	return 0;
 }
 
+static bool airoha_qdma_rx_checksum_ok(struct airoha_eth *eth,
+				       struct airoha_qdma_desc *desc)
+{
+	u32 msg1 = le32_to_cpu(READ_ONCE(desc->msg1));
+	u32 ip4, ip6, ip4_fault, l4_valid, l4_fault;
+
+	if (airoha_is(eth, en7523)) {
+		ip4 = msg1 & EN7523_QDMA_ETH_RXMSG_IP4_MASK;
+		ip6 = msg1 & EN7523_QDMA_ETH_RXMSG_IP6_MASK;
+		ip4_fault = msg1 & EN7523_QDMA_ETH_RXMSG_IP4F_MASK;
+		l4_valid = msg1 & EN7523_QDMA_ETH_RXMSG_L4_VALID_MASK;
+		l4_fault = msg1 & EN7523_QDMA_ETH_RXMSG_L4F_MASK;
+	} else {
+		ip4 = msg1 & QDMA_ETH_RXMSG_IP4_MASK;
+		ip6 = msg1 & QDMA_ETH_RXMSG_IP6_MASK;
+		ip4_fault = msg1 & QDMA_ETH_RXMSG_IP4F_MASK;
+		l4_valid = msg1 & QDMA_ETH_RXMSG_L4_VALID_MASK;
+		l4_fault = msg1 & QDMA_ETH_RXMSG_L4F_MASK;
+	}
+
+	return (ip4 || ip6) && l4_valid && !ip4_fault && !l4_fault;
+}
+
 #define AIROHA_XPON_DATA_DUMP_LEN	128
 
 static bool airoha_qdma_foe_entry_is_valid(struct airoha_eth *eth, u32 hash)
@@ -1628,7 +1670,11 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 			__skb_put(q->skb, len);
 			skb_mark_for_recycle(q->skb);
 			q->skb->dev = netdev;
-			q->skb->ip_summed = CHECKSUM_UNNECESSARY;
+			if ((netdev->features & NETIF_F_RXCSUM) &&
+			    airoha_qdma_rx_checksum_ok(eth, desc))
+				q->skb->ip_summed = CHECKSUM_UNNECESSARY;
+			else
+				q->skb->ip_summed = CHECKSUM_NONE;
 			skb_record_rx_queue(q->skb, qid);
 
 			if (!xpon_oam && airoha_qdma_lro_rx_skb(q, desc, msg1, len)) {
@@ -1830,7 +1876,9 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
 	if (!q->desc)
 		return -ENOMEM;
 
-	pp_params.order = lro_q ? AIROHA_LRO_PAGE_ORDER : 0;
+	pp_params.order = lro_q ?
+		(airoha_is(eth, en7523) ? EN7523_AIROHA_LRO_PAGE_ORDER :
+		 AIROHA_LRO_PAGE_ORDER) : 0;
 	pp_params.max_len = PAGE_SIZE << pp_params.order;
 
 	q->page_pool = page_pool_create(&pp_params);
@@ -1841,7 +1889,10 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
 		return err;
 	}
 
-	q->buf_size = lro_q ? pp_params.max_len : pp_params.max_len / 2;
+	if (lro_q && airoha_is(eth, en7523))
+		q->buf_size = SKB_HEAD_ALIGN(EN7523_AIROHA_RXQ_LRO_MAX_AGG_SIZE);
+	else
+		q->buf_size = lro_q ? pp_params.max_len : pp_params.max_len / 2;
 	q->ndesc = ndesc;
 	netif_napi_add(eth->napi_dev, &q->napi, airoha_qdma_rx_napi_poll);
 
@@ -1978,6 +2029,8 @@ static void airoha_unmap_xmit_buf(struct airoha_eth *eth,
 	default:
 		break;
 	}
+	e->dma_addr = 0;
+	e->dma_len = 0;
 	e->dma_type = AIROHA_DMA_UNMAPPED;
 }
 
@@ -2061,8 +2114,6 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 
 		skb = e->skb;
 		airoha_unmap_xmit_buf(eth, e);
-		e->dma_addr = 0;
-		e->dma_len = 0;
 		e->skb = NULL;
 		list_add_tail(&e->list, &q->tx_list);
 
@@ -2305,7 +2356,12 @@ static int airoha_qdma_init_hfwd_queues(struct airoha_qdma *qdma)
 	if (!name)
 		return -ENOMEM;
 
-	buf_size = id ? AIROHA_MAX_PACKET_SIZE / 2 : AIROHA_MAX_PACKET_SIZE;
+	/* EN7523 reserves 32 MiB for QDMA0/LAN and 16 MiB for QDMA1/WAN.
+	 * Keep the vendor 16K HWFWD descriptors on both instances by using
+	 * 2 KiB payloads on LAN and 1 KiB payloads on WAN.
+	 */
+	buf_size = id ? AIROHA_MAX_PACKET_SIZE / 2 :
+		   AIROHA_MAX_PACKET_SIZE;
 	index = of_property_match_string(eth->dev->of_node,
 					 "memory-region-names", name);
 	if (index >= 0) {
@@ -2344,10 +2400,13 @@ static int airoha_qdma_init_hfwd_queues(struct airoha_qdma *qdma)
 		return -ENOMEM;
 
 	airoha_qdma_wr(qdma, REG_FWD_DSCP_BASE, dma_addr);
-	/* QDMA0: 2KB. QDMA1: 1KB */
+	dev_info(eth->dev,
+		 "QDMA%d HWFWD: payload=%u bytes descriptors=%d\n",
+		 id, buf_size, num_desc);
 	airoha_qdma_rmw(qdma, REG_HW_FWD_DSCP_CFG,
 			HW_FWD_DSCP_PAYLOAD_SIZE_MASK,
-			FIELD_PREP(HW_FWD_DSCP_PAYLOAD_SIZE_MASK, !!id));
+			FIELD_PREP(HW_FWD_DSCP_PAYLOAD_SIZE_MASK,
+				   buf_size != AIROHA_MAX_PACKET_SIZE));
 	airoha_qdma_rmw(qdma, REG_FWD_DSCP_LOW_THR, FWD_DSCP_LOW_THR_MASK,
 			FIELD_PREP(FWD_DSCP_LOW_THR_MASK, 128));
 	airoha_qdma_rmw(qdma, REG_LMGR_INIT_CFG,
@@ -3709,6 +3768,41 @@ airoha_eth_xpon_classify(struct airoha_gdm_dev *dev, struct sk_buff *skb,
 					     vlan_valid, pcp, info);
 }
 
+static u8 airoha_skb_ip_version(const struct sk_buff *skb)
+{
+	int offset = skb_network_offset(skb);
+	u8 version, *data;
+
+	if (offset < 0)
+		return 0;
+
+	data = skb_header_pointer(skb, offset, sizeof(version), &version);
+
+	return data ? *data >> 4 : 0;
+}
+
+static u32 airoha_qdma_tx_csum_flags(const struct sk_buff *skb)
+{
+	u32 flags = 0;
+
+	if (skb->ip_summed != CHECKSUM_PARTIAL)
+		return 0;
+
+	if (airoha_skb_ip_version(skb) == 4)
+		flags |= QDMA_ETH_TXMSG_ICO_MASK;
+
+	switch (skb->csum_offset) {
+	case offsetof(struct tcphdr, check):
+		flags |= QDMA_ETH_TXMSG_TCO_MASK;
+		break;
+	case offsetof(struct udphdr, check):
+		flags |= QDMA_ETH_TXMSG_UCO_MASK;
+		break;
+	}
+
+	return flags;
+}
+
 int airoha_eth_xpon_add_service(struct net_device *netdev,
 				const struct airoha_xpon_service_cfg *cfg)
 {
@@ -3864,10 +3958,8 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
 				  qid % AIROHA_NUM_QOS_QUEUES) |
 		       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag);
 	}
-	if (!xpon_oam && skb->ip_summed == CHECKSUM_PARTIAL)
-		msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_TCO_MASK, 1) |
-			FIELD_PREP(QDMA_ETH_TXMSG_UCO_MASK, 1) |
-			FIELD_PREP(QDMA_ETH_TXMSG_ICO_MASK, 1);
+	if (!xpon_oam)
+		msg0 |= airoha_qdma_tx_csum_flags(skb);
 
 	/* TSO: fill MSS info in tcp checksum field */
 	if (!xpon_oam && skb_is_gso(skb)) {
@@ -3879,7 +3971,10 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
 			__be16 csum = cpu_to_be16(skb_shinfo(skb)->gso_size);
 
 			tcp_hdr(skb)->check = (__force __sum16)csum;
-			msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_TSO_MASK, 1);
+			msg0 |= QDMA_ETH_TXMSG_TCO_MASK |
+				QDMA_ETH_TXMSG_TSO_MASK;
+			if (skb_shinfo(skb)->gso_type & SKB_GSO_TCPV4)
+				msg0 |= QDMA_ETH_TXMSG_ICO_MASK;
 		}
 	}
 
@@ -3983,8 +4078,18 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
 	return NETDEV_TX_OK;
 
 error_unmap:
-	list_for_each_entry(e, &tx_list, list)
-		airoha_unmap_xmit_buf(dev->eth, e);
+	list_for_each_entry(e, &tx_list, list) {
+		struct airoha_qdma_desc *desc = &q->desc[e - q->entry];
+
+		airoha_unmap_xmit_buf(qdma->eth, e);
+		e->skb = NULL;
+		WRITE_ONCE(desc->ctrl, 0);
+		WRITE_ONCE(desc->addr, 0);
+		WRITE_ONCE(desc->data, 0);
+		WRITE_ONCE(desc->msg0, 0);
+		WRITE_ONCE(desc->msg1, 0);
+		WRITE_ONCE(desc->msg2, 0);
+	}
 	list_splice(&tx_list, &q->tx_list);
 error_unlock:
 	spin_unlock_bh(&q->lock);
@@ -5356,11 +5461,14 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 	spin_lock_init(&dev->xpon_service_lock);
 	if (of_property_read_bool(np, "airoha,xpon-managed")) {
 		set_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags);
+		netdev->features |= NETIF_F_LRO;
 
-		/* EN7523 GPON does not implement the generic GDM TX offload
-		 * descriptor contract.  Keep checksumming, segmentation and
-		 * fragment linearisation in the network stack until each mode
-		 * is independently supported by the xPON datapath.
+		/* The EN7523 vendor SDK handles checksum, scatter-gather and
+		 * TSO through a private descriptor-chain engine.  Advertising
+		 * those features through the generic Linux netdev path stalls
+		 * GPON TX after the first few MiB.  Keep the validated hardware
+		 * GRO receive path, but force TX checksum, segmentation and
+		 * linearisation into the networking stack.
 		 */
 		netdev->hw_features &= ~AIROHA_XPON_TX_OFFLOAD_FEATURES;
 		netdev->features &= ~AIROHA_XPON_TX_OFFLOAD_FEATURES;
