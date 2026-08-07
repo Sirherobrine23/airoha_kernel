@@ -3187,20 +3187,17 @@ static int airoha_dev_open(struct net_device *netdev)
 	 * xPON-managed GDM2 to run without either. In the latter case the xPON
 	 * provider owns carrier, speed and duplex.
 	 */
-	err = phylink_of_phy_connect(dev->phylink, netdev->dev.of_node, 0);
+	err = airoha_gdm_phylink_connect(&dev->common,
+					 test_bit(AIROHA_DEV_F_XPON_MANAGED,
+						  &dev->flags));
 	if (err) {
-		if (!test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) ||
-		    err != -ENODEV) {
-			netdev_err(netdev, "could not attach PHY: %d\n", err);
-			return err;
-		}
-
+		netdev_err(netdev, "could not attach PHY: %d\n", err);
+		return err;
+	}
+	if (!dev->common.phylink_started &&
+	    test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags))
 		netdev_dbg(netdev,
 			   "no PHY or fixed-link, using xPON link state\n");
-	} else {
-		phylink_start(dev->phylink);
-		dev->phylink_started = true;
-	}
 
 	if (test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags))
 		netif_carrier_off(netdev);
@@ -3264,11 +3261,7 @@ static int airoha_dev_stop(struct net_device *netdev)
 	if (netdev->features & NETIF_F_LRO)
 		airoha_dev_lro_disable(dev);
 
-	if (dev->phylink_started) {
-		phylink_stop(dev->phylink);
-		phylink_disconnect_phy(dev->phylink);
-		dev->phylink_started = false;
-	}
+	airoha_gdm_phylink_disconnect(&dev->common);
 
 	return 0;
 }
@@ -4194,7 +4187,7 @@ airoha_ethtool_get_link_ksettings(struct net_device *netdev,
 	unsigned long flags;
 
 	if (!test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags))
-		return phylink_ethtool_ksettings_get(dev->phylink, cmd);
+		return phylink_ethtool_ksettings_get(dev->common.phylink, cmd);
 
 	spin_lock_irqsave(&dev->xpon_state_lock, flags);
 	state = dev->xpon_link;
@@ -4205,8 +4198,8 @@ airoha_ethtool_get_link_ksettings(struct net_device *netdev,
 	 * provider publishes its first state. PHY-less ports are reported
 	 * directly from the provider and do not depend on phylink.
 	 */
-	if (!state.valid && dev->phylink_started)
-		return phylink_ethtool_ksettings_get(dev->phylink, cmd);
+	if (!state.valid && dev->common.phylink_started)
+		return phylink_ethtool_ksettings_get(dev->common.phylink, cmd);
 
 	ethtool_link_ksettings_zero_link_mode(cmd, supported);
 	ethtool_link_ksettings_zero_link_mode(cmd, advertising);
@@ -4234,7 +4227,7 @@ airoha_ethtool_set_link_ksettings(struct net_device *netdev,
 	if (test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags))
 		return -EOPNOTSUPP;
 
-	return phylink_ethtool_ksettings_set(dev->phylink, cmd);
+	return phylink_ethtool_ksettings_set(dev->common.phylink, cmd);
 }
 
 static int airoha_qdma_set_chan_tx_sched(struct net_device *netdev,
@@ -5204,18 +5197,17 @@ bool airoha_is_valid_gdm_dev(struct airoha_eth *eth,
 	return false;
 }
 
-/* Nothing to do in MAC, everything is handled in PCS */
-static void airoha_mac_config(struct phylink_config *config, unsigned int mode,
+/* Nothing to do in MAC, everything is handled in PCS. */
+static void airoha_mac_config(void *priv, unsigned int mode,
 			      const struct phylink_link_state *state)
 {
 }
 
-static void airoha_mac_link_up(struct phylink_config *config, struct phy_device *phy,
+static void airoha_mac_link_up(void *priv, struct phy_device *phy,
 			       unsigned int mode, phy_interface_t interface,
 			       int speed, int duplex, bool tx_pause, bool rx_pause)
 {
-	struct airoha_gdm_dev *dev = container_of(config, struct airoha_gdm_dev,
-						  phylink_config);
+	struct airoha_gdm_dev *dev = priv;
 	struct airoha_gdm_port *port = dev->port;
 	struct airoha_eth *eth = dev->eth;
 	u32 frag_size_tx, frag_size_rx;
@@ -5247,7 +5239,7 @@ static void airoha_mac_link_up(struct phylink_config *config, struct phy_device 
 		mask = GDM4_SGMII1_TX_FRAG_SIZE_MASK;
 		val = FIELD_PREP(GDM4_SGMII1_TX_FRAG_SIZE_MASK,
 				 frag_size_tx);
-	}  else {
+	} else {
 		mask = GDM4_SGMII0_TX_FRAG_SIZE_MASK;
 		val = FIELD_PREP(GDM4_SGMII0_TX_FRAG_SIZE_MASK,
 				 frag_size_tx);
@@ -5268,13 +5260,13 @@ static void airoha_mac_link_up(struct phylink_config *config, struct phy_device 
 	spin_unlock(&port->lock);
 }
 
-/* Nothing to do in MAC, everything is handled in PCS */
-static void airoha_mac_link_down(struct phylink_config *config, unsigned int mode,
+/* Nothing to do in MAC, everything is handled in PCS. */
+static void airoha_mac_link_down(void *priv, unsigned int mode,
 				 phy_interface_t interface)
 {
 }
 
-static const struct phylink_mac_ops airoha_phylink_ops = {
+static const struct airoha_gdm_mac_ops airoha_gdm_mac_ops = {
 	.mac_config = airoha_mac_config,
 	.mac_link_up = airoha_mac_link_up,
 	.mac_link_down = airoha_mac_link_down,
@@ -5297,7 +5289,6 @@ static int airoha_setup_phylink(struct net_device *netdev)
 	struct airoha_gdm_port *port = dev->port;
 	struct phylink_config *config;
 	phy_interface_t phy_mode;
-	struct phylink *phylink;
 	int err;
 
 	err = of_get_phy_mode(np, &phy_mode);
@@ -5306,9 +5297,7 @@ static int airoha_setup_phylink(struct net_device *netdev)
 		return err;
 	}
 
-	config = &dev->phylink_config;
-	config->dev = &netdev->dev;
-	config->type = PHYLINK_NETDEV;
+	config = &dev->common.phylink_config;
 
 	/*
 	 * GDM{1,2} only supports internal for Embedded Switch
@@ -5345,25 +5334,18 @@ static int airoha_setup_phylink(struct net_device *netdev)
 		if (phy_mode != PHY_INTERFACE_MODE_SGMII &&
 		    phy_mode != PHY_INTERFACE_MODE_1000BASEX) {
 			__set_bit(PHY_INTERFACE_MODE_2500BASEX,
-				  dev->phylink_config.supported_interfaces);
+				  dev->common.phylink_config.supported_interfaces);
 			__set_bit(PHY_INTERFACE_MODE_10GBASER,
-				  dev->phylink_config.supported_interfaces);
+				  dev->common.phylink_config.supported_interfaces);
 			__set_bit(PHY_INTERFACE_MODE_USXGMII,
-				  dev->phylink_config.supported_interfaces);
+				  dev->common.phylink_config.supported_interfaces);
 		}
 
 		phy_interface_copy(config->pcs_interfaces,
 				   config->supported_interfaces);
 	}
 
-	phylink = phylink_create(config, of_fwnode_handle(np),
-				 phy_mode, &airoha_phylink_ops);
-	if (IS_ERR(phylink))
-		return PTR_ERR(phylink);
-
-	dev->phylink = phylink;
-
-	return 0;
+	return airoha_gdm_phylink_create(&dev->common, np, phy_mode);
 }
 
 static int airoha_alloc_gdm_device(struct airoha_eth *eth,
@@ -5415,6 +5397,9 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 
 	netdev->dev.of_node = of_node_get(np);
 	dev = netdev_priv(netdev);
+	airoha_gdm_common_init(&dev->common, netdev,
+			       AIROHA_ETH_FAMILY_AIROHA, port->id, 0,
+			       dev, &airoha_gdm_mac_ops);
 	u64_stats_init(&dev->stats.syncp);
 	for (i = 0; i < ARRAY_SIZE(dev->txq_lock); i++)
 		spin_lock_init(&dev->txq_lock[i]);
@@ -5545,6 +5530,75 @@ static int airoha_register_gdm_devices(struct airoha_eth *eth)
 	return 0;
 }
 
+static struct airoha_npu *airoha_eth_ppe_npu_get(struct airoha_eth *eth)
+{
+	struct airoha_npu *npu = airoha_npu_get(eth->dev);
+
+	return npu ? npu : ERR_PTR(-EOPNOTSUPP);
+}
+
+static void airoha_eth_ppe_npu_put(struct airoha_npu *npu)
+{
+	airoha_npu_put(npu);
+}
+
+static int airoha_eth_ppe_npu_init(struct airoha_npu *npu)
+{
+#if IS_ENABLED(CONFIG_NET_AIROHA_NPU)
+	return npu->ops.ppe_init(npu);
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+static int airoha_eth_ppe_npu_deinit(struct airoha_npu *npu)
+{
+#if IS_ENABLED(CONFIG_NET_AIROHA_NPU)
+	return npu->ops.ppe_deinit(npu);
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+static int airoha_eth_ppe_npu_init_stats(struct airoha_npu *npu,
+					 dma_addr_t addr, u32 entries)
+{
+#if IS_ENABLED(CONFIG_NET_AIROHA_NPU)
+	return npu->ops.ppe_init_stats(npu, addr, entries);
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+static void airoha_eth_ppe_npu_stats_read(struct airoha_npu *npu,
+					  u32 index,
+					   struct airoha_foe_stats *stats)
+{
+#if IS_ENABLED(CONFIG_NET_AIROHA_NPU)
+	memcpy_fromio(stats, &npu->stats[index], sizeof(*stats));
+#endif
+}
+
+static void airoha_eth_ppe_npu_stats_clear(struct airoha_npu *npu, u32 index)
+{
+#if IS_ENABLED(CONFIG_NET_AIROHA_NPU)
+	memset_io(&npu->stats[index], 0, sizeof(*npu->stats));
+#endif
+}
+
+static const struct airoha_ppe_host_ops airoha_ppe_host_ops = {
+	.get_fe_port = airoha_get_fe_port,
+	.is_valid_gdm_dev = airoha_is_valid_gdm_dev,
+	.xpon_get_tx_info = airoha_eth_xpon_get_tx_info,
+	.npu_get = airoha_eth_ppe_npu_get,
+	.npu_put = airoha_eth_ppe_npu_put,
+	.npu_ppe_init = airoha_eth_ppe_npu_init,
+	.npu_ppe_deinit = airoha_eth_ppe_npu_deinit,
+	.npu_ppe_init_stats = airoha_eth_ppe_npu_init_stats,
+	.npu_stats_read = airoha_eth_ppe_npu_stats_read,
+	.npu_stats_clear = airoha_eth_ppe_npu_stats_clear,
+};
+
 static int airoha_eth_probe(struct platform_device *pdev)
 {
 	struct reset_control_bulk_data *xsi_rsts;
@@ -5559,6 +5613,7 @@ static int airoha_eth_probe(struct platform_device *pdev)
 	eth->soc = of_device_get_match_data(&pdev->dev);
 	if (!eth->soc)
 		return -EINVAL;
+	eth->ppe_host_ops = &airoha_ppe_host_ops;
 
 	eth->dev = &pdev->dev;
 
@@ -5705,8 +5760,7 @@ error_ports_free:
 			netdev = netdev_from_priv(dev);
 			if (netdev->reg_state == NETREG_REGISTERED)
 				unregister_netdev(netdev);
-			if (dev->phylink)
-				phylink_destroy(dev->phylink);
+			airoha_gdm_phylink_destroy(&dev->common);
 			of_node_put(netdev->dev.of_node);
 		}
 		airoha_metadata_dst_free(port);
@@ -5744,7 +5798,7 @@ static void airoha_eth_remove(struct platform_device *pdev)
 
 			netdev = netdev_from_priv(dev);
 			unregister_netdev(netdev);
-			phylink_destroy(dev->phylink);
+			airoha_gdm_phylink_destroy(&dev->common);
 			of_node_put(netdev->dev.of_node);
 		}
 		airoha_metadata_dst_free(port);
