@@ -935,6 +935,7 @@ struct mt7530_priv {
 	struct delayed_work stats_work;
 	unsigned long stats_last;
 	bool			mdio_bus_registered;
+	bool			en751221_trgmii_ready;
 };
 
 struct mt7530_hw_vlan_entry {
