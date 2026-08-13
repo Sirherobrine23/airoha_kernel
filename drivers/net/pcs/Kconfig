@@ -5,6 +5,15 @@
 
 menu "PCS device drivers"
 
+config FWNODE_PCS
+	bool "PCS Firmware Node"
+	depends on ACPI || OF || COMPILE_TEST
+	help
+	  Enable firmware node (Device Tree / ACPI) PCS provider and consumer
+	  accessors, allowing standalone PCS drivers to register providers and
+	  phylink instances to look up and attach PCS handles via firmware
+	  references.
+
 config PCS_XPCS
 	tristate "Synopsys DesignWare Ethernet XPCS"
 	select PHYLINK
