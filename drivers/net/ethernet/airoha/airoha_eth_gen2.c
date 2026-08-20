@@ -207,12 +207,20 @@ static int airoha_eth_gen2_set_xpon_mode(struct net_device *netdev,
 			EN7523_GPON_MAX_FRAME_LEN : AIROHA_MAX_RX_SIZE;
 	airoha_fe_rmw(dev->eth, REG_GDM_LEN_CFG(AIROHA_GDM2_IDX),
 		      GDM_SHORT_LEN_MASK | GDM_LONG_LEN_MASK,
-		      FIELD_PREP(GDM_SHORT_LEN_MASK, ETH_ZLEN) |
+		      FIELD_PREP(GDM_SHORT_LEN_MASK, ETH_HLEN) |
 		      FIELD_PREP(GDM_LONG_LEN_MASK, max_frame_len));
 
 	/* gpon_init_qdma_tx_buff() starts with the implicit ONU-ID T-CONT. */
-	if (mode == AIROHA_XPON_MODE_GPON)
+	if (mode == AIROHA_XPON_MODE_GPON) {
+		/*
+		 * Downstream GPON frames reach GDM2 after the GPON MAC has
+		 * already checked them, and a frame that failed decryption is
+		 * more useful counted than silently dropped here.
+		 */
+		airoha_fe_clear(dev->eth, REG_GDM_FWD_CFG(AIROHA_GDM2_IDX),
+				GDM_DROP_CRC_ERR_MASK);
 		airoha_eth_update_gpon_pse_buf(dev, 1);
+	}
 
 	/* A mode switch starts from a quiescent GDM2/CDM2 datapath. */
 	airoha_fe_clear(dev->eth, REG_GDM_TXCHN_EN(AIROHA_GDM2_IDX), ~0U);
@@ -1616,23 +1624,23 @@ static int airoha_dev_open(struct net_device *netdev)
 {
 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
 	struct airoha_gdm_port *port = dev->port;
+	struct airoha_eth *eth = dev->eth;
 	u32 pse_port = FE_PSE_PORT_PPE1;
 	struct airoha_qdma *qdma;
 	int qdma_id, err;
 
-	/* LRO is configured on the QDMA and it is shared between all
-	 * the devices using it. Refuse to open a second device on the
-	 * same QDMA if LRO is enabled on any device sharing it or if
-	 * this device has LRO enabled in its feature set.
+	/* HW LRO is configured on the QDMA and it is shared between all the
+	 * devices using it. Opening a second device on the same QDMA turns LRO
+	 * off rather than refusing to open: on an xPON board GDM2 and the WAN
+	 * share QDMA1, and failing here leaves the PON interface down.
 	 */
 	qdma = airoha_qdma_deref(dev);
-	qdma_id = qdma - &qdma->common.eth->qdma[0];
+	qdma_id = qdma - &eth->qdma[0];
 
-	if (qdma->users > 1 && (airoha_fe_lro_is_enabled(qdma->common.eth, qdma_id) ||
-				(netdev->features & NETIF_F_LRO))) {
-		netdev_warn(netdev, "required to disable LRO on QDMA%d\n",
+	if (qdma->users > 1 && airoha_fe_lro_is_enabled(eth, qdma_id)) {
+		netdev_info(netdev, "disabling LRO on shared QDMA%d\n",
 			    qdma_id);
-		return -EBUSY;
+		airoha_fe_lro_disable(eth, qdma_id);
 	}
 
 	/*
@@ -1652,8 +1660,24 @@ static int airoha_dev_open(struct net_device *netdev)
 		netdev_dbg(netdev,
 			   "no PHY or fixed-link, using xPON link state\n");
 
-	if (test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags))
-		netif_carrier_off(netdev);
+	if (test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags)) {
+		unsigned long flags;
+		bool link;
+
+		/*
+		 * Forcing carrier off here loses an O5 link that came up before
+		 * the interface was opened, and nothing re-announces it: adopt
+		 * the state the xPON provider already published.
+		 */
+		spin_lock_irqsave(&dev->xpon_state_lock, flags);
+		link = dev->xpon_link.valid && dev->xpon_link.link;
+		spin_unlock_irqrestore(&dev->xpon_state_lock, flags);
+
+		if (link)
+			netif_carrier_on(netdev);
+		else
+			netif_carrier_off(netdev);
+	}
 
 	netif_tx_start_all_queues(netdev);
 	err = airoha_set_vip_for_gdm_port(dev, true);
@@ -1677,7 +1701,7 @@ static int airoha_dev_open(struct net_device *netdev)
 	airoha_set_gdm_port_fwd_cfg(qdma->common.eth, REG_GDM_FWD_CFG(port->id),
 				    pse_port);
 
-	if (netdev->features & NETIF_F_LRO)
+	if ((netdev->features & NETIF_F_LRO) && qdma->users <= 1)
 		airoha_dev_lro_enable(dev);
 
 	airoha_update_netdev_features(dev);
@@ -1897,7 +1921,8 @@ static void airoha_dev_set_qdma(struct airoha_gdm_dev *dev)
 			((dev->port->id == AIROHA_GDM3_IDX ||
 			  dev->port->id == AIROHA_GDM4_IDX ||
 			  dev->port->id == AIROHA_GDM2_IDX) &&
-			  airoha_ppe_is_enabled(eth, 1)) ? 1 : 0);
+			  airoha_ppe_is_enabled(eth, 1)) ?
+			FE_PSE_PORT_PPE2 : FE_PSE_PORT_PPE1);
 	}
 
 	ppe_id = !airoha_is_lan_gdm_dev(dev) && airoha_ppe_is_enabled(eth, 1);
@@ -4229,6 +4254,9 @@ static int airoha_en7523_get_sport(struct airoha_gdm_port *port, int nbq)
 static u32 airoha_en7523_get_vip_port(struct airoha_gdm_port *port, int nbq)
 {
 	switch (port->id) {
+	case AIROHA_GDM2_IDX:
+		/* GDM2 carries the PON datapath and needs its own VIP port. */
+		return BIT(AIROHA_GDM2_IDX);
 	case AIROHA_GDM3_IDX:
 		if (nbq == 4)
 			return XSI_PCIE0_VIP_PORT_MASK;
