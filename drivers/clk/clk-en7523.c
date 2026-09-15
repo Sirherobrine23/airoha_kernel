@@ -1391,8 +1391,12 @@ static int an7583_clk_hw_init(struct platform_device *pdev,
 	regmap_update_bits(clk_map, REG_NP_SCU_PCIC, REG_PCIE_CTRL,
 			   FIELD_PREP(REG_PCIE_CTRL, 3));
 
-	return en7581_reset_register(dev, clk_map, an7583_rst_map,
-				     ARRAY_SIZE(an7583_rst_map));
+	err = en7581_reset_register(dev, clk_map, an7583_rst_map,
+				    ARRAY_SIZE(an7583_rst_map));
+	if (err)
+		return err;
+
+	return en7581_serdes_phy_register(&pdev->dev);
 }
 
 static int en7523_clk_probe(struct platform_device *pdev)
