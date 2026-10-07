@@ -30,6 +30,7 @@ properties:
       - items:
           - enum:
               - econet,en751221-scu
+              - econet,en751627-scu
               - econet,en7528-scu
               - econet,en7580-scu
           - const: syscon
@@ -113,6 +114,7 @@ allOf:
           contains:
             enum:
               - econet,en751221-scu
+              - econet,en751627-scu
               - econet,en7528-scu
               - econet,en7580-scu
     then:
