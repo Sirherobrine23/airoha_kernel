@@ -782,7 +782,7 @@ mtk_wed_hwrro_buffer_alloc(struct mtk_wed_device *dev)
 	dma_addr_t desc_phys;
 	int i, page_idx = 0;
 
-	if (!dev->wlan.hw_rro)
+	if (!dev->wlan.hw_rro || dev->hw_rro.desc)
 		return 0;
 
 	page_list = kcalloc(n_pages, sizeof(*page_list), GFP_KERNEL);
@@ -841,6 +841,9 @@ mtk_wed_rx_buffer_alloc(struct mtk_wed_device *dev)
 {
 	struct mtk_wed_bm_desc *desc;
 	dma_addr_t desc_phys;
+
+	if (dev->rx_buf_ring.desc)
+		return mtk_wed_hwrro_buffer_alloc(dev);
 
 	dev->rx_buf_ring.size = dev->wlan.rx_nbuf;
 	desc = dma_alloc_coherent(dev->hw->dev,
@@ -1757,8 +1760,6 @@ mtk_wed_rx_reset(struct mtk_wed_device *dev)
 	ret = mtk_wed_mcu_send_msg(wo, MTK_WED_MODULE_ID_WO,
 				   MTK_WED_WO_CMD_CHANGE_STATE, &val,
 				   sizeof(val), true);
-	if (ret)
-		return ret;
 
 	/* wed_rx_ring_reset */
 	for (i = 0; i < ARRAY_SIZE(dev->rx_ring); i++) {
@@ -1770,7 +1771,7 @@ mtk_wed_rx_reset(struct mtk_wed_device *dev)
 	}
 	mtk_wed_free_rx_buffer(dev);
 
-	return 0;
+	return ret;
 }
 
 static void
