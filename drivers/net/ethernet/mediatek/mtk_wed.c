@@ -854,7 +854,13 @@ mtk_wed_rx_buffer_alloc(struct mtk_wed_device *dev)
 
 	dev->rx_buf_ring.desc = desc;
 	dev->rx_buf_ring.desc_phys = desc_phys;
-	dev->wlan.init_rx_buf(dev, dev->wlan.rx_npkt);
+	if (dev->wlan.init_rx_buf(dev, dev->wlan.rx_npkt)) {
+		dma_free_coherent(dev->hw->dev,
+				  dev->wlan.rx_nbuf * sizeof(*desc),
+				  desc, desc_phys);
+		dev->rx_buf_ring.desc = NULL;
+		return -ENOMEM;
+	}
 
 	return mtk_wed_hwrro_buffer_alloc(dev);
 }
