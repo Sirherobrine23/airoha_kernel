@@ -867,8 +867,14 @@ static void an7583_usb_phy_kband_calibrate(struct an7583_usb_phy_priv *priv)
 
 static int an7583_usb_phy_u3_init(struct phy *phy)
 {
+	struct an7583_usb_phy_instance *instance = phy_get_drvdata(phy);
 	struct an7583_usb_phy_priv *priv;
 	struct device *dev;
+	int ret;
+
+	ret = phy_set_mode_ext(instance->serdes_phy, PHY_MODE_USB_DEVICE_SS, 0);
+	if (ret)
+		return ret;
 
 	dev = phy->dev.parent;
 	priv = dev_get_drvdata(dev);
@@ -1708,8 +1714,10 @@ static int an7583_usb_phy_u3_set_mode(struct phy *phy, enum phy_mode mode,
 		    submode != PHY_INTERFACE_MODE_1000BASEX &&
 		    submode != PHY_INTERFACE_MODE_2500BASEX)
 			return -EOPNOTSUPP;
-
 		break;
+	case PHY_MODE_USB_HOST:
+	case PHY_MODE_USB_DEVICE:
+	case PHY_MODE_USB_OTG:
 	case PHY_MODE_USB_DEVICE_SS:
 		break;
 	default:
