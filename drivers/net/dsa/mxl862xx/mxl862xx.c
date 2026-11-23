@@ -145,10 +145,10 @@ static const struct mxl862xx_evlan_rule_desc ingress_aware_final[] = {
 
 /*
  * VID-specific accept rules (VLAN-aware, standard tag, 2 per VID).
- * Outer tag carries the VLAN; inner may or may not be present.
+ * Match the outer VLAN and accept any TPID on an inner tag.
  */
 static const struct mxl862xx_evlan_rule_desc vid_accept_standard[] = {
-	{ FT_NORMAL, FT_NORMAL, TP_8021Q, TP_8021Q, true, EVLAN_STRIP_IF_UNTAGGED },
+	{ FT_NORMAL, FT_NORMAL, TP_8021Q, TP_NONE,  true, EVLAN_STRIP_IF_UNTAGGED },
 	{ FT_NORMAL, FT_NO_TAG, TP_8021Q, TP_NONE,  true, EVLAN_STRIP_IF_UNTAGGED },
 };
 
