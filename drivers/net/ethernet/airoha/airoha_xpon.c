@@ -137,31 +137,37 @@ static void epon_llid_sts_write(struct xpon_priv *priv, int idx, u32 val)
 	epon_write(priv, airoha_ieee_llid_offset(priv, idx), val);
 }
 
-/* Optical device selection and I2C acquisition belong to net/xpon. */
-static struct optical_frontend *airoha_xpon_frontend(struct xpon_priv *priv)
+/* Optical device selection and async lifecycle belong to net/xpon. */
+static struct optical_frontend *airoha_xpon_get_frontend(struct xpon_priv *priv)
 {
 	/* While ->set_mode()/->hw_fallback() runs, net/xpon has not yet
 	 * committed its mode or frontend .active flag. Select the candidate
 	 * optical path using the driver's in-progress mode instead.
 	 */
-	return xpon_device_optical_frontend_for_mode(priv->xpon,
-						     READ_ONCE(priv->mode));
+	return xpon_device_get_optical_frontend(priv->xpon,
+						READ_ONCE(priv->mode));
 }
 
 static int airoha_xpon_tx_timing_calibrate(struct xpon_priv *priv)
 {
+	struct optical_frontend *frontend;
 	int restore_ret, ret;
 
-	if (!airoha_xpon_frontend(priv))
+	frontend = airoha_xpon_get_frontend(priv);
+	if (!frontend)
 		return 0;
 
 	ret = airoha_xpon_phy_set_tx_calibration_mode(priv->phy, true);
-	if (ret)
+	if (ret) {
+		optical_frontend_put(frontend);
 		return ret;
+	}
 
-	ret = optical_frontend_tx_timing_calibrate(airoha_xpon_frontend(priv));
+	ret = optical_frontend_tx_timing_calibrate(frontend);
 	if (ret == -EOPNOTSUPP)
 		ret = 0;
+
+	optical_frontend_put(frontend);
 
 	restore_ret = airoha_xpon_phy_set_tx_calibration_mode(priv->phy, false);
 	if (!ret && restore_ret)
@@ -174,8 +180,8 @@ static int airoha_xpon_tx_timing_calibrate(struct xpon_priv *priv)
 	return ret;
 }
 
-static int airoha_xpon_tx_rearm(struct device *dev,
-				struct optical_frontend *frontend)
+static int airoha_xpon_tx_rearm_frontend(struct device *dev,
+					 struct optical_frontend *frontend)
 {
 	int ret;
 
@@ -193,9 +199,26 @@ static int airoha_xpon_tx_rearm(struct device *dev,
 	return ret;
 }
 
+static int airoha_xpon_tx_rearm(struct xpon_priv *priv)
+{
+	struct optical_frontend *frontend = airoha_xpon_get_frontend(priv);
+	int ret;
+
+	ret = airoha_xpon_tx_rearm_frontend(priv->dev, frontend);
+	optical_frontend_put(frontend);
+	return ret;
+}
+
 static int airoha_xpon_tx_enable(struct xpon_priv *priv, bool enable)
 {
+	struct optical_frontend *frontend;
 	int ret;
+
+	frontend = airoha_xpon_get_frontend(priv);
+
+	/* Never release digital TX_DISABLE while a declared LDDLA is absent. */
+	if (enable && !frontend && !xpon_device_optical_ready(priv->xpon))
+		return -EAGAIN;
 
 	/*
 	 * The vendor phy_trans_power_switch() controls the board TX_DISABLE
@@ -211,16 +234,18 @@ static int airoha_xpon_tx_enable(struct xpon_priv *priv, bool enable)
 		if (ret) {
 			dev_err(priv->dev,
 				"failed to assert xPON TX_DISABLE: %d\n", ret);
+			optical_frontend_put(frontend);
 			return ret;
 		}
 	}
 
-	if (airoha_xpon_frontend(priv)) {
-		ret = optical_frontend_tx_enable(airoha_xpon_frontend(priv), enable);
-		if (ret != -EOPNOTSUPP && ret) {
+	if (frontend) {
+		ret = optical_frontend_tx_enable(frontend, enable);
+		if (ret != -EOPNOTSUPP && ret && (enable || ret != -ENODEV)) {
 			dev_err(priv->dev,
 				"failed to %s optical frontend transmitter: %d\n",
 				enable ? "enable" : "disable", ret);
+			optical_frontend_put(frontend);
 			return ret;
 		}
 	}
@@ -228,16 +253,17 @@ static int airoha_xpon_tx_enable(struct xpon_priv *priv, bool enable)
 	if (enable) {
 		ret = airoha_xpon_phy_set_tx_enable(priv->phy, true);
 		if (ret) {
-			if (airoha_xpon_frontend(priv))
-				optical_frontend_tx_enable(airoha_xpon_frontend(priv),
-							   false);
+			if (frontend)
+				optical_frontend_tx_enable(frontend, false);
 			dev_err(priv->dev,
 				"failed to deassert xPON TX_DISABLE: %d\n",
 				ret);
+			optical_frontend_put(frontend);
 			return ret;
 		}
 	}
 
+	optical_frontend_put(frontend);
 	return 0;
 }
 
@@ -673,14 +699,15 @@ static const char *gpon_state_name(enum gpon_state state)
 	}
 }
 
-static int airoha_xpon_frontend_set_mode(struct xpon_priv *priv)
+static int airoha_xpon_frontend_apply_mode(struct xpon_priv *priv,
+					   struct optical_frontend *frontend)
 {
 	struct optical_frontend_mode mode = {};
 
-	if (!xpon_device_optical_frontend_for_mode(priv->xpon, priv->mode))
+	if (!frontend)
 		return 0;
 
-	switch (priv->mode) {
+	switch (READ_ONCE(priv->mode)) {
 	case XPON_MODE_GPON:
 		mode.protocol = OPTICAL_FRONTEND_PROTO_GPON;
 		mode.tx_rate = 1244160000ULL;
@@ -719,9 +746,21 @@ static int airoha_xpon_frontend_set_mode(struct xpon_priv *priv)
 		return -EOPNOTSUPP;
 	}
 
-	return optical_frontend_set_mode(
-		xpon_device_optical_frontend_for_mode(priv->xpon, priv->mode),
-		&mode);
+	return optical_frontend_set_mode(frontend, &mode);
+}
+
+static int airoha_xpon_frontend_set_mode(struct xpon_priv *priv)
+{
+	struct optical_frontend *frontend;
+	int ret;
+
+	frontend = airoha_xpon_get_frontend(priv);
+	if (!frontend)
+		return 0;
+
+	ret = airoha_xpon_frontend_apply_mode(priv, frontend);
+	optical_frontend_put(frontend);
+	return ret;
 }
 
 static inline void gpon_set_bits(struct xpon_priv *priv, u32 reg, u32 bits);
@@ -1789,7 +1828,7 @@ static int gpon_cb_set_overhead(void *hw_priv, u8 guard_bits, u8 t1_pbits,
 	ret = airoha_xpon_tx_enable(priv, true);
 	if (ret)
 		return ret;
-	ret = airoha_xpon_tx_rearm(priv->dev, airoha_xpon_frontend(priv));
+	ret = airoha_xpon_tx_rearm(priv);
 	if (ret) {
 		airoha_xpon_tx_enable(priv, false);
 		return ret;
@@ -2361,8 +2400,22 @@ int airoha_gpon_omci_hw_validate_services(void *hw_priv,
 		return -ENOMEM;
 	for (i = 0; i < count; i++) {
 		const struct omci_service_config *service = &services[i];
-		bool alloc = service->alloc_id && service->alloc_id != 0xffff;
-		u16 scheduler = alloc ? service->alloc_id : service->tcont_entity_id;
+		bool alloc;
+		u16 scheduler;
+
+		/* ME 78 tag rule: classification only, no GEM or T-CONT. */
+		if (service->tag_untagged) {
+			configs[i] = (struct airoha_xpon_service_cfg) {
+				.cookie = service->cookie,
+				.tag_tci = service->tag_tci,
+				.tag_untagged = true,
+				.strip_downstream = service->strip_downstream,
+			};
+			continue;
+		}
+
+		alloc = service->alloc_id && service->alloc_id != 0xffff;
+		scheduler = alloc ? service->alloc_id : service->tcont_entity_id;
 
 		if (service->multicast || service->vlan_treatment_valid ||
 		    service->direction == OMCI_GEM_PORT_DIRECTION_ANI_TO_UNI) {
@@ -2533,7 +2586,8 @@ int airoha_gpon_omci_hw_delete_service(void *hw_priv, u32 cookie)
 	if (!airoha_eth_xpon_del_service(priv->gdm_dev, cookie, &gem_port_id))
 		return -ENOENT;
 
-	if (!airoha_eth_xpon_has_gem_service(priv->gdm_dev, gem_port_id)) {
+	if (gem_port_id < GPON_MAX_GEM_ID &&
+	    !airoha_eth_xpon_has_gem_service(priv->gdm_dev, gem_port_id)) {
 		mutex_lock(&priv->link_state_lock);
 		__clear_bit(gem_port_id, priv->service_gems);
 		mutex_unlock(&priv->link_state_lock);
@@ -2569,12 +2623,15 @@ airoha_xpon_get_optical_telemetry(struct xpon_priv *priv,
 				  struct omci_telemetry *telemetry)
 {
 	struct optical_frontend_telemetry optical = {};
+	struct optical_frontend *frontend;
 	int ret;
 
-	if (!airoha_xpon_frontend(priv))
+	frontend = airoha_xpon_get_frontend(priv);
+	if (!frontend)
 		return telemetry->valid ? 0 : -ENODATA;
 
-	ret = optical_frontend_get_telemetry(airoha_xpon_frontend(priv), &optical);
+	ret = optical_frontend_get_telemetry(frontend, &optical);
+	optical_frontend_put(frontend);
 	if (ret)
 		return telemetry->valid ? 0 : ret;
 
@@ -4215,7 +4272,7 @@ static int epon_link_start(void *data)
 		return 0;
 	WRITE_ONCE(priv->started, true);
 	airoha_xpon_update_netdev_link(priv, false);
-	ret = airoha_xpon_tx_rearm(priv->dev, airoha_xpon_frontend(priv));
+	ret = airoha_xpon_tx_rearm(priv);
 	if (!ret)
 		ret = epon_enable(priv);
 	if (!ret)
@@ -5142,7 +5199,7 @@ static int airoha_xgspon_mac_set_state(void *data,
 	}
 	if (transmitting && pon->xgspon_state != AIROHA_XGSPON_O2_3 &&
 	    pon->xgspon_state != AIROHA_XGSPON_O4) {
-		ret = airoha_xpon_tx_rearm(pon->dev, airoha_xpon_frontend(pon));
+		ret = airoha_xpon_tx_rearm(pon);
 		if (ret)
 			goto out;
 	}
@@ -6021,6 +6078,78 @@ static int airoha_xpon_delete_vlan(struct xpon_device *xpon, u32 cookie)
 	return airoha_eth_xpon_delete_vlan(priv->gdm_dev, cookie);
 }
 
+static int airoha_xpon_optical_attached(struct xpon_device *xpon,
+					struct optical_frontend *frontend)
+{
+	struct xpon_priv *priv = xpon_device_priv(xpon);
+	enum xpon_mode mode = READ_ONCE(priv->mode);
+	int ret;
+
+	ret = airoha_xpon_frontend_apply_mode(priv, frontend);
+	if (ret) {
+		dev_err(priv->dev,
+			"failed to configure attached optical frontend for %s: %d\n",
+			airoha_xpon_mode_name(mode), ret);
+		return ret;
+	}
+
+	/* Keep TX gated on the newly attached frontend until activation. */
+	ret = optical_frontend_tx_enable(frontend, false);
+	if (ret && ret != -EOPNOTSUPP)
+		dev_warn(priv->dev,
+			 "failed to hold attached optical TX disabled: %d\n",
+			 ret);
+
+	dev_info(priv->dev, "optical frontend attached for %s\n",
+		 airoha_xpon_mode_name(mode));
+
+	if (mode == XPON_MODE_EPON || mode == XPON_MODE_XEPON) {
+		if (READ_ONCE(priv->started))
+			airoha_xpon_tx_rearm_frontend(priv->dev, frontend);
+	} else if (mode == XPON_MODE_GPON) {
+		if (READ_ONCE(priv->started) && !READ_ONCE(priv->mac_enabled) &&
+		    priv->fsm_wq)
+			mod_delayed_work(priv->fsm_wq, &priv->restart_work, 0);
+	}
+
+	return 0;
+}
+
+static void airoha_xpon_optical_ready(struct xpon_device *xpon,
+				      struct optical_frontend *frontend)
+{
+	struct xpon_priv *priv = xpon_device_priv(xpon);
+	enum xpon_mode mode = READ_ONCE(priv->mode);
+	int ret;
+
+	ret = airoha_xpon_frontend_apply_mode(priv, frontend);
+	if (ret) {
+		dev_err(priv->dev,
+			"failed to apply %s mode after optical calibration: %d\n",
+			airoha_xpon_mode_name(mode), ret);
+		return;
+	}
+
+	dev_info(priv->dev, "optical frontend ready for %s\n",
+		 airoha_xpon_mode_name(mode));
+
+	if (mode == XPON_MODE_GPON && READ_ONCE(priv->started) &&
+	    !READ_ONCE(priv->mac_enabled) && priv->fsm_wq)
+		mod_delayed_work(priv->fsm_wq, &priv->restart_work, 0);
+}
+
+static void airoha_xpon_optical_detaching(struct xpon_device *xpon,
+					  struct optical_frontend *frontend)
+{
+	struct xpon_priv *priv = xpon_device_priv(xpon);
+
+	dev_warn(priv->dev,
+		 "optical frontend detaching for %s; asserting TX_DISABLE\n",
+		 airoha_xpon_mode_name(READ_ONCE(priv->mode)));
+	if (priv->phy)
+		airoha_xpon_phy_set_tx_enable(priv->phy, false);
+}
+
 static const struct xpon_device_ops airoha_core_ops = {
 	.get_limits = airoha_xpon_get_limits,
 	.hw_prepare = airoha_xpon_prepare,
@@ -6028,6 +6157,9 @@ static const struct xpon_device_ops airoha_core_ops = {
 	.hw_fallback = airoha_xpon_mode_fallback,
 	.set_mode = airoha_xpon_change_mode,
 	.get_mode = airoha_xpon_get_current_mode,
+	.optical_attached = airoha_xpon_optical_attached,
+	.optical_ready = airoha_xpon_optical_ready,
+	.optical_detaching = airoha_xpon_optical_detaching,
 	/* The host PON netdevice carries network VLANs, not physical UNI input. */
 	.vlan_domain = XPON_VLAN_DOMAIN_ANI,
 	.validate_vlans = airoha_xpon_validate_vlans,

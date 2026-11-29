@@ -1448,11 +1448,18 @@ int omci_device_start(struct omci_device *odev)
 	 * Publish the lifecycle state before entering the provider so state and
 	 * receive callbacks generated synchronously by start() are accepted.
 	 */
+	spin_lock_bh(&odev->state_lock);
 	WRITE_ONCE(odev->started, true);
+	odev->generation++;
+	spin_unlock_bh(&odev->state_lock);
 	if (odev->ops->start) {
 		ret = odev->ops->start(odev);
-		if (ret)
+		if (ret) {
+			spin_lock_bh(&odev->state_lock);
 			WRITE_ONCE(odev->started, false);
+			odev->generation++;
+			spin_unlock_bh(&odev->state_lock);
+		}
 	}
 out:
 	mutex_unlock(&odev->lifecycle_lock);
@@ -1471,7 +1478,10 @@ void omci_device_stop(struct omci_device *odev)
 
 	if (odev->ops->stop)
 		odev->ops->stop(odev);
+	spin_lock_bh(&odev->state_lock);
 	WRITE_ONCE(odev->started, false);
+	odev->generation++;
+	spin_unlock_bh(&odev->state_lock);
 out:
 	mutex_unlock(&odev->lifecycle_lock);
 }
@@ -1483,12 +1493,14 @@ void omci_device_set_admin(struct omci_device *odev, bool up)
 	if (!odev)
 		return;
 
+	mutex_lock(&odev->lifecycle_lock);
 	spin_lock_bh(&odev->state_lock);
 	if (odev->started != up) {
 		WRITE_ONCE(odev->started, up);
 		odev->generation++;
 	}
 	spin_unlock_bh(&odev->state_lock);
+	mutex_unlock(&odev->lifecycle_lock);
 }
 EXPORT_SYMBOL_GPL(omci_device_set_admin);
 

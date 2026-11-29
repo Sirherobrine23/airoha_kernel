@@ -12,6 +12,7 @@ struct attribute_group;
 struct device;
 struct fwnode_handle;
 struct optical_frontend;
+struct optical_frontend_sub;
 
 #define OPTICAL_FRONTEND_CAP_TEMPERATURE	BIT(0)
 #define OPTICAL_FRONTEND_CAP_VOLTAGE		BIT(1)
@@ -207,6 +208,25 @@ struct optical_frontend_ops {
 			     struct optical_frontend_telemetry *telemetry);
 };
 
+/**
+ * struct optical_frontend_consumer_ops - asynchronous frontend lifecycle hooks
+ * @attached: invoked in process context when the target frontend registers
+ *            (or asynchronously right after subscribe if already registered)
+ * @ready: invoked in process context when the frontend reports async readiness
+ *         (for example after deferred firmware calibration completes)
+ * @detaching: invoked in process context before the frontend unregisters;
+ *             the consumer must stop using it and drop borrowed pointers
+ *
+ * Callbacks for one subscription are serialized against each other and against
+ * optical_frontend_unsubscribe(). They may sleep and invoke optical_frontend_*
+ * operations, but must not unsubscribe themselves from inside a callback.
+ */
+struct optical_frontend_consumer_ops {
+	void (*attached)(void *priv, struct optical_frontend *frontend);
+	void (*ready)(void *priv, struct optical_frontend *frontend);
+	void (*detaching)(void *priv, struct optical_frontend *frontend);
+};
+
 #if IS_REACHABLE(CONFIG_OPTICAL_FRONTEND)
 struct optical_frontend *
 devm_optical_frontend_register(struct device *dev,
@@ -219,6 +239,20 @@ devm_optical_frontend_get_optional(struct device *dev, const char *name);
 struct optical_frontend *
 devm_optical_frontend_get_by_fwnode(struct device *dev,
 				    const struct fwnode_handle *fwnode);
+
+struct optical_frontend_sub *
+optical_frontend_subscribe(struct device *dev, const char *name,
+			   const struct optical_frontend_consumer_ops *ops,
+			   void *priv);
+struct optical_frontend_sub *
+optical_frontend_subscribe_fwnode(struct fwnode_handle *fwnode,
+				  const struct optical_frontend_consumer_ops *ops,
+				  void *priv);
+void optical_frontend_unsubscribe(struct optical_frontend_sub *sub);
+void optical_frontend_notify_ready(struct optical_frontend *frontend);
+
+struct optical_frontend *optical_frontend_get(struct optical_frontend *frontend);
+void optical_frontend_put(struct optical_frontend *frontend);
 
 void *optical_frontend_get_drvdata(struct optical_frontend *frontend);
 struct optical_frontend *optical_frontend_from_dev(struct device *dev);
@@ -262,6 +296,42 @@ devm_optical_frontend_get_by_fwnode(struct device *dev,
 				    const struct fwnode_handle *fwnode)
 {
 	return ERR_PTR(-EOPNOTSUPP);
+}
+
+static inline struct optical_frontend_sub *
+optical_frontend_subscribe(struct device *dev, const char *name,
+			   const struct optical_frontend_consumer_ops *ops,
+			   void *priv)
+{
+	return NULL;
+}
+
+static inline struct optical_frontend_sub *
+optical_frontend_subscribe_fwnode(struct fwnode_handle *fwnode,
+				  const struct optical_frontend_consumer_ops *ops,
+				  void *priv)
+{
+	return NULL;
+}
+
+static inline void
+optical_frontend_unsubscribe(struct optical_frontend_sub *sub)
+{
+}
+
+static inline void
+optical_frontend_notify_ready(struct optical_frontend *frontend)
+{
+}
+
+static inline struct optical_frontend *
+optical_frontend_get(struct optical_frontend *frontend)
+{
+	return NULL;
+}
+
+static inline void optical_frontend_put(struct optical_frontend *frontend)
+{
 }
 
 static inline void *optical_frontend_get_drvdata(struct optical_frontend *frontend)

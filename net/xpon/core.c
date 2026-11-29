@@ -14,7 +14,6 @@
 #include <linux/optical_frontend.h>
 #include <linux/slab.h>
 #include <linux/rtnetlink.h>
-#include <linux/optical_frontend.h>
 #include <linux/property.h>
 #include <linux/string.h>
 #include <net/net_namespace.h>
@@ -25,14 +24,33 @@
 static LIST_HEAD(xpon_devices);
 static DEFINE_MUTEX(xpon_devices_lock);
 
-static void xpon_opticals_cleanup(struct xpon_device *xpon)
+static void xpon_opticals_unsubscribe(struct xpon_device *xpon)
 {
 	u16 i;
 
 	for (i = 0; i < xpon->num_optical; i++) {
 		struct xpon_optical_path *path = xpon->opticals[i];
 
-		put_device(path->dev);
+		if (path->sub) {
+			optical_frontend_unsubscribe(path->sub);
+			path->sub = NULL;
+		}
+	}
+}
+
+static void xpon_opticals_cleanup(struct xpon_device *xpon)
+{
+	u16 i;
+
+	xpon_opticals_unsubscribe(xpon);
+	for (i = 0; i < xpon->num_optical; i++) {
+		struct xpon_optical_path *path = xpon->opticals[i];
+
+		if (path->dev)
+			put_device(path->dev);
+		if (path->frontend)
+			optical_frontend_put(path->frontend);
+		fwnode_handle_put(path->fwnode);
 		kfree(path);
 	}
 	kfree(xpon->opticals);
@@ -129,6 +147,7 @@ struct xpon_device *xpon_device_alloc(struct device *parent, int priv_size)
 	xa_init(&xpon->endpoints);
 	xa_init(&xpon->rx_endpoints);
 	xpon_endpoint_work_init(xpon);
+	xpon_uni_work_init(xpon);
 	spin_lock_init(&xpon->state_lock);
 	mutex_init(&xpon->mode_lock);
 	xpon_activation_init(xpon);
@@ -254,86 +273,283 @@ static struct xpon_optical_path *xpon_optical_current(struct xpon_device *xpon)
 	return NULL;
 }
 
-/* The parent owns devm frontend consumer references; the xPON instance
- * additionally pins each class device until its final kref is released.
- * All optical selection, including a single legacy "pon" provider, is here.
+static void xpon_optical_attached(void *priv, struct optical_frontend *frontend)
+{
+	struct xpon_optical_path *path = priv;
+	struct xpon_device *xpon = path->xpon;
+	struct device *fe_dev;
+	unsigned long flags;
+	bool active;
+
+	fe_dev = get_device(optical_frontend_get_device(frontend));
+	if (!fe_dev)
+		return;
+
+	mutex_lock(&xpon->mode_lock);
+	if (READ_ONCE(xpon->unregistering)) {
+		mutex_unlock(&xpon->mode_lock);
+		put_device(fe_dev);
+		return;
+	}
+
+	optical_frontend_get(frontend);
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	path->frontend = frontend;
+	path->dev = fe_dev;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+	active = READ_ONCE(path->active);
+	if (active) {
+		xpon_sysfs_optical_changed(xpon, NULL);
+		if (xpon->ops && xpon->ops->optical_attached) {
+			int ret = xpon->ops->optical_attached(xpon, frontend);
+
+			if (ret)
+				dev_warn(xpon->parent,
+					 "failed to initialize attached optical frontend: %d\n",
+					 ret);
+		}
+	}
+	mutex_unlock(&xpon->mode_lock);
+
+	if (active) {
+		xpon_activation_optical_changed(xpon);
+		xpon_queue_event(xpon, XPON_EVENT_OPTICAL);
+	}
+}
+
+static void xpon_optical_ready(void *priv, struct optical_frontend *frontend)
+{
+	struct xpon_optical_path *path = priv;
+	struct xpon_device *xpon = path->xpon;
+	bool active = false;
+
+	mutex_lock(&xpon->mode_lock);
+	if (!READ_ONCE(xpon->unregistering) && READ_ONCE(path->active) &&
+	    READ_ONCE(path->frontend) == frontend) {
+		active = true;
+		if (xpon->ops && xpon->ops->optical_ready)
+			xpon->ops->optical_ready(xpon, frontend);
+	}
+	mutex_unlock(&xpon->mode_lock);
+
+	if (active) {
+		xpon_activation_optical_changed(xpon);
+		xpon_queue_event(xpon, XPON_EVENT_OPTICAL);
+	}
+}
+
+static void xpon_optical_detaching(void *priv, struct optical_frontend *frontend)
+{
+	struct xpon_optical_path *path = priv;
+	struct xpon_device *xpon = path->xpon;
+	struct optical_frontend *old_fe = NULL;
+	struct device *old_dev = NULL;
+	unsigned long flags;
+	bool active;
+
+	mutex_lock(&xpon->mode_lock);
+	active = READ_ONCE(path->active);
+	if (active && xpon->ops && xpon->ops->optical_detaching)
+		xpon->ops->optical_detaching(xpon, frontend);
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	if (path->frontend == frontend) {
+		old_fe = path->frontend;
+		old_dev = path->dev;
+		path->frontend = NULL;
+		path->dev = NULL;
+	}
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+	if (active && old_dev)
+		xpon_sysfs_optical_changed(xpon, old_dev);
+	mutex_unlock(&xpon->mode_lock);
+
+	if (active) {
+		xpon_activation_optical_changed(xpon);
+		xpon_queue_event(xpon, XPON_EVENT_OPTICAL);
+	}
+	if (old_dev)
+		put_device(old_dev);
+	if (old_fe)
+		optical_frontend_put(old_fe);
+}
+
+static const struct optical_frontend_consumer_ops xpon_optical_consumer_ops = {
+	.attached = xpon_optical_attached,
+	.ready = xpon_optical_ready,
+	.detaching = xpon_optical_detaching,
+};
+
+static int xpon_optical_resolve_fwnode(struct device *dev, const char *name,
+				       struct fwnode_handle **out_fwnode)
+{
+	struct fwnode_reference_args args;
+	struct fwnode_handle *fwnode;
+	int index = 0;
+	int ret;
+
+	*out_fwnode = NULL;
+	fwnode = dev_fwnode(dev);
+	if (!fwnode)
+		return 0;
+
+	if (name) {
+		index = fwnode_property_match_string(
+			fwnode, "optical-frontend-names", name);
+		if (index < 0) {
+			if (index == -EINVAL || index == -ENODATA ||
+			    index == -ENOENT)
+				return 0;
+			return index;
+		}
+	}
+
+	ret = fwnode_property_get_reference_args(fwnode, "optical-frontends",
+						 "#optical-frontend-cells",
+						 0, index, &args);
+	if (ret) {
+		if (ret == -ENOENT)
+			return 0;
+		return ret;
+	}
+
+	if (args.nargs) {
+		fwnode_handle_put(args.fwnode);
+		return -EINVAL;
+	}
+
+	*out_fwnode = args.fwnode;
+	return 0;
+}
+
+/* Parse the board's declared optical paths from firmware without blocking
+ * registration on LDDLA probe order. Frontends attach asynchronously once
+ * xpon_opticals_subscribe() runs.
  */
 static int xpon_opticals_init(struct xpon_device *xpon)
 {
 	struct device *dev = xpon->parent;
+	struct fwnode_handle *dev_node = dev_fwnode(dev);
 	struct xpon_optical_path *path;
-	struct optical_frontend *frontend;
-	const char *name;
+	struct fwnode_handle *fe_node;
+	const char **names = NULL;
 	unsigned long modes;
-	int count, ret, i, j;
+	int named, count, ret, i, j;
 
-	count = device_property_count_u32(dev, "optical-frontend-names");
-	if (count < 0 && count != -EINVAL && count != -ENOENT &&
-	    count != -ENODATA)
-		return count;
-	/* Without named paths, retain the DT's first unnamed provider. */
-	if (count <= 0)
+	if (!dev_node)
+		return 0;
+
+	named = fwnode_property_string_array_count(dev_node,
+						   "optical-frontend-names");
+	if (named < 0 && named != -EINVAL && named != -ENOENT &&
+	    named != -ENODATA)
+		return named;
+	if (named > 0) {
+		names = kcalloc(named, sizeof(*names), GFP_KERNEL);
+		if (!names)
+			return -ENOMEM;
+		ret = fwnode_property_read_string_array(dev_node,
+							"optical-frontend-names",
+							names, named);
+		if (ret < 0) {
+			kfree(names);
+			return ret;
+		}
+		count = named;
+	} else {
+		/* Without named paths, retain the DT's first unnamed provider. */
 		count = 1;
+	}
 
 	xpon->opticals = kcalloc(count, sizeof(*xpon->opticals), GFP_KERNEL);
-	if (!xpon->opticals)
+	if (!xpon->opticals) {
+		kfree(names);
 		return -ENOMEM;
+	}
 
 	for (i = 0; i < count; i++) {
-		ret = of_property_read_string_index(dev->of_node,
-					"optical-frontend-names", i, &name);
-		if (ret) {
-			if (i || (ret != -EINVAL && ret != -ENOENT &&
-				  ret != -ENODATA))
-				return ret;
-			name = NULL;
-		}
+		const char *name = names ? names[i] : NULL;
 
 		modes = xpon_optical_named_modes(name, xpon->modes);
-		if (!modes)
-			return dev_err_probe(dev, -EINVAL,
+		if (!modes) {
+			ret = dev_err_probe(dev, -EINVAL,
 				"unsupported optical frontend name %s\n",
 				name ?: "<none>");
+			goto out_free;
+		}
 		/* A protocol must never silently select the first of two BOBs. */
 		for (j = 0; j < xpon->num_optical; j++) {
-			if (xpon->opticals[j]->modes & modes)
-				return dev_err_probe(dev, -EINVAL,
+			if (xpon->opticals[j]->modes & modes) {
+				ret = dev_err_probe(dev, -EINVAL,
 					"optical path %s overlaps another path\n",
 					name ?: "<none>");
+				goto out_free;
+			}
 		}
 
-		frontend = devm_optical_frontend_get_optional(dev, name);
-		if (IS_ERR(frontend))
-			return dev_err_probe(dev, PTR_ERR(frontend),
-					     "failed to get optical frontend %s\n",
-					     name ?: "pon");
-		if (!frontend) {
-			if (name)
-				return dev_err_probe(dev, -EINVAL,
+		ret = xpon_optical_resolve_fwnode(dev, name, &fe_node);
+		if (ret) {
+			ret = dev_err_probe(dev, ret,
+					    "failed to resolve optical frontend %s\n",
+					    name ?: "pon");
+			goto out_free;
+		}
+		if (!fe_node) {
+			if (name) {
+				ret = dev_err_probe(dev, -EINVAL,
 					"optical frontend %s is not referenced\n", name);
+				goto out_free;
+			}
 			continue;
 		}
 
 		path = kzalloc(sizeof(*path), GFP_KERNEL);
-		if (!path)
-			return -ENOMEM;
-		path->frontend = frontend;
-		path->dev = get_device(optical_frontend_get_device(frontend));
-		if (!path->dev) {
-			kfree(path);
-			return -ENODEV;
+		if (!path) {
+			fwnode_handle_put(fe_node);
+			ret = -ENOMEM;
+			goto out_free;
 		}
+		path->xpon = xpon;
+		path->fwnode = fe_node;
 		path->modes = modes;
 		xpon->opticals[xpon->num_optical++] = path;
 	}
 
 	if (xpon->num_optical &&
-	    !xpon_optical_for_mode(xpon, xpon->state.mode))
-		return dev_err_probe(dev, -EINVAL,
+	    !xpon_optical_for_mode(xpon, xpon->state.mode)) {
+		ret = dev_err_probe(dev, -EINVAL,
 				"no optical path supports initial PON mode\n");
+		goto out_free;
+	}
 
 	xpon_opticals_set_active(xpon,
 			xpon_optical_for_mode(xpon, xpon->state.mode));
+	ret = 0;
+out_free:
+	kfree(names);
+	return ret;
+}
+
+static int xpon_opticals_subscribe(struct xpon_device *xpon)
+{
+	u16 i;
+
+	for (i = 0; i < xpon->num_optical; i++) {
+		struct xpon_optical_path *path = xpon->opticals[i];
+		struct optical_frontend_sub *sub;
+
+		sub = optical_frontend_subscribe_fwnode(path->fwnode,
+						&xpon_optical_consumer_ops,
+						path);
+		if (IS_ERR(sub)) {
+			xpon_opticals_unsubscribe(xpon);
+			return PTR_ERR(sub);
+		}
+		path->sub = sub;
+	}
+
 	return 0;
 }
 
@@ -456,6 +672,17 @@ int xpon_device_register_allocated(struct xpon_device *xpon)
 	list_add_tail(&xpon->list, &xpon_devices);
 	xpon->registered = true;
 	mutex_unlock(&xpon_devices_lock);
+
+	ret = xpon_opticals_subscribe(xpon);
+	if (ret) {
+		mutex_lock(&xpon_devices_lock);
+		list_del_init(&xpon->list);
+		xpon->registered = false;
+		mutex_unlock(&xpon_devices_lock);
+		xpon_sysfs_unregister(xpon);
+		goto err_uni;
+	}
+
 	xpon_leds_update(xpon, &xpon->state);
 	dev_info(xpon->parent, "registered xPON device for %s\n",
 		 xpon->netdev->name);
@@ -490,7 +717,9 @@ void xpon_device_unregister(struct xpon_device *xpon)
 	mutex_unlock(&xpon_devices_lock);
 	xpon_endpoints_cleanup(xpon);
 	rtnl_unlock();
+	xpon_opticals_unsubscribe(xpon);
 	cancel_work_sync(&xpon->notify_work);
+	xpon_uni_work_cleanup(xpon);
 	xpon_endpoint_work_cleanup(xpon);
 	xpon_sysfs_unregister(xpon);
 	xpon_unis_cleanup(xpon);
@@ -595,7 +824,7 @@ struct optical_frontend *xpon_device_optical_frontend(struct xpon_device *xpon)
 	if (!xpon)
 		return NULL;
 	path = xpon_optical_current(xpon);
-	return path ? path->frontend : NULL;
+	return path ? READ_ONCE(path->frontend) : NULL;
 }
 EXPORT_SYMBOL_GPL(xpon_device_optical_frontend);
 
@@ -606,7 +835,7 @@ struct device *xpon_device_optical(struct xpon_device *xpon)
 	if (!xpon)
 		return NULL;
 	path = xpon_optical_current(xpon);
-	return path ? path->dev : NULL;
+	return path ? READ_ONCE(path->dev) : NULL;
 }
 EXPORT_SYMBOL_GPL(xpon_device_optical);
 
@@ -618,9 +847,48 @@ struct optical_frontend *xpon_device_optical_frontend_for_mode(
 	if (!xpon || !xpon_mode_valid(mode))
 		return NULL;
 	path = xpon_optical_for_mode(xpon, mode);
-	return path ? path->frontend : NULL;
+	return path ? READ_ONCE(path->frontend) : NULL;
 }
 EXPORT_SYMBOL_GPL(xpon_device_optical_frontend_for_mode);
+
+struct optical_frontend *xpon_device_get_optical_frontend(
+				struct xpon_device *xpon, enum xpon_mode mode)
+{
+	struct xpon_optical_path *path;
+	struct optical_frontend *frontend = NULL;
+	unsigned long flags;
+
+	if (!xpon || !xpon_mode_valid(mode))
+		return NULL;
+	path = xpon_optical_for_mode(xpon, mode);
+	if (!path)
+		return NULL;
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	if (path->frontend)
+		frontend = optical_frontend_get(path->frontend);
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+	return frontend;
+}
+EXPORT_SYMBOL_GPL(xpon_device_get_optical_frontend);
+
+bool xpon_optical_active_ready(struct xpon_device *xpon)
+{
+	struct xpon_optical_path *path;
+
+	if (!xpon)
+		return false;
+	if (!xpon->num_optical)
+		return true;
+	path = xpon_optical_current(xpon);
+	return path && READ_ONCE(path->frontend) != NULL;
+}
+
+bool xpon_device_optical_ready(struct xpon_device *xpon)
+{
+	return xpon_optical_active_ready(xpon);
+}
+EXPORT_SYMBOL_GPL(xpon_device_optical_ready);
 
 bool xpon_device_mode_faulted(struct xpon_device *xpon)
 {

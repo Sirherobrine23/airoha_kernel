@@ -5275,7 +5275,7 @@ static bool airoha_xpon_remove_service(struct airoha_gdm_dev *port,
 		rule = &port->xpon_services.rules[i];
 		tagged = rule->tag_untagged;
 		if (gem_port_id)
-			*gem_port_id = rule->gem_port_id;
+			*gem_port_id = tagged ? U16_MAX : rule->gem_port_id;
 		airoha_xpon_forget_cookie(&port->xpon_services, cookie);
 		/* The rule goes with its last cookie. */
 		if (tagged && !rule->valid) {

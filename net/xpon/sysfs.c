@@ -297,6 +297,8 @@ int xpon_sysfs_register(struct xpon_device *xpon)
 		if (ret)
 			dev_warn(xpon->parent,
 				 "failed to create optical xPON link: %d\n", ret);
+		else
+			xpon->optical_link_created = true;
 	}
 
 	return 0;
@@ -306,27 +308,36 @@ int xpon_sysfs_register(struct xpon_device *xpon)
 void xpon_sysfs_optical_changed(struct xpon_device *xpon,
 				struct device *previous)
 {
+	struct device *optical;
 	int ret;
 
+	(void)previous;
 	if (!xpon->class_dev)
 		return;
-	if (previous)
+	if (xpon->optical_link_created) {
 		sysfs_remove_link(&xpon->class_dev->kobj, "optical");
-	if (!xpon_device_optical(xpon))
+		xpon->optical_link_created = false;
+	}
+	optical = xpon_device_optical(xpon);
+	if (!optical)
 		return;
 	ret = sysfs_create_link(&xpon->class_dev->kobj,
-				&xpon_device_optical(xpon)->kobj, "optical");
+				&optical->kobj, "optical");
 	if (ret)
 		dev_warn(xpon->parent, "failed to switch optical symlink: %d\n",
 			 ret);
+	else
+		xpon->optical_link_created = true;
 }
 
 void xpon_sysfs_unregister(struct xpon_device *xpon)
 {
 	if (!xpon->class_dev)
 		return;
-	if (xpon_device_optical(xpon))
+	if (xpon->optical_link_created) {
 		sysfs_remove_link(&xpon->class_dev->kobj, "optical");
+		xpon->optical_link_created = false;
+	}
 	device_unregister(xpon->class_dev);
 	xpon->class_dev = NULL;
 }

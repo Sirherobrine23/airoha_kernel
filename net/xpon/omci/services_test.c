@@ -28,6 +28,7 @@ struct omci_services_test_context {
 	u16 fail_restore_gem;
 	u32 fail_delete_cookie;
 	unsigned int replace_calls;
+	unsigned int delete_calls;
 };
 
 static int omci_services_test_validate(struct omci_device *odev,
@@ -70,6 +71,7 @@ static int omci_services_test_delete(struct omci_device *odev, u32 cookie)
 	struct omci_services_test_context *ctx = odev->priv;
 	int i;
 
+	ctx->delete_calls++;
 	if (cookie == ctx->fail_delete_cookie) {
 		ctx->fail_delete_cookie = 0;
 		return -EIO;
@@ -1197,9 +1199,51 @@ static void omci_services_ani_network_paths_test(struct kunit *test)
 	}
 }
 
+static void omci_services_me78_changed_test(struct kunit *test)
+{
+	struct omci_services_test_context *ctx = test->priv;
+	struct omci_service_state *old_state, *new_state;
+	struct omci_service_state *stored;
+
+	old_state = kzalloc(sizeof(*old_state), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, old_state);
+	ctx->fail_gem = U16_MAX;
+	ctx->fail_restore_gem = U16_MAX;
+	old_state->config.cookie = 0x7801;
+	old_state->config.tag_untagged = true;
+	old_state->config.tag_tci = 100;
+	old_state->config.strip_downstream = true;
+	KUNIT_ASSERT_FALSE(test, xa_is_err(xa_store(&ctx->odev.agent.services,
+						    old_state->config.cookie,
+						    old_state, GFP_KERNEL)));
+	KUNIT_ASSERT_EQ(test,
+			omci_services_test_replace(&ctx->odev, &old_state->config),
+			0);
+	ctx->delete_calls = 0;
+	ctx->replace_calls = 0;
+
+	new_state = kzalloc(sizeof(*new_state), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, new_state);
+	new_state->config = old_state->config;
+	new_state->config.tag_tci = 200;
+	KUNIT_ASSERT_FALSE(test, xa_is_err(xa_store(&ctx->desired,
+						    new_state->config.cookie,
+						    new_state, GFP_KERNEL)));
+
+	KUNIT_ASSERT_EQ(test, omci_services_test_apply(ctx), 0);
+	KUNIT_EXPECT_EQ(test, ctx->delete_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->replace_calls, 1U);
+	stored = xa_load(&ctx->odev.agent.services, 0x7801);
+	KUNIT_ASSERT_NOT_NULL(test, stored);
+	KUNIT_EXPECT_EQ(test, stored->config.tag_tci, (u16)200);
+	KUNIT_EXPECT_TRUE(test, stored->config.tag_untagged);
+	KUNIT_EXPECT_TRUE(test, stored->config.strip_downstream);
+}
+
 static struct kunit_case omci_services_test_cases[] = {
 	KUNIT_CASE(omci_services_full_reprovision_test),
 	KUNIT_CASE(omci_services_changed_cookie_test),
+	KUNIT_CASE(omci_services_me78_changed_test),
 	KUNIT_CASE(omci_services_preflight_test),
 	KUNIT_CASE(omci_services_rollback_test),
 	KUNIT_CASE(omci_services_restore_failure_test),

@@ -10,11 +10,13 @@
 #include <uapi/linux/xpon.h>
 
 struct device;
+struct fwnode_handle;
 struct led_classdev;
 struct net_device;
 struct notifier_block;
 struct xpon_device;
 struct optical_frontend;
+struct optical_frontend_sub;
 
 #define XPON_MODE_CAP(_mode)	((unsigned long)(_mode))
 
@@ -201,6 +203,12 @@ struct xpon_device_limits {
  * @hw_fallback: recover a safe mode after either transition callback fails;
  *               report the mode actually recovered in @recovered
  * @get_mode: read the hardware-selected mode
+ * @optical_attached: optional callback invoked under mode_lock when the active
+ *                    optical frontend registers asynchronously
+ * @optical_ready: optional callback invoked under mode_lock when the active
+ *                 optical frontend reports async readiness (e.g. calibration)
+ * @optical_detaching: optional callback invoked under mode_lock before the
+ *                     active optical frontend unregisters
  * @vlan_domain: UNI packets need OMCI treatment; ANI packets already carry
  *               network-side VLANs. Zero preserves the UNI rewrite contract.
  * @validate_vlans: optional read-only validation of the complete VLAN rule set
@@ -232,6 +240,12 @@ struct xpon_device_ops {
 			   enum xpon_mode *recovered);
 	int (*set_mode)(struct xpon_device *xpon, enum xpon_mode mode);
 	int (*get_mode)(struct xpon_device *xpon, enum xpon_mode *mode);
+	int (*optical_attached)(struct xpon_device *xpon,
+				struct optical_frontend *frontend);
+	void (*optical_ready)(struct xpon_device *xpon,
+			      struct optical_frontend *frontend);
+	void (*optical_detaching)(struct xpon_device *xpon,
+				  struct optical_frontend *frontend);
 	enum xpon_vlan_domain vlan_domain;
 	int (*validate_vlans)(struct xpon_device *xpon,
 			      const struct xpon_vlan_config *configs, size_t count);
@@ -272,6 +286,9 @@ bool xpon_device_activation_allowed(struct xpon_device *xpon);
 
 /* Each physical BOB/LDDLA may support a different set of PON modes. */
 struct xpon_optical_path {
+	struct xpon_device *xpon;
+	struct fwnode_handle *fwnode;
+	struct optical_frontend_sub *sub;
 	struct device *dev;
 	struct optical_frontend *frontend;
 	unsigned long modes;
@@ -320,6 +337,10 @@ struct optical_frontend *xpon_device_optical_frontend(struct xpon_device *xpon);
 /* Borrowed candidate frontend; intended for use inside mode callbacks. */
 struct optical_frontend *xpon_device_optical_frontend_for_mode(
 				struct xpon_device *xpon, enum xpon_mode mode);
+/* Refcounted frontend lookup; release with optical_frontend_put(). */
+struct optical_frontend *xpon_device_get_optical_frontend(
+				struct xpon_device *xpon, enum xpon_mode mode);
+bool xpon_device_optical_ready(struct xpon_device *xpon);
 bool xpon_device_mode_faulted(struct xpon_device *xpon);
 struct device *xpon_device_optical(struct xpon_device *xpon);
 

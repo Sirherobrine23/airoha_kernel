@@ -98,24 +98,93 @@ struct net_device *xpon_uni_get_netdev(struct xpon_device *xpon, u32 id)
 	return of_find_net_device_by_node(xpon->unis[id - 1].node);
 }
 
-int xpon_uni_set_admin(struct xpon_device *xpon, u32 id, bool enabled)
+static int xpon_uni_apply_admin_rtnl(struct xpon_device *xpon, u32 id,
+				     bool enabled)
 {
 	struct net_device *dev;
 	int ret;
 
-	/* Protocol work can be drained by a mode switch holding RTNL. */
-	if (!rtnl_trylock())
-		return -EAGAIN;
+	ASSERT_RTNL();
 	dev = xpon_uni_get_netdev(xpon, id);
-	if (!dev) {
-		ret = -ENODEV;
-		goto out;
-	}
+	if (!dev)
+		return -ENODEV;
 	ret = dev_change_flags(dev, enabled ? dev->flags | IFF_UP :
 			      dev->flags & ~IFF_UP, NULL);
 	put_device(&dev->dev);
-out:
-	rtnl_unlock();
 	return ret;
+}
+
+static void xpon_uni_work_fn(struct work_struct *work)
+{
+	struct xpon_device *xpon =
+		container_of(work, struct xpon_device, uni_work);
+	unsigned int i;
+
+	rtnl_lock();
+	if (READ_ONCE(xpon->unregistering)) {
+		rtnl_unlock();
+		return;
+	}
+	for (i = 0; i < xpon->uni_count; i++) {
+		unsigned long flags;
+		bool pending, enabled;
+		int ret;
+
+		spin_lock_irqsave(&xpon->state_lock, flags);
+		pending = xpon->unis[i].admin_pending;
+		enabled = xpon->unis[i].admin_enabled;
+		xpon->unis[i].admin_pending = false;
+		spin_unlock_irqrestore(&xpon->state_lock, flags);
+		if (!pending)
+			continue;
+
+		ret = xpon_uni_apply_admin_rtnl(xpon, i + 1, enabled);
+		if (ret)
+			dev_warn(xpon->parent,
+				 "deferred UNI %u admin %s failed: %d\n",
+				 i + 1, enabled ? "up" : "down", ret);
+	}
+	rtnl_unlock();
+}
+
+void xpon_uni_work_init(struct xpon_device *xpon)
+{
+	INIT_WORK(&xpon->uni_work, xpon_uni_work_fn);
+}
+
+void xpon_uni_work_cleanup(struct xpon_device *xpon)
+{
+	cancel_work_sync(&xpon->uni_work);
+}
+
+int xpon_uni_set_admin(struct xpon_device *xpon, u32 id, bool enabled)
+{
+	unsigned long flags;
+	int ret;
+
+	if (!xpon || !id || id > xpon->uni_count)
+		return -EINVAL;
+	if (READ_ONCE(xpon->unregistering))
+		return -ENODEV;
+
+	/* Protocol work can be drained by a mode switch holding RTNL.
+	 * Apply synchronously when RTNL is free; otherwise coalesce into
+	 * a worker instead of failing the OMCI SET with -EAGAIN.
+	 */
+	if (rtnl_trylock()) {
+		spin_lock_irqsave(&xpon->state_lock, flags);
+		xpon->unis[id - 1].admin_pending = false;
+		spin_unlock_irqrestore(&xpon->state_lock, flags);
+		ret = xpon_uni_apply_admin_rtnl(xpon, id, enabled);
+		rtnl_unlock();
+		return ret;
+	}
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	xpon->unis[id - 1].admin_enabled = enabled;
+	xpon->unis[id - 1].admin_pending = true;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+	schedule_work(&xpon->uni_work);
+	return 0;
 }
 EXPORT_SYMBOL_GPL(xpon_uni_set_admin);
