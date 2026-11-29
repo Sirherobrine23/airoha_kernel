@@ -195,7 +195,7 @@ static void xpon_mode_invalid_requests(struct kunit *test)
 	struct xpon_mode_test_ctx *ctx = test->priv;
 	const u32 modes[] = {
 		0, 1, XPON_MODE_GPON | XPON_MODE_XGSPON,
-		XPON_MODE_50GEPON << 1, U32_MAX,
+		XPON_MODE_TURBO_EPON << 1, U32_MAX,
 	};
 	int i;
 

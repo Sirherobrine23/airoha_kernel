@@ -305,6 +305,7 @@ static void ux3320_fw_cb(const struct firmware *fw, void *context)
 {
 	struct ux3320 *priv = context;
 	struct device *dev = &priv->client->dev;
+	bool notify = false;
 	int ret;
 
 	if (!fw) {
@@ -317,12 +318,15 @@ static void ux3320_fw_cb(const struct firmware *fw, void *context)
 		ret = ux3320_apply_image(priv, fw->data, fw->size);
 		if (!ret) {
 			priv->calibrated = true;
+			notify = true;
 			dev_info(dev, "calibrated register image loaded\n");
 		} else {
 			dev_err(dev, "failed to apply calibrated register image: %d\n", ret);
 		}
 	}
 	mutex_unlock(&priv->lock);
+	if (notify && priv->frontend)
+		optical_frontend_notify_ready(priv->frontend);
 	release_firmware(fw);
 }
 

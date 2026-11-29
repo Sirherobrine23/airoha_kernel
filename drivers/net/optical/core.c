@@ -15,6 +15,8 @@
 #include <linux/err.h>
 #include <linux/idr.h>
 #include <linux/jiffies.h>
+#include <linux/kref.h>
+#include <linux/list.h>
 #include <linux/log2.h>
 #include <linux/module.h>
 #include <linux/minmax.h>
@@ -24,6 +26,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
+#include <linux/workqueue.h>
 
 struct optical_frontend {
 	struct device dev;
@@ -32,7 +35,9 @@ struct optical_frontend {
 	const struct optical_frontend_ops *ops;
 	void *drvdata;
 
+	struct list_head list;
 	struct mutex op_lock; /* serializes provider callbacks and shared state */
+	bool registered;
 	struct optical_frontend_mode mode;
 	bool mode_valid;
 
@@ -43,7 +48,26 @@ struct optical_frontend {
 	int id;
 };
 
+struct optical_frontend_sub {
+	struct list_head list;
+	struct kref ref;
+	struct fwnode_handle *fwnode;
+	const struct optical_frontend_consumer_ops *ops;
+	void *priv;
+	/* Serializes callbacks with each other, unregister and unsubscribe. */
+	struct mutex cb_lock;
+	struct work_struct work;
+	struct optical_frontend *bound;
+	struct optical_frontend *notified;
+	bool pending_attach;
+	bool pending_ready;
+	bool unsubscribed;
+};
+
 static DEFINE_IDA(optical_frontend_ida);
+static DEFINE_MUTEX(optical_frontends_lock);
+static LIST_HEAD(optical_frontends);
+static LIST_HEAD(optical_frontend_subs);
 
 static const char *optical_frontend_protocol_name(enum optical_frontend_protocol protocol)
 {
@@ -267,9 +291,91 @@ static const struct class optical_frontend_class = {
 	.dev_groups = optical_frontend_groups,
 };
 
+static void optical_frontend_sub_release(struct kref *ref)
+{
+	struct optical_frontend_sub *sub =
+		container_of(ref, struct optical_frontend_sub, ref);
+
+	fwnode_handle_put(sub->fwnode);
+	kfree(sub);
+}
+
+static void optical_frontend_sub_work(struct work_struct *work)
+{
+	struct optical_frontend_sub *sub =
+		container_of(work, struct optical_frontend_sub, work);
+	struct optical_frontend *frontend;
+	bool do_attach, do_ready;
+
+	mutex_lock(&sub->cb_lock);
+	mutex_lock(&optical_frontends_lock);
+	if (sub->unsubscribed) {
+		mutex_unlock(&optical_frontends_lock);
+		mutex_unlock(&sub->cb_lock);
+		return;
+	}
+	frontend = sub->bound;
+	do_attach = sub->pending_attach;
+	do_ready = sub->pending_ready;
+	sub->pending_attach = false;
+	sub->pending_ready = false;
+	if (frontend)
+		get_device(&frontend->dev);
+	mutex_unlock(&optical_frontends_lock);
+
+	if (frontend) {
+		if (do_attach && sub->notified != frontend) {
+			sub->notified = frontend;
+			if (sub->ops->attached)
+				sub->ops->attached(sub->priv, frontend);
+		}
+		if (do_ready && sub->notified == frontend && sub->ops->ready)
+			sub->ops->ready(sub->priv, frontend);
+		put_device(&frontend->dev);
+	}
+	mutex_unlock(&sub->cb_lock);
+}
+
 static void optical_frontend_unregister(void *data)
 {
 	struct optical_frontend *frontend = data;
+
+	/* Drain in-flight provider ops before the provider frees drvdata. */
+	mutex_lock(&frontend->op_lock);
+	frontend->registered = false;
+	mutex_unlock(&frontend->op_lock);
+
+	mutex_lock(&optical_frontends_lock);
+	list_del_init(&frontend->list);
+	for (;;) {
+		struct optical_frontend_sub *sub = NULL, *iter;
+
+		list_for_each_entry(iter, &optical_frontend_subs, list) {
+			if (iter->bound == frontend) {
+				sub = iter;
+				kref_get(&sub->ref);
+				sub->bound = NULL;
+				sub->pending_attach = false;
+				sub->pending_ready = false;
+				break;
+			}
+		}
+		mutex_unlock(&optical_frontends_lock);
+		if (!sub)
+			break;
+
+		mutex_lock(&sub->cb_lock);
+		if (!sub->unsubscribed && sub->notified == frontend) {
+			sub->notified = NULL;
+			if (sub->ops->detaching)
+				sub->ops->detaching(sub->priv, frontend);
+		}
+		mutex_unlock(&sub->cb_lock);
+
+		put_device(&frontend->dev);
+		kref_put(&sub->ref, optical_frontend_sub_release);
+		mutex_lock(&optical_frontends_lock);
+	}
 
 	device_unregister(&frontend->dev);
 }
@@ -288,6 +394,7 @@ devm_optical_frontend_register(struct device *dev,
 			       void *drvdata)
 {
 	struct optical_frontend *frontend;
+	struct optical_frontend_sub *sub;
 	int ret;
 
 	if (!dev || !desc || !desc->name || !ops)
@@ -308,7 +415,9 @@ devm_optical_frontend_register(struct device *dev,
 	frontend->desc = desc;
 	frontend->ops = ops;
 	frontend->drvdata = drvdata;
+	INIT_LIST_HEAD(&frontend->list);
 	mutex_init(&frontend->op_lock);
+	frontend->registered = true;
 
 	device_initialize(&frontend->dev);
 	frontend->dev.class = &optical_frontend_class;
@@ -327,6 +436,19 @@ devm_optical_frontend_register(struct device *dev,
 				       frontend);
 	if (ret)
 		return ERR_PTR(ret);
+
+	mutex_lock(&optical_frontends_lock);
+	list_add_tail(&frontend->list, &optical_frontends);
+	list_for_each_entry(sub, &optical_frontend_subs, list) {
+		if (!sub->unsubscribed && !sub->bound &&
+		    sub->fwnode == dev_fwnode(&frontend->dev)) {
+			get_device(&frontend->dev);
+			sub->bound = frontend;
+			sub->pending_attach = true;
+			schedule_work(&sub->work);
+		}
+	}
+	mutex_unlock(&optical_frontends_lock);
 
 	dev_dbg(dev, "registered optical frontend %s as %s\n",
 		desc->name, dev_name(&frontend->dev));
@@ -374,6 +496,51 @@ devm_optical_frontend_get_by_fwnode(struct device *dev,
 }
 EXPORT_SYMBOL_GPL(devm_optical_frontend_get_by_fwnode);
 
+static int optical_frontend_resolve_fwnode(struct device *dev, const char *name,
+					   struct fwnode_handle **out_fwnode)
+{
+	struct fwnode_reference_args args;
+	struct fwnode_handle *fwnode;
+	int index = 0;
+	int ret;
+
+	*out_fwnode = NULL;
+	if (!dev)
+		return -EINVAL;
+
+	fwnode = dev_fwnode(dev);
+	if (!fwnode)
+		return 0;
+
+	if (name) {
+		index = fwnode_property_match_string(
+			fwnode, "optical-frontend-names", name);
+		if (index < 0) {
+			if (index == -EINVAL || index == -ENODATA ||
+			    index == -ENOENT)
+				return 0;
+			return index;
+		}
+	}
+
+	ret = fwnode_property_get_reference_args(fwnode, "optical-frontends",
+						 "#optical-frontend-cells",
+						 0, index, &args);
+	if (ret) {
+		if (ret == -ENOENT)
+			return 0;
+		return ret;
+	}
+
+	if (args.nargs) {
+		fwnode_handle_put(args.fwnode);
+		return -EINVAL;
+	}
+
+	*out_fwnode = args.fwnode;
+	return 0;
+}
+
 /**
  * devm_optical_frontend_get_optional() - obtain a named frontend consumer
  * @dev: consumer device
@@ -389,50 +556,152 @@ EXPORT_SYMBOL_GPL(devm_optical_frontend_get_by_fwnode);
 struct optical_frontend *
 devm_optical_frontend_get_optional(struct device *dev, const char *name)
 {
-	struct fwnode_reference_args args;
 	struct optical_frontend *frontend;
 	struct fwnode_handle *fwnode;
-	int index = 0;
 	int ret;
 
-	if (!dev)
-		return ERR_PTR(-EINVAL);
-
-	fwnode = dev_fwnode(dev);
+	ret = optical_frontend_resolve_fwnode(dev, name, &fwnode);
+	if (ret)
+		return ERR_PTR(ret);
 	if (!fwnode)
 		return NULL;
 
-	if (name) {
-		index = fwnode_property_match_string(
-			fwnode, "optical-frontend-names", name);
-		if (index < 0) {
-			if (index == -EINVAL || index == -ENODATA ||
-			    index == -ENOENT)
-				return NULL;
-			return ERR_PTR(index);
-		}
-	}
-
-	ret = fwnode_property_get_reference_args(fwnode, "optical-frontends",
-						 "#optical-frontend-cells",
-						 0, index, &args);
-	if (ret) {
-		if (ret == -ENOENT)
-			return NULL;
-		return ERR_PTR(ret);
-	}
-
-	if (args.nargs) {
-		fwnode_handle_put(args.fwnode);
-		return ERR_PTR(-EINVAL);
-	}
-
-	frontend = devm_optical_frontend_get_by_fwnode(dev, args.fwnode);
-	fwnode_handle_put(args.fwnode);
+	frontend = devm_optical_frontend_get_by_fwnode(dev, fwnode);
+	fwnode_handle_put(fwnode);
 
 	return frontend;
 }
 EXPORT_SYMBOL_GPL(devm_optical_frontend_get_optional);
+
+struct optical_frontend_sub *
+optical_frontend_subscribe_fwnode(struct fwnode_handle *fwnode,
+				  const struct optical_frontend_consumer_ops *ops,
+				  void *priv)
+{
+	struct optical_frontend *frontend;
+	struct optical_frontend_sub *sub;
+
+	if (!fwnode || !ops)
+		return ERR_PTR(-EINVAL);
+
+	sub = kzalloc(sizeof(*sub), GFP_KERNEL);
+	if (!sub)
+		return ERR_PTR(-ENOMEM);
+
+	INIT_LIST_HEAD(&sub->list);
+	kref_init(&sub->ref);
+	sub->fwnode = fwnode_handle_get(fwnode);
+	sub->ops = ops;
+	sub->priv = priv;
+	mutex_init(&sub->cb_lock);
+	INIT_WORK(&sub->work, optical_frontend_sub_work);
+
+	mutex_lock(&optical_frontends_lock);
+	list_add_tail(&sub->list, &optical_frontend_subs);
+	list_for_each_entry(frontend, &optical_frontends, list) {
+		if (dev_fwnode(&frontend->dev) == fwnode) {
+			get_device(&frontend->dev);
+			sub->bound = frontend;
+			sub->pending_attach = true;
+			schedule_work(&sub->work);
+			break;
+		}
+	}
+	mutex_unlock(&optical_frontends_lock);
+
+	return sub;
+}
+EXPORT_SYMBOL_GPL(optical_frontend_subscribe_fwnode);
+
+struct optical_frontend_sub *
+optical_frontend_subscribe(struct device *dev, const char *name,
+			   const struct optical_frontend_consumer_ops *ops,
+			   void *priv)
+{
+	struct optical_frontend_sub *sub;
+	struct fwnode_handle *fwnode;
+	int ret;
+
+	if (!ops)
+		return ERR_PTR(-EINVAL);
+
+	ret = optical_frontend_resolve_fwnode(dev, name, &fwnode);
+	if (ret)
+		return ERR_PTR(ret);
+	if (!fwnode)
+		return NULL;
+
+	sub = optical_frontend_subscribe_fwnode(fwnode, ops, priv);
+	fwnode_handle_put(fwnode);
+	return sub;
+}
+EXPORT_SYMBOL_GPL(optical_frontend_subscribe);
+
+void optical_frontend_unsubscribe(struct optical_frontend_sub *sub)
+{
+	struct optical_frontend *frontend;
+
+	if (!sub)
+		return;
+
+	mutex_lock(&optical_frontends_lock);
+	sub->unsubscribed = true;
+	list_del_init(&sub->list);
+	frontend = sub->bound;
+	sub->bound = NULL;
+	sub->pending_attach = false;
+	sub->pending_ready = false;
+	mutex_unlock(&optical_frontends_lock);
+
+	cancel_work_sync(&sub->work);
+
+	mutex_lock(&sub->cb_lock);
+	sub->unsubscribed = true;
+	sub->notified = NULL;
+	mutex_unlock(&sub->cb_lock);
+
+	if (frontend)
+		put_device(&frontend->dev);
+	kref_put(&sub->ref, optical_frontend_sub_release);
+}
+EXPORT_SYMBOL_GPL(optical_frontend_unsubscribe);
+
+void optical_frontend_notify_ready(struct optical_frontend *frontend)
+{
+	struct optical_frontend_sub *sub;
+
+	if (!frontend)
+		return;
+
+	mutex_lock(&optical_frontends_lock);
+	if (!list_empty(&frontend->list)) {
+		list_for_each_entry(sub, &optical_frontend_subs, list) {
+			if (!sub->unsubscribed && sub->bound == frontend) {
+				sub->pending_ready = true;
+				schedule_work(&sub->work);
+			}
+		}
+	}
+	mutex_unlock(&optical_frontends_lock);
+}
+EXPORT_SYMBOL_GPL(optical_frontend_notify_ready);
+
+struct optical_frontend *optical_frontend_get(struct optical_frontend *frontend)
+{
+	if (!frontend)
+		return NULL;
+
+	get_device(&frontend->dev);
+	return frontend;
+}
+EXPORT_SYMBOL_GPL(optical_frontend_get);
+
+void optical_frontend_put(struct optical_frontend *frontend)
+{
+	if (frontend)
+		put_device(&frontend->dev);
+}
+EXPORT_SYMBOL_GPL(optical_frontend_put);
 
 void *optical_frontend_get_drvdata(struct optical_frontend *frontend)
 {
@@ -483,6 +752,10 @@ int optical_frontend_set_mode(struct optical_frontend *frontend,
 		return -EOPNOTSUPP;
 
 	mutex_lock(&frontend->op_lock);
+	if (!frontend->registered) {
+		mutex_unlock(&frontend->op_lock);
+		return -ENODEV;
+	}
 	if (frontend->ops->set_mode)
 		ret = frontend->ops->set_mode(frontend, mode);
 	if (!ret) {
@@ -503,6 +776,10 @@ int optical_frontend_get_mode(struct optical_frontend *frontend,
 		return -EINVAL;
 
 	mutex_lock(&frontend->op_lock);
+	if (!frontend->registered) {
+		mutex_unlock(&frontend->op_lock);
+		return -ENODEV;
+	}
 	if (!frontend->mode_valid) {
 		mutex_unlock(&frontend->op_lock);
 		return -ENODATA;
@@ -517,18 +794,21 @@ EXPORT_SYMBOL_GPL(optical_frontend_get_mode);
 int optical_frontend_get_modes(struct optical_frontend *frontend,
 			       u32 *modes)
 {
-	int ret;
+	int ret = 0;
 
 	if (!frontend || !modes)
 		return -EINVAL;
 
 	mutex_lock(&frontend->op_lock);
-	if (frontend->ops->get_protocols)
+	if (!frontend->registered) {
+		ret = -ENODEV;
+	} else if (frontend->ops->get_protocols) {
 		ret = frontend->ops->get_protocols(frontend, modes);
-	else if (frontend->desc && frontend->desc->protocols) {
+	} else if (frontend->desc && frontend->desc->protocols) {
 		*modes = frontend->desc->protocols;
-	} else
+	} else {
 		ret = -ENODATA;
+	}
 	mutex_unlock(&frontend->op_lock);
 
 	return ret;
@@ -545,6 +825,10 @@ int optical_frontend_tx_enable(struct optical_frontend *frontend, bool enable)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&frontend->op_lock);
+	if (!frontend->registered) {
+		mutex_unlock(&frontend->op_lock);
+		return -ENODEV;
+	}
 	ret = frontend->ops->tx_enable(frontend, enable);
 	frontend->telemetry_cache_valid = false;
 	mutex_unlock(&frontend->op_lock);
@@ -563,6 +847,10 @@ int optical_frontend_tx_rearm(struct optical_frontend *frontend)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&frontend->op_lock);
+	if (!frontend->registered) {
+		mutex_unlock(&frontend->op_lock);
+		return -ENODEV;
+	}
 	ret = frontend->ops->tx_rearm(frontend);
 	frontend->telemetry_cache_valid = false;
 	mutex_unlock(&frontend->op_lock);
@@ -581,6 +869,10 @@ int optical_frontend_tx_timing_calibrate(struct optical_frontend *frontend)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&frontend->op_lock);
+	if (!frontend->registered) {
+		mutex_unlock(&frontend->op_lock);
+		return -ENODEV;
+	}
 	ret = frontend->ops->tx_timing_calibrate(frontend);
 	frontend->telemetry_cache_valid = false;
 	mutex_unlock(&frontend->op_lock);
@@ -599,6 +891,10 @@ int optical_frontend_get_state(struct optical_frontend *frontend,
 
 	memset(state, 0, sizeof(*state));
 	mutex_lock(&frontend->op_lock);
+	if (!frontend->registered) {
+		ret = -ENODEV;
+		goto out;
+	}
 	if (frontend->ops->get_state) {
 		ret = frontend->ops->get_state(frontend, state);
 		if (ret)
@@ -626,6 +922,10 @@ int optical_frontend_get_telemetry(struct optical_frontend *frontend,
 		return -EOPNOTSUPP;
 
 	mutex_lock(&frontend->op_lock);
+	if (!frontend->registered) {
+		mutex_unlock(&frontend->op_lock);
+		return -ENODEV;
+	}
 	if (frontend->telemetry_cache_valid && frontend->desc->telemetry_cache_ms &&
 	    time_before(jiffies, frontend->telemetry_expires)) {
 		*telemetry = frontend->telemetry_cache;
@@ -656,7 +956,8 @@ void optical_frontend_invalidate_telemetry(struct optical_frontend *frontend)
 		return;
 
 	mutex_lock(&frontend->op_lock);
-	frontend->telemetry_cache_valid = false;
+	if (frontend->registered)
+		frontend->telemetry_cache_valid = false;
 	mutex_unlock(&frontend->op_lock);
 }
 EXPORT_SYMBOL_GPL(optical_frontend_invalidate_telemetry);

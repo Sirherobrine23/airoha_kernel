@@ -255,6 +255,10 @@ static bool omci_service_equal(const struct omci_service_config *a,
 	       a->multicast_ani_valid == b->multicast_ani_valid &&
 	       a->multicast == b->multicast &&
 	       a->default_service == b->default_service &&
+	       a->tag_untagged == b->tag_untagged &&
+	       (!a->tag_untagged ||
+		(a->tag_tci == b->tag_tci &&
+		 a->strip_downstream == b->strip_downstream)) &&
 	       a->vlan_rewrite == b->vlan_rewrite &&
 	       (!a->vlan_rewrite ||
 		(a->vlan.cookie == b->vlan.cookie &&

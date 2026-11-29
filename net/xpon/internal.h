@@ -15,6 +15,8 @@
 
 struct xpon_uni {
 	struct device_node *node;
+	bool admin_pending;
+	bool admin_enabled;
 };
 
 struct xpon_endpoint {
@@ -48,11 +50,13 @@ struct xpon_device {
 	/* Serialize desired endpoint updates from protocol callbacks. */
 	struct mutex pending_lock;
 	struct work_struct endpoint_work;
+	struct work_struct uni_work;
 	struct device *parent;
 	struct device *class_dev;
 	struct net_device *netdev;
 	struct xpon_optical_path **opticals;
 	u16 num_optical;
+	bool optical_link_created;
 	const struct xpon_device_ops *ops;
 	void *priv;
 
@@ -82,6 +86,7 @@ struct xpon_device {
 	/* Activation follows IFF_UP; the provider handles TX and FSM teardown. */
 	struct mutex activation_lock;
 	const struct xpon_activation_ops *activation_ops;
+	bool activation_want_up;
 	bool activation_admin_up;
 
 	void *omci;
@@ -92,6 +97,8 @@ extern struct class *xpon_class;
 
 void xpon_activation_init(struct xpon_device *xpon);
 void xpon_activation_admin(struct xpon_device *xpon, bool up);
+void xpon_activation_optical_changed(struct xpon_device *xpon);
+bool xpon_optical_active_ready(struct xpon_device *xpon);
 
 int xpon_sysfs_init(void);
 void xpon_sysfs_exit(void);
@@ -115,6 +122,8 @@ int xpon_oam_transmit(struct xpon_device *xpon, u32 id, const void *frame,
 		      size_t len);
 int xpon_unis_init(struct xpon_device *xpon);
 void xpon_unis_cleanup(struct xpon_device *xpon);
+void xpon_uni_work_init(struct xpon_device *xpon);
+void xpon_uni_work_cleanup(struct xpon_device *xpon);
 struct net_device *xpon_uni_get_netdev(struct xpon_device *xpon, u32 id);
 void xpon_endpoint_work_init(struct xpon_device *xpon);
 void xpon_endpoint_work_cleanup(struct xpon_device *xpon);

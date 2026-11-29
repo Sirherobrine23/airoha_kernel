@@ -19,9 +19,41 @@ void xpon_activation_init(struct xpon_device *xpon)
 bool xpon_device_activation_allowed(struct xpon_device *xpon)
 {
 	return xpon && READ_ONCE(xpon->activation_admin_up) &&
+	       xpon_optical_active_ready(xpon) &&
 	       netif_running(xpon->netdev);
 }
 EXPORT_SYMBOL_GPL(xpon_device_activation_allowed);
+
+static void xpon_activation_sync_locked(struct xpon_device *xpon)
+{
+	bool want;
+	int ret;
+
+	if (!xpon->activation_ops)
+		return;
+
+	want = xpon->activation_want_up && xpon_optical_active_ready(xpon);
+	if (xpon->activation_admin_up == want)
+		return;
+
+	if (!want)
+		WRITE_ONCE(xpon->activation_admin_up, false);
+
+	ret = xpon->activation_ops->set_admin(xpon, want);
+	if (ret)
+		dev_err(xpon->parent,
+			"failed to change PON administrative state: %d\n", ret);
+
+	if (want) {
+		if (!ret)
+			WRITE_ONCE(xpon->activation_admin_up, true);
+	} else {
+		/* The provider must queue teardown, not wait for its FSM. */
+		xpon->activation_ops->deactivate(xpon);
+	}
+
+	xpon_activation_changed(xpon);
+}
 
 int xpon_device_activation_attach(struct xpon_device *xpon,
 				  const struct xpon_activation_ops *ops)
@@ -37,11 +69,14 @@ int xpon_device_activation_attach(struct xpon_device *xpon,
 		goto out;
 	}
 
-	if (netif_running(xpon->netdev)) {
+	xpon->activation_want_up = netif_running(xpon->netdev);
+	if (xpon->activation_want_up && xpon_optical_active_ready(xpon)) {
 		ret = ops->set_admin(xpon, true);
-		if (ret)
+		if (ret) {
+			xpon->activation_want_up = false;
 			goto out;
-		xpon->activation_admin_up = true;
+		}
+		WRITE_ONCE(xpon->activation_admin_up, true);
 	}
 	xpon->activation_ops = ops;
 	xpon_activation_changed(xpon);
@@ -57,6 +92,7 @@ void xpon_device_activation_detach(struct xpon_device *xpon)
 		return;
 
 	mutex_lock(&xpon->activation_lock);
+	xpon->activation_want_up = false;
 	if (xpon->activation_ops) {
 		WRITE_ONCE(xpon->activation_admin_up, false);
 		xpon->activation_ops->set_admin(xpon, false);
@@ -69,29 +105,15 @@ EXPORT_SYMBOL_GPL(xpon_device_activation_detach);
 
 void xpon_activation_admin(struct xpon_device *xpon, bool up)
 {
-	int ret;
-
 	mutex_lock(&xpon->activation_lock);
-	if (!xpon->activation_ops || xpon->activation_admin_up == up)
-		goto out;
+	xpon->activation_want_up = up;
+	xpon_activation_sync_locked(xpon);
+	mutex_unlock(&xpon->activation_lock);
+}
 
-	if (!up)
-		WRITE_ONCE(xpon->activation_admin_up, false);
-
-	ret = xpon->activation_ops->set_admin(xpon, up);
-	if (ret)
-		dev_err(xpon->parent,
-			"failed to change PON administrative state: %d\n", ret);
-
-	if (up) {
-		if (!ret)
-			WRITE_ONCE(xpon->activation_admin_up, true);
-	} else {
-		/* The provider must queue teardown, not wait for its FSM. */
-		xpon->activation_ops->deactivate(xpon);
-	}
-
-	xpon_activation_changed(xpon);
-out:
+void xpon_activation_optical_changed(struct xpon_device *xpon)
+{
+	mutex_lock(&xpon->activation_lock);
+	xpon_activation_sync_locked(xpon);
 	mutex_unlock(&xpon->activation_lock);
 }
