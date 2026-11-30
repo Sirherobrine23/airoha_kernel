@@ -168,6 +168,7 @@ static const struct yt921x_info yt921x_infos[] = {
 #define YT921X_POLL_TIMEOUT_US	100000
 
 #define YT922X_COMMON_EXT_PHYADDR 9
+#define YT922X_COMMON_EXT_MDI_SWAP 0xa000
 /* The interval should be small enough to avoid overflow of 32bit MIBs.
  *
  * Until we can read MIBs from stats64 call directly (i.e. sleep
@@ -6331,6 +6332,18 @@ static int yt922x_cpu_port_set(struct yt921x_priv *priv)
 	return res;
 }
 
+static int yt922x_mdi_swap_apply(struct yt921x_priv *priv)
+{
+	struct device *dev = to_device(priv);
+	u32 val;
+
+	if (of_property_read_u32(dev->of_node, "motorcomm,mdi-swap", &val))
+		return 0;
+
+	return yt921x_intif_ext_write(priv, YT922X_COMMON_EXT_PHYADDR,
+				      YT922X_COMMON_EXT_MDI_SWAP, val);
+}
+
 static int yt922x_dsa_setup(struct dsa_switch *ds)
 {
 	struct yt921x_priv *priv = to_yt921x_priv(ds);
@@ -6359,6 +6372,8 @@ static int yt922x_dsa_setup(struct dsa_switch *ds)
 	priv->cpu_mac_stopping = false;
 	priv->yt922x_bridge_broken = false;
 	res = yt922x_chip_reset(priv);
+	if (!res)
+		res = yt922x_mdi_swap_apply(priv);
 	mutex_unlock(&priv->reg_lock);
 	if (res)
 		return res;
