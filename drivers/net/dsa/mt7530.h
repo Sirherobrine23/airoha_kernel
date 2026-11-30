@@ -26,6 +26,7 @@ enum mt753x_id {
 	ID_EN7528 = 6,
 	ID_EN7523 = 7,
 	ID_AN7552 = 8,
+	ID_EN751221 = 9,
 };
 
 #define	NUM_TRGMII_CTRL			5
@@ -38,6 +39,10 @@ enum mt753x_id {
 
 #define SYSC_REG_RSTCTRL		0x34
 #define  RESET_MCM			BIT(2)
+
+/* Register for EN751221 hardware PHY polling */
+#define EN751221_PHY_POLL_CTRL		0x7018
+#define  EN751221_PHY_AP_EN		GENMASK(30, 24)
 
 /* Register for ARL global control */
 #define MT753X_AGC			0xc
@@ -331,6 +336,7 @@ enum mt7530_port_mode {
 /* Register for port vlan control */
 #define MT7530_PVC_P(x)			(0x2010 + ((x) * 0x100))
 #define  PORT_SPEC_TAG			BIT(5)
+#define  PVC_PASSTHROUGH		BIT(11)
 #define  PVC_EG_TAG_MASK		GENMASK(10, 8)
 #define  PVC_EG_TAG(x)			FIELD_PREP(PVC_EG_TAG_MASK, x)
 #define  VLAN_ATTR_MASK			GENMASK(7, 6)
@@ -911,11 +917,18 @@ struct mt753x_info {
 				phy_interface_t interface);
 };
 
+/* Deferred re-probe of the EN751221 on-die switch, see mt7530.c */
+struct en751221_trgmii_reprobe {
+	struct work_struct work;
+	struct device *dev;
+};
+
 /* struct mt7530_priv -	This is the main data structure for holding the state
  *			of the driver
  * @dev:		The device pointer
  * @ds:			The pointer to the dsa core structure
  * @bus:		The bus used for the device and built-in PHY
+ * @internal_mdio_bus:	MDIO bus hosted by this switch, also used for core access
  * @regmap:		The regmap instance representing all switch registers
  * @rstc:		The pointer to reset control used by MCM
  * @core_pwr:		The power supplied into the core
@@ -933,6 +946,8 @@ struct mt753x_info {
  * @create_sgmii:	Pointer to function creating SGMII PCS instance(s)
  * @active_cpu_ports:	Holding the active CPU ports
  * @mdiodev:		The pointer to the MDIO device structure
+ * @mdio_bus_registered: Track whether internal MDIO bus is already registered
+ * @en751221_trgmii_ready: Track whether EN751221 TRGMII link setup completed
  * @stats_lock:		Protects cached per-port stats from concurrent access
  * @stats_work:		Delayed work for polling MIB counters on MDIO switches
  * @stats_last:		Jiffies timestamp of last MIB counter poll
@@ -941,6 +956,7 @@ struct mt7530_priv {
 	struct device		*dev;
 	struct dsa_switch	*ds;
 	struct mii_bus		*bus;
+	struct mii_bus		*internal_mdio_bus;
 	struct regmap		*regmap;
 	struct reset_control	*rstc;
 	struct regulator	*core_pwr;
@@ -961,6 +977,8 @@ struct mt7530_priv {
 	int (*create_sgmii)(struct mt7530_priv *priv);
 	u8 active_cpu_ports;
 	struct mdio_device *mdiodev;
+	bool mdio_bus_registered;
+	bool en751221_trgmii_ready;
 	spinlock_t stats_lock; /* protects cached stats counters */
 	struct delayed_work stats_work;
 	unsigned long stats_last;
@@ -990,6 +1008,7 @@ struct mt7530_hw_stats {
 
 int mt7530_probe_common(struct mt7530_priv *priv);
 void mt7530_remove_common(struct mt7530_priv *priv);
+int mt7530_setup_mdio(struct mt7530_priv *priv);
 
 extern const struct mt753x_info mt753x_table[];
 

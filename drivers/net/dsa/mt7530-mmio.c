@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
@@ -9,11 +10,31 @@
 
 #include "mt7530.h"
 
+static int en751221_quiesce_hw_poll(struct mt7530_priv *priv)
+{
+	unsigned int value;
+	int ret;
+
+	ret = regmap_clear_bits(priv->regmap, EN751221_PHY_POLL_CTRL,
+				EN751221_PHY_AP_EN);
+	if (ret)
+		return ret;
+
+	/* Let an already-issued polling transaction finish before MDIO scan. */
+	usleep_range(1000, 2000);
+	ret = regmap_read(priv->regmap, EN751221_PHY_POLL_CTRL, &value);
+	if (ret)
+		return ret;
+
+	return value & EN751221_PHY_AP_EN ? -EIO : 0;
+}
+
 static const struct of_device_id mt7988_of_match[] = {
 	{ .compatible = "airoha,an7552-switch", .data = &mt753x_table[ID_AN7552], },
 	{ .compatible = "airoha,an7583-switch", .data = &mt753x_table[ID_AN7583], },
 	{ .compatible = "airoha,en7523-switch", .data = &mt753x_table[ID_EN7523], },
 	{ .compatible = "airoha,en7581-switch", .data = &mt753x_table[ID_EN7581], },
+	{ .compatible = "econet,en751221-switch", .data = &mt753x_table[ID_EN751221], },
 	{ .compatible = "econet,en7528-switch", .data = &mt753x_table[ID_EN7528], },
 	{ .compatible = "mediatek,mt7988-switch", .data = &mt753x_table[ID_MT7988], },
 	{ /* sentinel */ }
@@ -62,6 +83,33 @@ mt7988_probe(struct platform_device *pdev)
 					     &sw_regmap_config);
 	if (IS_ERR(priv->regmap))
 		return PTR_ERR(priv->regmap);
+
+	/*
+	 * EN751221 reaches the external MT7530 through the internal switch
+	 * MDIO controller. That external switch is part of the same DSA tree,
+	 * so waiting until .setup() to register the MDIO bus creates a cycle:
+	 * the tree waits for the external switch while the bus waits for the
+	 * tree to become complete.
+	 */
+	if (priv->id == ID_EN751221) {
+		ret = reset_control_deassert(priv->rstc);
+		if (ret)
+			return ret;
+
+		usleep_range(20, 50);
+
+		/* Stop the independent MDIO master before the companion probes.
+		 * A software bus mutex cannot serialize hardware PHY polling.
+		 */
+		ret = en751221_quiesce_hw_poll(priv);
+		if (ret)
+			return dev_err_probe(priv->dev, ret,
+					     "cannot stop hardware MDIO polling\n");
+
+		ret = mt7530_setup_mdio(priv);
+		if (ret)
+			return ret;
+	}
 
 	return dsa_register_switch(priv->ds);
 }

@@ -60,11 +60,61 @@ mt7530_mutex_unlock(struct mt7530_priv *priv)
 		mutex_unlock(&priv->bus->mdio_lock);
 }
 
+static int
+en751221_core_access(struct mt7530_priv *priv, u32 reg, u32 val, bool write)
+{
+	struct mii_bus *bus = priv->internal_mdio_bus;
+	int ret;
+
+	if (!bus)
+		return -ENODEV;
+
+	/*
+	 * The on-die core at PHY address 12 shares PHY_IAC with the external
+	 * switch. MMIO regmap locking only protects individual register
+	 * accesses, not an MDIO transaction. Use the hosted bus lock for the
+	 * entire C22 MMD sequence, just like the companion's core access.
+	 */
+	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_NESTED);
+	ret = __mdiobus_write(bus, 12, MII_MMD_CTRL, MDIO_MMD_VEND2);
+	if (ret < 0)
+		goto out;
+	ret = __mdiobus_write(bus, 12, MII_MMD_DATA, reg);
+	if (ret < 0)
+		goto out;
+	ret = __mdiobus_write(bus, 12, MII_MMD_CTRL,
+			      MDIO_MMD_VEND2 | MII_MMD_CTRL_NOINCR);
+	if (ret < 0)
+		goto out;
+	if (write)
+		ret = __mdiobus_write(bus, 12, MII_MMD_DATA, val);
+	else
+		ret = __mdiobus_read(bus, 12, MII_MMD_DATA);
+out:
+	mutex_unlock(&bus->mdio_lock);
+
+	return ret;
+}
+
 static void
 core_write(struct mt7530_priv *priv, u32 reg, u32 val)
 {
 	struct mii_bus *bus = priv->bus;
 	int ret;
+
+	/*
+	 * EN751221 exposes the on-die switch core MMD through the indirect
+	 * PHY access window at address 12. The companion MT7530 uses the
+	 * normal pseudo-PHY derived from the MDIO switch address.
+	 */
+	if (priv->id == ID_EN751221) {
+		ret = en751221_core_access(priv, reg, val, true);
+		if (ret < 0)
+			dev_err(priv->dev,
+				"failed to write EN751221 core MMD register 0x%x: %d\n",
+				reg, ret);
+		return;
+	}
 
 	mt7530_mutex_lock(priv);
 
@@ -94,6 +144,34 @@ err:
 		dev_err(&bus->dev, "failed to write mmd register\n");
 
 	mt7530_mutex_unlock(priv);
+}
+
+static int
+core_read(struct mt7530_priv *priv, u32 reg)
+{
+	struct mii_bus *bus = priv->bus;
+	int ret;
+
+	/* Same access paths as core_write(). */
+	if (priv->id == ID_EN751221)
+		return en751221_core_access(priv, reg, 0, false);
+
+	mt7530_mutex_lock(priv);
+	ret = bus->write(bus, MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr),
+			 MII_MMD_CTRL, MDIO_MMD_VEND2);
+	if (!ret)
+		ret = bus->write(bus, MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr),
+				 MII_MMD_DATA, reg);
+	if (!ret)
+		ret = bus->write(bus, MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr),
+				 MII_MMD_CTRL,
+				 MDIO_MMD_VEND2 | MII_MMD_CTRL_NOINCR);
+	if (!ret)
+		ret = bus->read(bus, MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr),
+				MII_MMD_DATA);
+	mt7530_mutex_unlock(priv);
+
+	return ret;
 }
 
 static void
@@ -447,6 +525,442 @@ mt7531_pll_setup(struct mt7530_priv *priv)
 	val |= EN_COREPLL;
 	regmap_write(priv->regmap, MT7531_PLLGP_EN, val);
 	usleep_range(25, 35);
+}
+
+#define EN751221_TRGMII_CKGCR			0x30f0
+#define EN751221_TRGMII_CKGCR_VAL		0x00001e02
+#define EN751221_TRGMII_MTRAP_VAL		0x01017e8f
+#define EN751221_TRGMII_FE_PHY_CTRL		0x7840
+#define EN751221_TRGMII_FE_PHY_DISABLE		GENMASK(3, 0)
+#define EN751221_TRGMII_TD(i)			(0x7a50 + (i) * 8)
+#define EN751221_TRGMII_TCK_ODT			0x7a7c
+#define EN751221_TRGMII_ONDIE_TD_ODT		0x88
+#define EN751221_TRGMII_ONDIE_TCK_ODT		0x77
+#define EN751221_TRGMII_MCM_TD_ODT		0xbb
+#define EN751221_TRGMII_MCM_TCK_ODT		0xff
+#define EN751221_TRGMII_SOC_TO_MCM_RX_TAP	4
+#define EN751221_TRGMII_MCM_TO_SOC_RX_TAP	4
+#define EN751221_TRGMII_RX_VALUE_MASK		GENMASK(23, 16)
+#define EN751221_TRGMII_RX_ERR_MASK		GENMASK(11, 8)
+#define EN751221_AGC_L2LEN_CHK			BIT(4)
+#define EN751221_GSW_FC_CTL			0x1fe0
+#define EN751221_GSW_FC_CTL_VAL			0x80083020
+/* Exact external port-6 PVC value used by the EN7512 vendor SDK. */
+#define EN751221_MCM_P6_PVC			0x81008120
+
+static u32 mt7530_reg_read(struct mt7530_priv *priv, u32 reg)
+{
+	u32 val = 0;
+
+	regmap_read(priv->regmap, reg, &val);
+	return val;
+}
+
+static bool mt7530_is_en751221_mcm(struct mt7530_priv *priv)
+{
+	return priv->mcm && priv->dev->of_node &&
+	       of_device_is_compatible(priv->dev->of_node,
+				       "econet,en751221-switch");
+}
+
+static void mt7530_en751221_mcm_restore_p6_pvc(struct mt7530_priv *priv)
+{
+	if (mt7530_is_en751221_mcm(priv)) {
+		u32 pvc = EN751221_MCM_P6_PVC;
+
+		/* Port 6 is the child's DSA upstream port. Keep the vendor VPID
+		 * fields, but enable MT7530 chained-special-tag passthrough.
+		 */
+		if (priv->ds && dsa_is_dsa_port(priv->ds, 6))
+			pvc |= PVC_PASSTHROUGH;
+
+		regmap_write(priv->regmap, MT7530_PVC_P(6), pvc);
+	}
+}
+
+static struct mt7530_priv *
+en751221_trgmii_find_ondie_peer(struct dsa_switch *ds)
+{
+	struct dsa_link *dl;
+
+	list_for_each_entry(dl, &ds->dst->rtable, list) {
+		struct mt7530_priv *peer;
+
+		if (dl->dp->ds != ds || dl->dp->index != 6)
+			continue;
+		if (dl->link_dp->index != 5)
+			continue;
+
+		peer = dl->link_dp->ds->priv;
+		if (peer && peer->id == ID_EN751221)
+			return peer;
+	}
+
+	return NULL;
+}
+
+static void en751221_trgmii_setup_pll(struct mt7530_priv *ext,
+				      struct mt7530_priv *ondie)
+{
+	/* Vendor EN7512 sequence: 362.5 MHz TRGMII clock on both sides. */
+	core_write(ext, CORE_PLL_GROUP5, 0x1d00);
+	core_write(ext, CORE_PLL_GROUP10, 0x0057);
+	core_write(ext, CORE_PLL_GROUP11, 0x0057);
+	core_write(ondie, CORE_PLL_GROUP5, 0x1d00);
+	core_write(ondie, CORE_PLL_GROUP10, 0x0057);
+	core_write(ondie, CORE_PLL_GROUP11, 0x0057);
+
+	core_write(ext, CORE_PLL_GROUP4, 0x1800);
+	usleep_range(5000, 6000);
+	core_write(ext, CORE_PLL_GROUP4, 0x1c00);
+	core_write(ext, CORE_PLL_GROUP2, 0xc020);
+	core_write(ext, CORE_PLL_GROUP7, 0xa030);
+	core_write(ext, CORE_PLL_GROUP7, 0xa038);
+	core_write(ext, CORE_TRGMII_GSW_CLK_CG, 0x0003);
+
+	core_write(ondie, CORE_PLL_GROUP4, 0x1800);
+	usleep_range(5000, 6000);
+	core_write(ondie, CORE_PLL_GROUP4, 0x1c00);
+	core_write(ondie, CORE_PLL_GROUP2, 0xc020);
+	core_write(ondie, CORE_PLL_GROUP7, 0xa030);
+	core_write(ondie, CORE_PLL_GROUP7, 0xa038);
+	core_write(ondie, CORE_TRGMII_GSW_CLK_CG, 0x0003);
+
+	msleep(50);
+}
+
+static bool en751221_trgmii_sample_good(struct mt7530_priv *rx, u32 reg)
+{
+	u32 val;
+
+	val = mt7530_reg_read(rx, reg);
+	regmap_write(rx->regmap, reg, val | EDGE_CHK);
+	regmap_write(rx->regmap, reg, val & ~EDGE_CHK);
+	val = mt7530_reg_read(rx, reg);
+
+	return FIELD_GET(EN751221_TRGMII_RX_VALUE_MASK, val) == 0x55 &&
+	       !FIELD_GET(EN751221_TRGMII_RX_ERR_MASK, val);
+}
+
+/*
+ * Keep the low RX taps used by this driver: the 0x55 training window can
+ * overestimate the usable eye under packet traffic. Preserve tap 4 in both
+ * directions; for SoC -> MCM, retain the sweep and use the low quarter of
+ * the window if the preferred tap falls outside it.
+ */
+static int en751221_trgmii_pick_tap(int first, int last, int fixed)
+{
+	fixed = clamp(fixed, 0, 127);
+	if (first < 0 || last < first)
+		return fixed;
+	if (fixed >= first && fixed <= last)
+		return fixed;
+	return first + (last - first) / 4;
+}
+
+static int
+en751221_trgmii_calibrate_direction(struct mt7530_priv *tx,
+				    struct mt7530_priv *rx,
+				    const char *name)
+{
+	int channel, trained = 0;
+
+	regmap_set_bits(tx->regmap, MT7530_TRGMII_TXCTRL, TRAIN_TXEN);
+
+	for (channel = 0; channel < NUM_TRGMII_CTRL; channel++) {
+		u32 rx_reg = MT7530_TRGMII_RD(channel);
+		u32 tx_reg = EN751221_TRGMII_TD(channel);
+		int first = -1, last = -1;
+		u32 old_tap;
+		int dac, tap;
+
+		old_tap = FIELD_GET(RD_TAP_MASK, mt7530_reg_read(rx, rx_reg));
+
+		for (dac = 1; dac <= 127; dac++) {
+			regmap_update_bits(tx->regmap, tx_reg, GENMASK(7, 0),
+					   0x55);
+			regmap_update_bits(rx->regmap, rx_reg, RD_TAP_MASK,
+					   RD_TAP(dac));
+
+			if (en751221_trgmii_sample_good(rx, rx_reg)) {
+				if (first < 0)
+					first = dac;
+				last = dac;
+			} else if (first >= 0) {
+				break;
+			}
+		}
+
+		tap = en751221_trgmii_pick_tap(first, last,
+					       EN751221_TRGMII_SOC_TO_MCM_RX_TAP);
+		if (first >= 0 && last > first && (tap < first || tap > last))
+			dev_warn(rx->dev,
+				 "EN751221 TRGMII %s lane %d: fixed tap outside window %d..%d, using %d\n",
+				 name, channel, first, last, tap);
+
+		regmap_update_bits(rx->regmap, rx_reg, RD_TAP_MASK,
+				   RD_TAP(tap));
+
+		if (first >= 0 && last > first)
+			trained++;
+		else
+			dev_warn(rx->dev,
+				 "EN751221 TRGMII %s lane %d: no training window (was tap %u), using fixed tap %d\n",
+				 name, channel, old_tap, tap);
+	}
+
+	regmap_clear_bits(tx->regmap, MT7530_TRGMII_TXCTRL, TRAIN_TXEN);
+
+	return trained;
+}
+
+static int en751221_trgmii_calibrate(struct mt7530_priv *ext,
+				     struct mt7530_priv *ondie)
+{
+	int channel, trained;
+
+	trained = en751221_trgmii_calibrate_direction(ondie, ext, "SoC->MCM");
+
+	for (channel = 0; channel < NUM_TRGMII_CTRL; channel++)
+		regmap_update_bits(ondie->regmap, MT7530_TRGMII_RD(channel),
+				   RD_TAP_MASK,
+				   RD_TAP(EN751221_TRGMII_MCM_TO_SOC_RX_TAP));
+
+	return trained;
+}
+
+static void en751221_trgmii_set_drive_strength(struct mt7530_priv *priv)
+{
+	u32 data_odt, clk_odt;
+	int i;
+
+	if (mt7530_is_en751221_mcm(priv)) {
+		data_odt = EN751221_TRGMII_MCM_TD_ODT;
+		clk_odt = EN751221_TRGMII_MCM_TCK_ODT;
+	} else {
+		data_odt = EN751221_TRGMII_ONDIE_TD_ODT;
+		clk_odt = EN751221_TRGMII_ONDIE_TCK_ODT;
+	}
+
+	for (i = 0; i < NUM_TRGMII_CTRL; i++)
+		regmap_write(priv->regmap, MT7530_TRGMII_TD_ODT(i), data_odt);
+
+	regmap_write(priv->regmap, EN751221_TRGMII_TCK_ODT, clk_odt);
+}
+
+static void en751221_trgmii_link_setup(struct mt7530_priv *ext,
+				       struct mt7530_priv *ondie)
+{
+	u32 mcr_down, mcr_up;
+
+	/* Enable TRGMII and apply the vendor strap override on both sides. */
+	regmap_write(ext->regmap, MT7530_TOP_SIG_CTRL, 0);
+	regmap_write(ext->regmap, MT753X_MTRAP, EN751221_TRGMII_MTRAP_VAL);
+	regmap_write(ext->regmap, MT7530_TOP_SIG_CTRL, 1);
+	regmap_write(ondie->regmap, MT7530_TOP_SIG_CTRL, 0);
+	regmap_write(ondie->regmap, MT753X_MTRAP, EN751221_TRGMII_MTRAP_VAL);
+	regmap_write(ondie->regmap, MT7530_TOP_SIG_CTRL, 1);
+
+	en751221_trgmii_setup_pll(ext, ondie);
+
+	mcr_down = PMCR_IFG_XMIT(2) | PMCR_MAC_MODE | MT7530_FORCE_MODE |
+		   PMCR_MAC_RX_EN | PMCR_BACKOFF_EN | PMCR_BACKPR_EN |
+		   PMCR_FORCE_SPEED_1000 | PMCR_FORCE_FDX;
+	regmap_write(ondie->regmap, MT753X_PMCR_P(5), mcr_down);
+	regmap_write(ext->regmap, MT753X_PMCR_P(6), mcr_down);
+	usleep_range(5000, 6000);
+
+	regmap_set_bits(ext->regmap, MT7530_TRGMII_TXCTRL, TX_RST);
+	usleep_range(5000, 6000);
+	regmap_clear_bits(ext->regmap, MT7530_TRGMII_TXCTRL, TX_RST);
+	regmap_set_bits(ondie->regmap, MT7530_TRGMII_TXCTRL, TX_RST);
+	usleep_range(5000, 6000);
+	regmap_clear_bits(ondie->regmap, MT7530_TRGMII_TXCTRL, TX_RST);
+
+	regmap_set_bits(ext->regmap, MT7530_TRGMII_RCK_CTRL, RX_RST);
+	regmap_set_bits(ondie->regmap, MT7530_TRGMII_RCK_CTRL, RX_RST);
+	en751221_trgmii_set_drive_strength(ext);
+	en751221_trgmii_set_drive_strength(ondie);
+	regmap_write(ext->regmap, MT7530_P6ECR, P6_INTF_MODE(1));
+	regmap_write(ondie->regmap, MT7530_P6ECR, P6_INTF_MODE(1));
+	regmap_clear_bits(ext->regmap, MT7530_TRGMII_RCK_CTRL, RX_RST);
+	regmap_clear_bits(ondie->regmap, MT7530_TRGMII_RCK_CTRL, RX_RST);
+
+	mcr_up = mcr_down | PMCR_MAC_TX_EN | PMCR_FORCE_LNK;
+	regmap_write(ondie->regmap, MT753X_PMCR_P(5), mcr_up);
+	regmap_write(ext->regmap, MT753X_PMCR_P(6), mcr_up);
+}
+
+static void en751221_trgmii_dump(struct mt7530_priv *ext,
+				 struct mt7530_priv *ondie, const char *why)
+{
+	static const u16 pll[] = {
+		CORE_PLL_GROUP2, CORE_PLL_GROUP4, CORE_PLL_GROUP5,
+		CORE_PLL_GROUP7, CORE_PLL_GROUP10, CORE_PLL_GROUP11,
+		CORE_TRGMII_GSW_CLK_CG,
+	};
+	struct mt7530_priv *sw[] = { ondie, ext };
+	static const char * const side[] = { "SoC", "MCM" };
+	u32 td[NUM_TRGMII_CTRL], rd[NUM_TRGMII_CTRL];
+	int v[ARRAY_SIZE(pll)];
+	int i, k;
+
+	dev_dbg(ondie->dev, "EN751221 TRGMII state dump: %s\n", why);
+	for (i = 0; i < ARRAY_SIZE(sw); i++) {
+		for (k = 0; k < ARRAY_SIZE(pll); k++)
+			v[k] = core_read(sw[i], pll[k]);
+		for (k = 0; k < NUM_TRGMII_CTRL; k++) {
+			td[k] = mt7530_reg_read(sw[i], EN751221_TRGMII_TD(k));
+			rd[k] = mt7530_reg_read(sw[i], MT7530_TRGMII_RD(k));
+		}
+		dev_dbg(ondie->dev,
+			"  %s pll 401=%x 403=%x 404=%x 406=%x 409=%x 40a=%x 410=%x\n",
+			side[i], v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
+		dev_dbg(ondie->dev,
+			"  %s top_sig=%08x mtrap=%08x p6ecr=%08x rck=%08x txctrl=%08x tck=%08x\n",
+			side[i], mt7530_reg_read(sw[i], MT7530_TOP_SIG_CTRL),
+			mt7530_reg_read(sw[i], MT753X_MTRAP),
+			mt7530_reg_read(sw[i], MT7530_P6ECR),
+			mt7530_reg_read(sw[i], MT7530_TRGMII_RCK_CTRL),
+			mt7530_reg_read(sw[i], MT7530_TRGMII_TXCTRL),
+			mt7530_reg_read(sw[i], MT7530_TRGMII_TCK_CTRL));
+		dev_dbg(ondie->dev,
+			"  %s pmcr5=%08x pmcr6=%08x pmsr5=%08x pmsr6=%08x\n",
+			side[i], mt7530_reg_read(sw[i], MT753X_PMCR_P(5)),
+			mt7530_reg_read(sw[i], MT753X_PMCR_P(6)),
+			mt7530_reg_read(sw[i], MT7530_PMSR_P(5)),
+			mt7530_reg_read(sw[i], MT7530_PMSR_P(6)));
+		dev_dbg(ondie->dev,
+			"  %s td %08x %08x %08x %08x %08x rd %08x %08x %08x %08x %08x\n",
+			side[i], td[0], td[1], td[2], td[3], td[4],
+			rd[0], rd[1], rd[2], rd[3], rd[4]);
+	}
+}
+
+/*
+ * Rare boots come up with no SoC -> companion lane trainable. A full re-probe
+ * of the on-die switch recovers the hardware reset/training sequence; bound
+ * the retry count per boot outside struct mt7530_priv.
+ */
+static unsigned int en751221_trgmii_reprobes;
+
+static void en751221_trgmii_reprobe_fn(struct work_struct *work)
+{
+	struct en751221_trgmii_reprobe *r =
+		container_of(work, struct en751221_trgmii_reprobe, work);
+	int ret;
+
+	ret = device_reprobe(r->dev);
+	if (ret)
+		dev_err(r->dev, "EN751221 TRGMII: switch re-probe failed: %d\n",
+			ret);
+	put_device(r->dev);
+	kfree(r);
+}
+
+static void en751221_trgmii_schedule_reprobe(struct mt7530_priv *ondie)
+{
+	struct en751221_trgmii_reprobe *r;
+
+	if (en751221_trgmii_reprobes >= 2) {
+		dev_err(ondie->dev,
+			"EN751221 TRGMII: no SoC->MCM window after %u re-probes, giving up\n",
+			en751221_trgmii_reprobes);
+		return;
+	}
+
+	r = kzalloc_obj(*r);
+	if (!r)
+		return;
+
+	en751221_trgmii_reprobes++;
+	INIT_WORK(&r->work, en751221_trgmii_reprobe_fn);
+	r->dev = get_device(ondie->dev);
+	dev_warn(ondie->dev,
+		 "EN751221 TRGMII: no SoC->MCM window, re-probing the switch (%u)\n",
+		 en751221_trgmii_reprobes);
+	schedule_work(&r->work);
+}
+
+static void en751221_trgmii_pair_setup(struct mt7530_priv *ext,
+				       struct mt7530_priv *ondie)
+{
+	int trained, retried = 0;
+
+	if (ondie->en751221_trgmii_ready)
+		return;
+
+	/* Avoid the MT7530 seven-second automatic power-down workaround. */
+	regmap_write(ext->regmap, EN751221_TRGMII_CKGCR,
+		     EN751221_TRGMII_CKGCR_VAL);
+
+	en751221_trgmii_link_setup(ext, ondie);
+
+	/* The FE PHY bank at addresses 8..11 is not used by these GbE boards. */
+	regmap_set_bits(ondie->regmap, EN751221_TRGMII_FE_PHY_CTRL,
+			EN751221_TRGMII_FE_PHY_DISABLE);
+
+	/* Match the vendor bridge path: no learning on the cascade. */
+	regmap_write(ondie->regmap, MT7530_PSC_P(5), 0x000fff10);
+	regmap_write(ondie->regmap, MT7530_PSC_P(6), 0x000fff10);
+
+	/*
+	 * Match MT7530 DSA chaining: the downstream DSA link parses/stores
+	 * the child's special tag, while the CPU port is in special-tag mode.
+	 */
+	regmap_update_bits(ondie->regmap, MT7530_PVC_P(5),
+			   PORT_SPEC_TAG | VLAN_ATTR_MASK | PVC_EG_TAG_MASK,
+			   PORT_SPEC_TAG | VLAN_ATTR(MT7530_VLAN_USER) |
+			   PVC_EG_TAG(MT7530_VLAN_EG_CONSISTENT));
+	regmap_update_bits(ondie->regmap, MT7530_PVC_P(6),
+			   PORT_SPEC_TAG | VLAN_ATTR_MASK | PVC_EG_TAG_MASK,
+			   PORT_SPEC_TAG |
+			   PVC_EG_TAG(MT7530_VLAN_EG_CONSISTENT));
+	regmap_update_bits(ondie->regmap, MT7530_PCR_P(5),
+			   PCR_MATRIX_MASK | PCR_PORT_VLAN_MASK,
+			   PCR_MATRIX(BIT(6)) | MT7530_PORT_FALLBACK_MODE);
+	regmap_update_bits(ondie->regmap, MT7530_PCR_P(6),
+			   PCR_MATRIX_MASK | PCR_PORT_VLAN_MASK,
+			   PCR_MATRIX(BIT(5)) | MT7530_PORT_FALLBACK_MODE);
+
+	/* Special-tag frames can look like short L2 frames to the on-die switch. */
+	regmap_clear_bits(ondie->regmap, MT753X_AGC, EN751221_AGC_L2LEN_CHK);
+
+	/* Global flow-control register of both sides of the cascade. */
+	regmap_write(ondie->regmap, EN751221_GSW_FC_CTL,
+		     EN751221_GSW_FC_CTL_VAL);
+	regmap_write(ext->regmap, EN751221_GSW_FC_CTL,
+		     EN751221_GSW_FC_CTL_VAL);
+
+	/* Port 6 of the companion MT7530 is the actual MTK tag endpoint. */
+	mt7530_en751221_mcm_restore_p6_pvc(ext);
+	regmap_update_bits(ext->regmap, MT7530_PCR_P(6),
+			   PCR_MATRIX_MASK | PCR_PORT_VLAN_MASK,
+			   PCR_MATRIX(dsa_user_ports(ext->ds)) |
+			   MT7530_PORT_FALLBACK_MODE);
+	regmap_set_bits(ext->regmap, MT753X_MFC,
+			BC_FFP(BIT(6)) | UNM_FFP(BIT(6)) | UNU_FFP(BIT(6)));
+	regmap_write(ext->regmap, MT7530_PSC_P(6), 0x000fff10);
+
+	trained = en751221_trgmii_calibrate(ext, ondie);
+	if (!trained) {
+		en751221_trgmii_dump(ext, ondie, "no SoC->MCM training window");
+		dev_warn(ondie->dev,
+			 "EN751221 TRGMII: redoing the link setup and training once\n");
+		en751221_trgmii_link_setup(ext, ondie);
+		trained = en751221_trgmii_calibrate(ext, ondie);
+		retried = 1;
+		if (!trained)
+			en751221_trgmii_dump(ext, ondie,
+					     "still no SoC->MCM window after the retry");
+	}
+
+	ondie->en751221_trgmii_ready = true;
+	dev_dbg(ondie->dev,
+		"EN751221 TRGMII result: retry=%d trained=%d reprobes=%u\n",
+		retried, trained, en751221_trgmii_reprobes);
+	if (!trained)
+		en751221_trgmii_schedule_reprobe(ondie);
 }
 
 static void
@@ -1286,8 +1800,11 @@ mt753x_cpu_port_enable(struct dsa_switch *ds, int port)
 {
 	struct mt7530_priv *priv = ds->priv;
 
-	/* Enable Mediatek header mode on the cpu port */
-	regmap_write(priv->regmap, MT7530_PVC_P(port), PORT_SPEC_TAG);
+	/* Child switches use their DSA upstream port as the CPU-facing port.
+	 * Chained MT7530 special tags require PVC_PASSTHROUGH there.
+	 */
+	regmap_write(priv->regmap, MT7530_PVC_P(port), PORT_SPEC_TAG |
+		     (dsa_is_dsa_port(ds, port) ? PVC_PASSTHROUGH : 0));
 
 	/* Enable flooding on the CPU port */
 	regmap_set_bits(priv->regmap, MT753X_MFC,
@@ -1303,11 +1820,13 @@ mt753x_cpu_port_enable(struct dsa_switch *ds, int port)
 		regmap_set_bits(priv->regmap, MT7531_CFC,
 				MT7531_CPU_PMAP(BIT(port)));
 
-	/* CPU port gets connected to all user ports of
-	 * the switch.
-	 */
-	regmap_write(priv->regmap, MT7530_PCR_P(port),
-		     PCR_MATRIX(dsa_user_ports(priv->ds)));
+	/* CPU port gets connected to all user ports of the switch. */
+	if (priv->id == ID_EN751221)
+		regmap_write(priv->regmap, MT7530_PCR_P(port),
+			     PCR_MATRIX(BIT(5)));
+	else
+		regmap_write(priv->regmap, MT7530_PCR_P(port),
+			     PCR_MATRIX(dsa_user_ports(priv->ds)));
 
 	/* Set to fallback mode for independent VLAN learning */
 	regmap_update_bits(priv->regmap, MT7530_PCR_P(port),
@@ -1318,25 +1837,34 @@ static int
 mt7530_port_enable(struct dsa_switch *ds, int port,
 		   struct phy_device *phy)
 {
+	int upstream_pt = dsa_switch_upstream_port(ds);
 	struct dsa_port *dp = dsa_to_port(ds, port);
 	struct mt7530_priv *priv = ds->priv;
 
-	mutex_lock(&priv->reg_mutex);
-
-	/* Allow the user port gets connected to the cpu port and also
-	 * restore the port matrix if the port is the member of a certain
-	 * bridge.
+	/* User and downstream DSA ports both forward towards the tree's
+	 * upstream port. Downstream DSA links additionally need special-tag
+	 * parsing so source-port metadata survives the parent switch.
 	 */
-	if (dsa_port_is_user(dp)) {
-		struct dsa_port *cpu_dp = dp->cpu_dp;
+	if (dp->index != upstream_pt) {
+		mutex_lock(&priv->reg_mutex);
 
-		priv->ports[port].pm |= PCR_MATRIX(BIT(cpu_dp->index));
+		priv->ports[port].pm |= PCR_MATRIX(BIT(upstream_pt));
+		priv->ports[port].enable = true;
+		regmap_update_bits(priv->regmap, MT7530_PCR_P(port),
+				   PCR_MATRIX_MASK, priv->ports[port].pm);
+
+		if (dsa_port_is_dsa(dp)) {
+			regmap_update_bits(priv->regmap, MT7530_PVC_P(port),
+					   VLAN_ATTR_MASK | PORT_SPEC_TAG,
+					   VLAN_ATTR(MT7530_VLAN_USER) |
+					   PORT_SPEC_TAG);
+			regmap_set_bits(priv->regmap, MT753X_MFC,
+					BC_FFP(BIT(port)) | UNM_FFP(BIT(port)) |
+					UNU_FFP(BIT(port)));
+		}
+
+		mutex_unlock(&priv->reg_mutex);
 	}
-	priv->ports[port].enable = true;
-	regmap_update_bits(priv->regmap, MT7530_PCR_P(port), PCR_MATRIX_MASK,
-			   priv->ports[port].pm);
-
-	mutex_unlock(&priv->reg_mutex);
 
 	if (priv->id != ID_MT7530 && priv->id != ID_MT7621)
 		return 0;
@@ -1698,9 +2226,12 @@ mt7530_port_set_vlan_aware(struct dsa_switch *ds, int port)
 		 * are forwarded to user ports as tagged, and untagged as
 		 * untagged.
 		 */
-		regmap_update_bits(priv->regmap, MT7530_PVC_P(port),
-				   VLAN_ATTR_MASK,
-				   VLAN_ATTR(MT7530_VLAN_USER));
+		if (mt7530_is_en751221_mcm(priv) && port == 6)
+			mt7530_en751221_mcm_restore_p6_pvc(priv);
+		else
+			regmap_update_bits(priv->regmap, MT7530_PVC_P(port),
+					   VLAN_ATTR_MASK,
+					   VLAN_ATTR(MT7530_VLAN_USER));
 	}
 }
 
@@ -2328,8 +2859,7 @@ mt7530_free_mdio_irq(struct mt7530_priv *priv)
 	}
 }
 
-static int
-mt7530_setup_mdio(struct mt7530_priv *priv)
+int mt7530_setup_mdio(struct mt7530_priv *priv)
 {
 	struct device_node *mnp, *np = priv->dev->of_node;
 	struct dsa_switch *ds = priv->ds;
@@ -2337,6 +2867,9 @@ mt7530_setup_mdio(struct mt7530_priv *priv)
 	struct mii_bus *bus;
 	static int idx;
 	int ret = 0;
+
+	if (priv->mdio_bus_registered)
+		return 0;
 
 	mnp = of_get_child_by_name(np, "mdio");
 
@@ -2351,6 +2884,9 @@ mt7530_setup_mdio(struct mt7530_priv *priv)
 
 	if (!mnp)
 		ds->user_mii_bus = bus;
+
+	/* Keep this even with an explicit MDIO node (no user_mii_bus). */
+	priv->internal_mdio_bus = bus;
 
 	bus->priv = priv;
 	bus->name = KBUILD_MODNAME "-mii";
@@ -2367,15 +2903,19 @@ mt7530_setup_mdio(struct mt7530_priv *priv)
 
 	ret = devm_of_mdiobus_register(dev, bus, mnp);
 	if (ret) {
+		priv->internal_mdio_bus = NULL;
 		dev_err(dev, "failed to register MDIO bus: %d\n", ret);
 		if (priv->irq_domain && !mnp)
 			mt7530_free_mdio_irq(priv);
+	} else {
+		priv->mdio_bus_registered = true;
 	}
 
 out:
 	of_node_put(mnp);
 	return ret;
 }
+EXPORT_SYMBOL_GPL(mt7530_setup_mdio);
 
 static int
 mt7530_setup(struct dsa_switch *ds)
@@ -2399,6 +2939,24 @@ mt7530_setup(struct dsa_switch *ds)
 		 * their conduits should share the same parent OF node
 		 */
 		break;
+	}
+
+	/*
+	 * A cascaded MT7530 can have only a DSA port locally. DSA has
+	 * already assigned that port the tree's upstream CPU port by the
+	 * time switch setup runs, so use its inherited conduit in that case.
+	 */
+	if (!dn) {
+		struct dsa_port *dp;
+
+		dsa_switch_for_each_port(dp, ds) {
+			if (!dp->cpu_dp || !dp->cpu_dp->conduit)
+				continue;
+
+			dn = dp->cpu_dp->conduit->dev.of_node->parent;
+			if (dn)
+				break;
+		}
 	}
 
 	if (!dn) {
@@ -2507,7 +3065,7 @@ mt7530_setup(struct dsa_switch *ds)
 		/* Disable learning by default on all ports */
 		regmap_set_bits(priv->regmap, MT7530_PSC_P(i), SA_DIS);
 
-		if (dsa_is_cpu_port(ds, i)) {
+		if (dsa_is_upstream_port(ds, i)) {
 			mt753x_cpu_port_enable(ds, i);
 		} else {
 			mt7530_port_disable(ds, i);
@@ -2906,6 +3464,44 @@ static void en7528_mac_port_get_caps(struct dsa_switch *ds, int port,
 	}
 }
 
+static void en751221_mac_port_get_caps(struct dsa_switch *ds, int port,
+				       struct phylink_config *config)
+{
+	switch (port) {
+	/* EN751221 ports 0..3 are connected to the integrated FE PHYs. */
+	case 0 ... 3:
+		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
+			  config->supported_interfaces);
+
+		config->mac_capabilities |= MAC_10 | MAC_100;
+		break;
+
+	/* Port 4 is connected to the standalone EN7512/EN7521 GPHY. */
+	case 4:
+		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
+			  config->supported_interfaces);
+
+		config->mac_capabilities |= MAC_10 | MAC_100 | MAC_1000FD;
+		break;
+
+	/* Port 5 is the 1 Gbit/s TRGMII cascade to the external MT7530. */
+	case 5:
+		__set_bit(PHY_INTERFACE_MODE_TRGMII,
+			  config->supported_interfaces);
+
+		config->mac_capabilities |= MAC_1000FD;
+		break;
+
+	/* Port 6 is the 1 Gbit/s CPU link to GDM1. */
+	case 6:
+		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
+			  config->supported_interfaces);
+
+		config->mac_capabilities |= MAC_1000FD;
+		break;
+	}
+}
+
 static void
 mt7530_mac_config(struct dsa_switch *ds, int port, unsigned int mode,
 		  phy_interface_t interface)
@@ -3010,6 +3606,35 @@ mt753x_phylink_mac_config(struct phylink_config *config, unsigned int mode,
 	if (port == 5 && dsa_is_user_port(ds, 5))
 		regmap_set_bits(priv->regmap, MT753X_PMCR_P(port),
 				PMCR_EXT_PHY);
+}
+
+static int mt753x_phylink_mac_finish(struct phylink_config *config,
+				     unsigned int mode,
+				     phy_interface_t interface)
+{
+	struct dsa_port *dp = dsa_phylink_to_port(config);
+	struct mt7530_priv *priv = dp->ds->priv;
+	struct mt7530_priv *ondie;
+
+	if (dp->index != 6 || interface != PHY_INTERFACE_MODE_TRGMII ||
+	    priv->id != ID_MT7621 || !priv->mdiodev ||
+	    !of_device_is_compatible(priv->dev->of_node,
+				     "econet,en751221-switch"))
+		return 0;
+
+	ondie = en751221_trgmii_find_ondie_peer(dp->ds);
+	if (!ondie)
+		return -ENODEV;
+
+	/*
+	 * DSA starts shared ports before setting up user and unused ports.
+	 * Finish training in the synchronous initial MAC configuration,
+	 * before those ports can change PHY/core settings or MCM straps.
+	 * mac_link_up runs asynchronously and cannot provide that ordering.
+	 */
+	en751221_trgmii_pair_setup(priv, ondie);
+
+	return 0;
 }
 
 static void mt753x_phylink_mac_link_down(struct phylink_config *config,
@@ -3307,9 +3932,9 @@ mt753x_conduit_state_change(struct dsa_switch *ds,
 	 * the same way as EN7581.
 	 */
 	if (priv->id != ID_MT7530 && priv->id != ID_MT7621 &&
-	    priv->id != ID_EN7528 && priv->id != ID_EN7523 &&
-	    priv->id != ID_AN7552 && priv->id != ID_EN7581 &&
-	    priv->id != ID_AN7583)
+	    priv->id != ID_EN751221 && priv->id != ID_EN7528 &&
+	    priv->id != ID_EN7523 && priv->id != ID_AN7552 &&
+	    priv->id != ID_EN7581 && priv->id != ID_AN7583)
 		return;
 
 	mask = BIT(cpu_dp->index);
@@ -3456,6 +4081,7 @@ static const struct dsa_switch_ops mt7530_switch_ops = {
 static const struct phylink_mac_ops mt753x_phylink_mac_ops = {
 	.mac_select_pcs	= mt753x_phylink_mac_select_pcs,
 	.mac_config	= mt753x_phylink_mac_config,
+	.mac_finish	= mt753x_phylink_mac_finish,
 	.mac_link_down	= mt753x_phylink_mac_link_down,
 	.mac_link_up	= mt753x_phylink_mac_link_up,
 	.mac_disable_tx_lpi = mt753x_phylink_mac_disable_tx_lpi,
@@ -3555,6 +4181,16 @@ const struct mt753x_info mt753x_table[] = {
 		.phy_read_c45 = mt7531_ind_c45_phy_read,
 		.phy_write_c45 = mt7531_ind_c45_phy_write,
 		.mac_port_get_caps = en7581_mac_port_get_caps,
+	},
+	[ID_EN751221] = {
+		.id = ID_EN751221,
+		.pcs_ops = &mt7530_pcs_ops,
+		.sw_setup = mt7988_setup,
+		.phy_read_c22 = mt7531_ind_c22_phy_read,
+		.phy_write_c22 = mt7531_ind_c22_phy_write,
+		.phy_read_c45 = mt7531_ind_c45_phy_read,
+		.phy_write_c45 = mt7531_ind_c45_phy_write,
+		.mac_port_get_caps = en751221_mac_port_get_caps,
 	},
 };
 EXPORT_SYMBOL_GPL(mt753x_table);
