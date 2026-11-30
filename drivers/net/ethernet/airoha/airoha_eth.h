@@ -11,10 +11,14 @@
 #include <linux/etherdevice.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/reset.h>
 #include <linux/soc/airoha/airoha_offload.h>
+#include <linux/workqueue.h>
 #include <net/dsa.h>
+
+struct reserved_mem;
 
 #define AIROHA_MAX_NUM_GDM_PORTS	4
 #define AIROHA_MAX_NUM_GDM_DEVS		3
@@ -64,6 +68,16 @@
 	(NETIF_F_IP_CSUM | NETIF_F_RXCSUM |	\
 	 NETIF_F_IPV6_CSUM |			\
 	 AIROHA_QDMA_TSO_HW_FEATURES | NETIF_F_HW_TC)
+#define ECONET_ETH_HW_FEATURES		\
+	(NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM | NETIF_F_RXCSUM)
+
+#define ECONET_QDMA_NUM_CHAINS		2
+#define ECONET_QDMA_NUM_TX_DONE		1
+#define ECONET_QDMA_IRQ_REGS		3
+#define ECONET_NUM_CHANNELS		32
+#define ECONET_NUM_QUEUES		8
+#define EN751221_DSA_SPORT_BASE		8
+#define EN751221_DSA_NUM_PORTS		5
 
 #define PSE_RSV_PAGES			128
 #define PSE_QUEUE_RSV_PAGES		64
@@ -245,8 +259,11 @@ struct airoha_queue {
 	spinlock_t lock;
 	struct airoha_queue_entry *entry;
 	struct airoha_qdma_desc *desc;
+	struct econet_qdma_desc *legacy_desc;
 	u16 head;
 	u16 tail;
+	u32 legacy_cpu_i;
+	u32 legacy_next_i;
 
 	int queued;
 	int ndesc;
@@ -710,14 +727,30 @@ struct airoha_irq_bank {
 	/* protect concurrent irqmask accesses */
 	spinlock_t irq_lock;
 	u32 irqmask[QDMA_INT_REG_MAX];
+	void __iomem *status_reg[ECONET_QDMA_IRQ_REGS];
+	void __iomem *mask_reg[ECONET_QDMA_IRQ_REGS];
 	int irq;
+};
+
+struct airoha_qdma_slm {
+	void __iomem *regs;
+	dma_addr_t dma_addr;
+	size_t buf_size;
+	bool enabled;
 };
 
 struct airoha_qdma {
 	struct airoha_eth *eth;
 	void __iomem *regs;
+	u8 id;
 
 	int users;
+	/* Serializes legacy QDMA start/stop and teardown */
+	struct mutex legacy_lock;
+	struct reserved_mem *fwd_mem;
+	unsigned int fwd_buf_size;
+	unsigned int num_fwd_descs;
+	struct airoha_qdma_slm slm;
 
 	struct airoha_irq_bank irq_banks[AIROHA_MAX_NUM_IRQ_BANKS];
 
@@ -747,13 +780,14 @@ struct airoha_gdm_dev {
 
 	unsigned long flags;
 	int nbq;
+	/* Serializes EcoNet GDM register updates */
+	spinlock_t reg_lock;
+	bool g2_stats;
+	u8 fport;
 
 	struct airoha_hw_stats stats;
 
-	/* Serialize netdev_tx_completed_queue() calls per TX queue during
-	 * QDMA migration.
-	 */
-	spinlock_t txq_lock[AIROHA_NUM_NETDEV_TX_RINGS];
+	spinlock_t *txq_lock; /* per-TX-queue BQL completion lock */
 };
 
 struct airoha_gdm_port {
@@ -763,6 +797,8 @@ struct airoha_gdm_port {
 
 	/* protect concurrent hw_stats accesses */
 	spinlock_t stats_lock;
+	struct delayed_work stats_work;
+	int stats_users;
 
 	struct metadata_dst *dsa_meta[AIROHA_MAX_DSA_PORTS];
 };
@@ -821,16 +857,24 @@ struct airoha_ppe {
 	struct dentry *debugfs_dir;
 };
 
+enum airoha_mac_addr_mode {
+	AIROHA_MAC_ADDR_FE_RANGE,
+	AIROHA_MAC_ADDR_GDM_MASK,
+};
+
 struct airoha_eth_soc_data {
 	u16 version;
 	const char * const *xsi_rsts_names;
 	int num_xsi_rsts;
 	int num_ppe;
+	enum airoha_mac_addr_mode mac_addr_mode;
 	enum airoha_foe_format foe_format;
+	bool legacy_qdma;
 	bool ppe_datapath;
 	u8 ppe_fport;
 	u8 ppe_cpu_fport[AIROHA_MAX_NUM_QDMA];
 	u8 num_tx_rings;
+	u8 num_tx_irqs;
 	u8 num_rx_rings;
 	u8 num_irq_banks;
 	u8 max_gdm_ports;
@@ -844,6 +888,9 @@ struct airoha_eth_soc_data {
 		u32 (*get_vip_port)(struct airoha_gdm_port *port, int nbq);
 		int (*get_dev_from_sport)(struct airoha_qdma_desc *desc,
 					  u16 *port, u16 *dev);
+		int (*get_dev_from_legacy_sport)(struct airoha_eth *eth,
+						 u32 sport, u16 *port,
+						 u16 *dev);
 	} ops;
 };
 
@@ -915,6 +962,11 @@ static inline bool airoha_is_lan_gdm_dev(struct airoha_gdm_dev *dev)
 	return !test_bit(AIROHA_DEV_F_WAN, &dev->flags);
 }
 
+static inline bool airoha_is_751221(struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x7512;
+}
+
 static inline bool airoha_is_7523(struct airoha_eth *eth)
 {
 	return eth->soc->version == 0x7523;
@@ -933,6 +985,21 @@ static inline bool airoha_is_7581(struct airoha_eth *eth)
 static inline bool airoha_is_7583(struct airoha_eth *eth)
 {
 	return eth->soc->version == 0x7583;
+}
+
+static inline bool airoha_is_econet(struct airoha_eth *eth)
+{
+	return airoha_is_751221(eth);
+}
+
+static inline bool airoha_has_legacy_qdma(struct airoha_eth *eth)
+{
+	return eth->soc->legacy_qdma;
+}
+
+static inline u8 airoha_qdma_num_tx_irqs(struct airoha_eth *eth)
+{
+	return eth->soc->num_tx_irqs ?: AIROHA_NUM_TX_IRQ;
 }
 
 static inline bool airoha_has_wed(struct airoha_eth *eth)
