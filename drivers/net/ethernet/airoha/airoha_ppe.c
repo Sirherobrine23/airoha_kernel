@@ -22,6 +22,7 @@
 
 #include "airoha_regs.h"
 #include "airoha_eth.h"
+#include "airoha_whnat.h"
 
 /* Serialize airoha_gdm_dev flags, QDMA pointer and PPE CPU port
  * configuration.
@@ -594,6 +595,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 	u32 qdata = FIELD_PREP(AIROHA_FOE_SHAPER_ID, 0x7f), ports_pad, val;
 	int wlan_etype = -EINVAL, dsa_port = airoha_get_dsa_port(&netdev);
 	struct airoha_foe_mac_info_common *l2;
+	int wifi_idx = -1;
 	u8 smac_id = 0xf;
 
 	memset(hwe, 0, sizeof(*hwe));
@@ -657,6 +659,24 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 			struct airoha_gdm_port *port;
 			u8 pse_port, channel;
 
+			if (airoha_whnat_active())
+				wifi_idx = airoha_whnat_vif_index(netdev);
+			if (wifi_idx >= 0) {
+				/* CPU-assisted WiFi egress carries the vif in a VLAN tag. */
+				if (airoha_is_7523(eth) || data->vlan.num ||
+				    data->pppoe.num ||
+				    type != PPE_PKT_TYPE_IPV4_HNAPT)
+					return -EOPNOTSUPP;
+				/* EN7580: disable both six-bit meter/account groups. */
+				val = GENMASK(23, 12);
+				wlan_etype = AIROHA_WHNAT_ETYPE;
+				hwe->ib1 |=
+					FIELD_PREP(AIROHA_FOE_IB1_BIND_VPM, 1) |
+					FIELD_PREP(AIROHA_FOE_IB1_BIND_VLAN_LAYER,
+						   1);
+				goto wlan_done;
+			}
+
 			if (!airoha_is_valid_gdm_dev(eth, dev))
 				return -EINVAL;
 
@@ -694,6 +714,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 		}
 	}
 
+wlan_done:
 	if (is_multicast_ether_addr(data->eth.h_dest))
 		val |= airoha_is_7580(eth) ? EN7580_FOE_IB2_MULTICAST
 					   : AIROHA_FOE_IB2_MULTICAST;
@@ -738,7 +759,9 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 					    data->pppoe.sid);
 	}
 
-	if (data->vlan.num) {
+	if (wifi_idx >= 0) {
+		l2->vlan1 = wifi_idx;
+	} else if (data->vlan.num) {
 		l2->vlan1 = data->vlan.hdr[0].id;
 		if (data->vlan.num == 2)
 			l2->vlan2 = data->vlan.hdr[1].id;
@@ -3447,7 +3470,7 @@ static int airoha_ppe_v1_flow_set_output(struct airoha_ppe *ppe,
 	struct airoha_gdm_dev *gdm;
 	u32 *l2 = airoha_foe_v1_l2(entry);
 	u8 dmac[ETH_ALEN];
-	int dsa_port;
+	int dsa_port, wifi_idx;
 
 	if (!odev)
 		return -EOPNOTSUPP;
@@ -3473,6 +3496,27 @@ static int airoha_ppe_v1_flow_set_output(struct airoha_ppe *ppe,
 			 FIELD_PREP(AIROHA_FOE_V1_SHAPER_ID, 0x7f);
 		airoha_foe_v1_l2_set(entry, 0, AIROHA_FOE_L2_ETYPE,
 				     (info.wcid << 6) | info.bss);
+		return 0;
+	}
+
+	wifi_idx = airoha_whnat_active() ? airoha_whnat_vif_index(odev) : -1;
+	if (wifi_idx >= 0) {
+		/*
+		 * WHNAT recipe: CPU as PSE port, without QoS, and the vif
+		 * index carried in a private tag. Only IPv4 is supported.
+		 */
+		if (vlan_valid ||
+		    airoha_foe_v1_packet_type(entry) ==
+		    PPE_PKT_TYPE_IPV6_ROUTE_5T)
+			return -EOPNOTSUPP;
+
+		airoha_foe_v1_entry_set_pse_port(entry, FE_PSE_PORT_CDM1);
+		airoha_foe_v1_l2(entry)[0] =
+			FIELD_PREP(AIROHA_FOE_L2_ETYPE, AIROHA_WHNAT_ETYPE) |
+			FIELD_PREP(AIROHA_FOE_L2_VLAN1, wifi_idx);
+		entry->ib1 &= ~AIROHA_FOE_V1_IB1_BIND_VLAN_LAYER;
+		entry->ib1 |= AIROHA_FOE_V1_IB1_BIND_VLAN_TAG |
+			      FIELD_PREP(AIROHA_FOE_V1_IB1_BIND_VLAN_LAYER, 1);
 		return 0;
 	}
 
@@ -4167,6 +4211,8 @@ static int airoha_ppe_v1_init(struct airoha_eth *eth)
 		}
 	}
 
+	airoha_whnat_set_ppe(ppe);
+
 	return 0;
 }
 
@@ -4174,6 +4220,7 @@ static void airoha_ppe_v1_deinit(struct airoha_eth *eth)
 {
 	struct airoha_ppe *ppe = eth->ppe;
 
+	airoha_whnat_clear_ppe(ppe);
 	if (READ_ONCE(ppe->v1.armed))
 		airoha_ppe_v1_engine_disarm(ppe);
 	else
@@ -4182,6 +4229,55 @@ static void airoha_ppe_v1_deinit(struct airoha_eth *eth)
 	debugfs_remove_recursive(ppe->debugfs_dir);
 	rhashtable_destroy(&eth->flow_table);
 	eth->ppe = NULL;
+}
+
+/*
+ * A WiFi vif went away: stop its bound flows and keep them from being bound
+ * again. They stay listed so that DESTROY or a full flush still frees them.
+ */
+void airoha_whnat_invalidate_vif(struct airoha_ppe *ppe, int idx)
+{
+	struct airoha_flow_table_entry *flow, *tmp;
+
+	if (ppe->eth->soc->foe_format != AIROHA_FOE_FORMAT_V1) {
+		u32 i;
+
+		spin_lock_bh(&ppe_lock);
+		for (i = 0; i < airoha_ppe_get_total_num_entries(ppe); i++) {
+			struct hlist_node *n;
+
+			hlist_for_each_entry_safe(flow, n, &ppe->foe_flow[i],
+						  list) {
+				struct airoha_foe_mac_info_common *l2;
+
+				if (flow->type != FLOW_TYPE_L4 ||
+				    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE,
+					      flow->data.ib1) !=
+				    PPE_PKT_TYPE_IPV4_HNAPT)
+					continue;
+				l2 = &flow->data.ipv4.l2.common;
+				if (l2->etype == AIROHA_WHNAT_ETYPE &&
+				    l2->vlan1 == idx)
+					airoha_ppe_foe_remove_flow(ppe, flow);
+			}
+		}
+		spin_unlock_bh(&ppe_lock);
+		return;
+	}
+
+	spin_lock_bh(&ppe->v1.lock);
+	list_for_each_entry_safe(flow, tmp, &ppe->v1.flows, v1_list) {
+		u32 l2 = airoha_foe_v1_l2(&flow->data)[0];
+
+		if (FIELD_GET(AIROHA_FOE_L2_ETYPE, l2) != AIROHA_WHNAT_ETYPE ||
+		    FIELD_GET(AIROHA_FOE_L2_VLAN1, l2) != idx)
+			continue;
+
+		airoha_ppe_v1_release_flow_slot(ppe, flow, true);
+		flow->v1_dead = true;
+	}
+	airoha_ppe_v1_cache_clean(ppe);
+	spin_unlock_bh(&ppe->v1.lock);
 }
 
 int airoha_ppe_init(struct airoha_eth *eth)
@@ -4253,6 +4349,8 @@ int airoha_ppe_init(struct airoha_eth *eth)
 	if (err)
 		goto error_l2_flow_table_destroy;
 
+	airoha_whnat_set_ppe(ppe);
+
 	return 0;
 
 error_l2_flow_table_destroy:
@@ -4275,6 +4373,8 @@ void airoha_ppe_deinit(struct airoha_eth *eth)
 		airoha_ppe_v1_deinit(eth);
 		return;
 	}
+
+	airoha_whnat_clear_ppe(eth->ppe);
 
 	for (i = 0; i < eth->soc->num_ppe; i++)
 		airoha_fe_clear(eth, REG_PPE_GLO_CFG(i), PPE_GLO_CFG_EN_MASK);

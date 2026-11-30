@@ -4,7 +4,7 @@
 #
 
 obj-$(CONFIG_NET_AIROHA) += airoha-eth.o
-airoha-eth-y := airoha_eth.o airoha_ppe.o
+airoha-eth-y := airoha_eth.o airoha_ppe.o airoha_whnat.o
 airoha-eth-$(CONFIG_DEBUG_FS) += airoha_ppe_debugfs.o
 airoha-eth-$(CONFIG_NET_AIROHA_TSO) += airoha_tso.o
 airoha-eth-$(CONFIG_NET_AIROHA_SOC_WED) += airoha_wed.o
