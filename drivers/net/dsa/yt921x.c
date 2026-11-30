@@ -6736,7 +6736,12 @@ static int yt922x_mdb_update(struct dsa_switch *ds, int port,
 	for (p = 0; p < ARRAY_SIZE(found->vids); p++)
 		if (p == port ? vids : found->vids[p])
 			ports |= BIT(p);
-	ret = yt922x_mdb_write(priv, mdb->addr, hwvid, ports);
+	/* Permanent bridge MDB entries survive snooping being disabled.
+	 * Keep their ownership cache, but leave multicast trapping active
+	 * until the bridge wants selective forwarding again.
+	 */
+	ret = yt922x_mdb_write(priv, mdb->addr, hwvid,
+			       br_multicast_enabled(db.bridge.dev) ? ports : 0);
 	if (ret) {
 		if (ret != -ENOSPC)
 			yt922x_bridge_quarantine(priv, ret);
@@ -6754,6 +6759,43 @@ static int yt922x_mdb_update(struct dsa_switch *ds, int port,
 out:
 	mutex_unlock(&priv->reg_lock);
 	kfree(new);
+	return ret;
+}
+
+static int yt922x_dsa_port_bridge_mcast_snooping(struct dsa_switch *ds,
+						 int port, bool enabled)
+{
+	struct yt921x_priv *priv = to_yt921x_priv(ds);
+	struct net_device *bridge;
+	struct yt922x_mdb_entry *entry;
+	int p, ret = 0;
+	u16 ports;
+
+	mutex_lock(&priv->reg_lock);
+	bridge = priv->ports[port].yt922x_bridge;
+	/* Notifications are deferred; a newer toggle can supersede this one. */
+	if (!bridge || enabled != br_multicast_enabled(bridge))
+		goto out;
+	if (priv->yt922x_bridge_broken) {
+		ret = -EIO;
+		goto out;
+	}
+	list_for_each_entry(entry, &priv->yt922x_mdb_entries, list) {
+		if (entry->bridge != bridge)
+			continue;
+		ports = 0;
+		if (enabled)
+			for (p = 0; p < ARRAY_SIZE(entry->vids); p++)
+				if (entry->vids[p])
+					ports |= BIT(p);
+		ret = yt922x_mdb_write(priv, entry->addr, entry->vid, ports);
+		if (ret) {
+			yt922x_bridge_quarantine(priv, ret);
+			break;
+		}
+	}
+out:
+	mutex_unlock(&priv->reg_lock);
 	return ret;
 }
 
@@ -7342,6 +7384,7 @@ static int yt922x_dsa_connect_tag_protocol(struct dsa_switch *ds,
 static const struct dsa_switch_ops yt922x_dsa_switch_ops = {
 	.port_bridge_join	= yt922x_dsa_port_bridge_join,
 	.port_mdb_add		= yt922x_dsa_port_mdb_add,
+	.port_bridge_mcast_snooping = yt922x_dsa_port_bridge_mcast_snooping,
 	.port_mdb_del		= yt922x_dsa_port_mdb_del,
 	.port_fdb_add		= yt922x_dsa_port_fdb_add,
 	.port_fdb_del		= yt922x_dsa_port_fdb_del,
