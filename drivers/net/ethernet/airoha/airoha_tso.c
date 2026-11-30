@@ -154,8 +154,8 @@ netdev_features_t airoha_tso_features_check(struct sk_buff *skb,
 {
 	struct airoha_gdm_dev *gdm = netdev_priv(dev);
 
-	if (airoha_tso_is_v2(gdm->eth) && skb_is_gso(skb) &&
-	    !airoha_tso_valid(skb))
+	if (airoha_tso_version(gdm->eth) != AIROHA_TSO_NONE &&
+	    skb_is_gso(skb) && !airoha_tso_valid(skb))
 		features &= ~NETIF_F_GSO_MASK;
 	return features;
 }
@@ -660,6 +660,9 @@ int airoha_tso_init(struct airoha_eth *eth)
 	struct reset_control *rst;
 	struct airoha_tso *tso;
 	int i, err = -ENOMEM;
+
+	if (eth->soc->tso_v1 || airoha_is_econet(eth))
+		return 0;
 
 	rst = devm_reset_control_get_optional_exclusive(eth->dev, "tdma");
 	if (IS_ERR(rst))

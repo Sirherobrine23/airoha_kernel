@@ -32,13 +32,14 @@ config NET_AIROHA_FLOW_STATS
 	  Enable Airoha flowtable statistic counters.
 
 config NET_AIROHA_TSO
-	bool "Airoha PDMA TSO v2 offload support"
+	bool "Airoha and EcoNet TSO offload support"
 	depends on NET_AIROHA
 	help
-	  Enable the PDMA TSO v2 transmit segmentation and scatter-gather
-	  engine on Airoha SoCs that provide the dedicated tdma reset line
-	  in their device tree. Nonlinear and GSO packets are routed through
-	  PDMA while linear packets continue using QDMA.
+	  Enable hardware TCP segmentation offload and scatter-gather
+	  transmit on supported EcoNet (QDMA TSO v1) and Airoha (PDMA
+	  TSO v2) SoCs. On Airoha SoCs with a dedicated tdma reset line,
+	  nonlinear and GSO packets are routed through PDMA while linear
+	  packets continue using QDMA.
 
 config NET_AIROHA_SOC_WED
 	bool "Airoha SoC Wireless Ethernet Dispatch (WED) support"

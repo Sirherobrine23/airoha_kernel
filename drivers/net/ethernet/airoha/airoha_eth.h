@@ -862,6 +862,12 @@ enum airoha_mac_addr_mode {
 	AIROHA_MAC_ADDR_GDM_MASK,
 };
 
+enum airoha_tso_version {
+	AIROHA_TSO_NONE,
+	AIROHA_TSO_V1,
+	AIROHA_TSO_V2,
+};
+
 struct airoha_eth_soc_data {
 	u16 version;
 	const char * const *xsi_rsts_names;
@@ -870,6 +876,7 @@ struct airoha_eth_soc_data {
 	enum airoha_mac_addr_mode mac_addr_mode;
 	enum airoha_foe_format foe_format;
 	bool legacy_qdma;
+	bool tso_v1;
 	bool ppe_datapath;
 	u8 ppe_fport;
 	u8 ppe_cpu_fport[AIROHA_MAX_NUM_QDMA];

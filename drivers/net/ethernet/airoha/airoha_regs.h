@@ -1217,6 +1217,7 @@ struct airoha_qdma_fwd_desc {
 #define ECONET_ETX_ICO				BIT(31)
 #define ECONET_ETX_UCO				BIT(30)
 #define ECONET_ETX_TCO				BIT(29)
+#define EN7528_ETX_TSO				BIT(28)
 #define ECONET_ETX_FPORT_MASK			GENMASK(21, 19)
 
 /* Legacy RX MSG1 */

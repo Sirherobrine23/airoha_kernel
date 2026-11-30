@@ -2764,6 +2764,8 @@ static int econet_qdma_xmit_mips(struct airoha_qdma *qdma, struct sk_buff *skb,
 {
 	struct airoha_queue *q = &qdma->q_tx[qid];
 	unsigned int n = 1 + skb_shinfo(skb)->nr_frags, i, j;
+	unsigned int reserve = airoha_tso_is_v1(qdma->eth) ?
+			       MAX_SKB_FRAGS + 1 : 1;
 	struct airoha_queue_entry *e, *next;
 	LIST_HEAD(tx_list);
 	u16 index = 0;
@@ -2774,7 +2776,7 @@ static int econet_qdma_xmit_mips(struct airoha_qdma *qdma, struct sk_buff *skb,
 		spin_unlock_bh(&q->lock);
 		return -EINVAL;
 	}
-	if (n > 1) {
+	if (n > 1 && !airoha_tso_is_v1(qdma->eth)) {
 		spin_unlock_bh(&q->lock);
 		return -EOPNOTSUPP;
 	}
@@ -2824,7 +2826,7 @@ static int econet_qdma_xmit_mips(struct airoha_qdma *qdma, struct sk_buff *skb,
 	dma_wmb();
 	airoha_qdma_wr(qdma, REG_ECONET_TX_CPUI(qid), index);
 
-	i = q->ndesc - q->queued <= 1 ? EBUSY : 0;
+	i = q->ndesc - q->queued <= reserve ? EBUSY : 0;
 	spin_unlock_bh(&q->lock);
 
 	return i;
@@ -4798,8 +4800,15 @@ static netdev_tx_t econet_qdma_xmit(struct sk_buff *skb,
 	qid = skb_get_queue_mapping(skb);
 	txq = netdev_get_tx_queue(netdev, qid);
 
-	if (skb_linearize(skb))
+	if ((!airoha_tso_is_v1(dev->eth) || skb_has_frag_list(skb)) &&
+	    skb_linearize(skb))
 		goto drop;
+
+	if (skb_is_gso(skb)) {
+		if (!airoha_tso_is_v1(dev->eth) || airoha_tso_prepare(skb))
+			goto drop;
+		msg[1] |= EN7528_ETX_TSO | ECONET_ETX_TCO | ECONET_ETX_ICO;
+	}
 
 	if (airoha_is_751221(dev->eth)) {
 		channel = 0;
@@ -4821,7 +4830,7 @@ static netdev_tx_t econet_qdma_xmit(struct sk_buff *skb,
 
 	msg[0] = FIELD_PREP(ECONET_ETX_CHANNEL_MASK, channel) |
 		 FIELD_PREP(ECONET_ETX_QUEUE_MASK, queue);
-	msg[1] = FIELD_PREP(ECONET_ETX_FPORT_MASK, dev->fport);
+	msg[1] |= FIELD_PREP(ECONET_ETX_FPORT_MASK, dev->fport);
 	if (skb->ip_summed == CHECKSUM_PARTIAL)
 		msg[1] |= ECONET_ETX_ICO | ECONET_ETX_UCO | ECONET_ETX_TCO;
 
@@ -4894,8 +4903,8 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
 
 	/* TSO: fill MSS info in tcp checksum field */
 	if (skb_is_gso(skb)) {
-		if (airoha_tso_is_v2(qdma->eth) ? airoha_tso_prepare(skb)
-						: skb_cow_head(skb, 0))
+		if (airoha_tso_version(qdma->eth) != AIROHA_TSO_NONE ?
+		    airoha_tso_prepare(skb) : skb_cow_head(skb, 0))
 			goto error;
 
 		if (skb_shinfo(skb)->gso_type & (SKB_GSO_TCPV4 |
@@ -6133,6 +6142,8 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 		netdev->hw_features = ECONET_ETH_HW_FEATURES;
 		if (eth->ppe)
 			netdev->hw_features |= NETIF_F_HW_TC;
+		if (airoha_tso_is_v1(eth))
+			netdev->hw_features |= AIROHA_QDMA_TSO_HW_FEATURES;
 		netdev->features |= netdev->hw_features;
 		netdev->vlan_features = netdev->hw_features;
 	} else {
@@ -6142,7 +6153,7 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 		netdev->vlan_features = AIROHA_HW_FEATURES;
 	}
 	netdev->watchdog_timeo = 5 * HZ;
-	if (airoha_tso_is_v2(eth))
+	if (airoha_tso_version(eth) != AIROHA_TSO_NONE)
 		netif_set_tso_max_size(netdev, U16_MAX);
 	SET_NETDEV_DEV(netdev, eth->dev);
 

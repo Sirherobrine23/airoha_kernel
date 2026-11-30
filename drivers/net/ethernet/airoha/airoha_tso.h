@@ -20,11 +20,23 @@ void airoha_tso_flush(struct airoha_eth *eth, struct net_device *stopping);
 netdev_tx_t airoha_tso_xmit(struct sk_buff *skb, struct net_device *dev,
 			    unsigned int ring, u32 msg0, u32 msg1);
 
-static inline bool airoha_tso_is_v2(struct airoha_eth *eth)
+static inline enum airoha_tso_version
+airoha_tso_version(struct airoha_eth *eth)
 {
-	return !!eth->tso;
+	if (eth->tso)
+		return AIROHA_TSO_V2;
+	if (eth->soc->tso_v1)
+		return AIROHA_TSO_V1;
+
+	return AIROHA_TSO_NONE;
 }
 #else
+static inline enum airoha_tso_version
+airoha_tso_version(struct airoha_eth *eth)
+{
+	return AIROHA_TSO_NONE;
+}
+
 static inline int airoha_tso_get_sset_count(struct airoha_eth *eth)
 {
 	return 0;
@@ -70,12 +82,17 @@ airoha_tso_xmit(struct sk_buff *skb, struct net_device *dev,
 {
 	return NETDEV_TX_BUSY;
 }
+#endif
+
+static inline bool airoha_tso_is_v1(struct airoha_eth *eth)
+{
+	return airoha_tso_version(eth) == AIROHA_TSO_V1;
+}
 
 static inline bool airoha_tso_is_v2(struct airoha_eth *eth)
 {
-	return false;
+	return airoha_tso_version(eth) == AIROHA_TSO_V2;
 }
-#endif
 
 static inline void airoha_tx_complete(struct sk_buff *skb)
 {
