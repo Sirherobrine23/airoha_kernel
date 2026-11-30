@@ -1092,6 +1092,9 @@ struct yt921x_priv {
 
 	u8 acl_masks[YT921X_ACL_BLK_NUM];
 	struct yt921x_acl_blk *acl_blks[YT921X_ACL_BLK_NUM];
+
+	/* Static VID 0/1 aliases, protected by reg_lock. */
+	struct list_head yt922x_fdb_entries;
 };
 
 #endif
