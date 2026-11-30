@@ -1082,12 +1082,30 @@ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash,
 	switch (skb->protocol) {
 #if IS_ENABLED(CONFIG_NET_DSA)
 	case htons(ETH_P_XDSA):
-		if (!netdev_uses_dsa(skb->dev) ||
-		    skb->dev->dsa_ptr->tag_ops->proto != DSA_TAG_PROTO_MTK)
+		if (!netdev_uses_dsa(skb->dev))
 			goto out;
 
-		if (!skb_metadata_dst(skb))
-			tag += 4;
+		switch (skb->dev->dsa_ptr->tag_ops->proto) {
+		case DSA_TAG_PROTO_MTK:
+			if (!skb_metadata_dst(skb))
+				tag += 4;
+			break;
+		case DSA_TAG_PROTO_YT922X_4B:
+			/* The outer 802.1Q-shaped header is a CPU port tag,
+			 * not the bridge VID. Skip it before looking for an
+			 * optional customer VLAN header, just as the tagger
+			 * does later in the receive path.
+			 */
+			if (!pskb_may_pull(skb, 2 * VLAN_HLEN))
+				goto out;
+			tag = skb->data - 2;
+			if (get_unaligned_be16(tag) != ETH_P_8021Q)
+				goto out;
+			tag += VLAN_HLEN;
+			break;
+		default:
+			goto out;
+		}
 
 		if (get_unaligned_be16(tag) != ETH_P_8021Q)
 			break;
