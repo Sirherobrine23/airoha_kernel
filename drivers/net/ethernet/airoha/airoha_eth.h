@@ -974,6 +974,11 @@ static inline bool airoha_is_751221(struct airoha_eth *eth)
 	return eth->soc->version == 0x7512;
 }
 
+static inline bool airoha_is_751627(struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x7516;
+}
+
 static inline bool airoha_is_7523(struct airoha_eth *eth)
 {
 	return eth->soc->version == 0x7523;
@@ -996,7 +1001,7 @@ static inline bool airoha_is_7583(struct airoha_eth *eth)
 
 static inline bool airoha_is_econet(struct airoha_eth *eth)
 {
-	return airoha_is_751221(eth);
+	return airoha_is_751221(eth) || airoha_is_751627(eth);
 }
 
 static inline bool airoha_has_legacy_qdma(struct airoha_eth *eth)

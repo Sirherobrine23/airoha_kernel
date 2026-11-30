@@ -283,17 +283,20 @@ static void airoha_fe_vip_setup(struct airoha_eth *eth)
 		     PATN_FCPU_EN_MASK | FIELD_PREP(PATN_TYPE_MASK, 1) |
 		     PATN_EN_MASK);
 
-	/* BOOTP (0x43) */
-	airoha_fe_wr(eth, REG_FE_VIP_PATN(8), 0x43);
-	airoha_fe_wr(eth, REG_FE_VIP_EN(8),
-		     PATN_FCPU_EN_MASK | PATN_SP_EN_MASK |
-		     FIELD_PREP(PATN_TYPE_MASK, 4) | PATN_EN_MASK);
+	/* EN751627 omits BOOTP/DHCPv4 from the FE VIP table. */
+	if (!airoha_is_751627(eth)) {
+		/* BOOTP (0x43) */
+		airoha_fe_wr(eth, REG_FE_VIP_PATN(8), 0x43);
+		airoha_fe_wr(eth, REG_FE_VIP_EN(8),
+			     PATN_FCPU_EN_MASK | PATN_SP_EN_MASK |
+			     FIELD_PREP(PATN_TYPE_MASK, 4) | PATN_EN_MASK);
 
-	/* BOOTP (0x44) */
-	airoha_fe_wr(eth, REG_FE_VIP_PATN(9), 0x44);
-	airoha_fe_wr(eth, REG_FE_VIP_EN(9),
-		     PATN_FCPU_EN_MASK | PATN_SP_EN_MASK |
-		     FIELD_PREP(PATN_TYPE_MASK, 4) | PATN_EN_MASK);
+		/* BOOTP (0x44) */
+		airoha_fe_wr(eth, REG_FE_VIP_PATN(9), 0x44);
+		airoha_fe_wr(eth, REG_FE_VIP_EN(9),
+			     PATN_FCPU_EN_MASK | PATN_SP_EN_MASK |
+			     FIELD_PREP(PATN_TYPE_MASK, 4) | PATN_EN_MASK);
+	}
 
 	/* ISAKMP */
 	airoha_fe_wr(eth, REG_FE_VIP_PATN(10), 0x1f401f4);
@@ -520,13 +523,13 @@ static int airoha_fe_mc_vlan_clear(struct airoha_eth *eth)
 	return 0;
 }
 
-/* EN7523 uses a 4-bit queue selector with eight CPU reasons per register.
- * EN7581 and AN7583 use a 5-bit selector with four reasons per register.
+/* EN7523 and EN751627 use a 4-bit queue selector with eight CPU reasons
+ * per register. EN7581 and AN7583 use a 5-bit selector with four reasons.
  */
 static void airoha_fe_set_crsn_qsel(struct airoha_eth *eth, int cdm,
 				    u8 crsn, u8 qsel)
 {
-	bool four_bit = airoha_is_7523(eth);
+	bool four_bit = airoha_is_7523(eth) || airoha_is_751627(eth);
 	u32 reasons_per_reg = four_bit ? 8 : 4;
 	u32 width = four_bit ? 4 : 5;
 	u32 shift = (crsn % reasons_per_reg) * (four_bit ? 4 : 8);
@@ -552,8 +555,14 @@ static void airoha_fe_crsn_qsel_init(struct airoha_eth *eth)
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(qsel); i++) {
-		airoha_fe_set_crsn_qsel(eth, 1, qsel[i].crsn, qsel[i].qsel);
-		airoha_fe_set_crsn_qsel(eth, 2, qsel[i].crsn, qsel[i].qsel);
+		u8 q = qsel[i].qsel;
+
+		/* Legacy EcoNet QDMA only instantiates RX rings 0 and 1. */
+		if (airoha_has_legacy_qdma(eth) && q >= ECONET_QDMA_NUM_CHAINS)
+			q = CDM_CRSN_QSEL_Q1;
+
+		airoha_fe_set_crsn_qsel(eth, 1, qsel[i].crsn, q);
+		airoha_fe_set_crsn_qsel(eth, 2, qsel[i].crsn, q);
 	}
 }
 
@@ -794,6 +803,8 @@ static void airoha_fe_pse_iq_init(struct airoha_eth *eth)
 
 	if (airoha_is_751221(eth))
 		p2 = 0x20;
+	else if (airoha_is_751627(eth))
+		p5 = 0x80;
 
 	airoha_fe_rmw(eth, REG_PSE_IQ_REV1, PSE_IQ_RES1_P2_MASK,
 		      FIELD_PREP(PSE_IQ_RES1_P2_MASK, p2));
@@ -813,6 +824,7 @@ static void airoha_fe_pse_iq_init(struct airoha_eth *eth)
 static int airoha_fe_init(struct airoha_eth *eth)
 {
 	u32 vip_mask, vip_val, oam_mask, oam_val;
+	int err;
 
 	/* Keep FE error events masked until airoha_fe_irq_init(). */
 	if (eth->soc->fe_irq_mask) {
@@ -820,10 +832,34 @@ static int airoha_fe_init(struct airoha_eth *eth)
 		airoha_fe_rr(eth, REG_FE_INT_ENABLE);
 	}
 
+	if (airoha_is_751627(eth)) {
+		airoha_fe_rmw(eth, REG_EN7528_PSE_FQFC_CFG,
+			      EN7528_PSE_FQ_MAX_MASK,
+			      FIELD_PREP(EN7528_PSE_FQ_MAX_MASK,
+					 EN7528_PSE_FQ_MAX));
+
+		err = reset_control_assert(eth->rsts[0].rstc);
+		if (err)
+			return err;
+
+		usleep_range(1000, 2000);
+		err = reset_control_deassert(eth->rsts[0].rstc);
+		if (err)
+			return err;
+		usleep_range(1000, 2000);
+
+		airoha_fe_wr(eth, REG_EN7528_FE_MISC_CFG, 0x2);
+		airoha_fe_wr(eth, REG_EN7528_GDM2_TX_CHN_BUF,
+			     EN7528_GDM2_TX_CHN_BUF_ENQ |
+			     EN7528_GDM2_TX_CHN_BUF_DEQ);
+	}
+
 	airoha_fe_pse_iq_init(eth);
 
 	if (airoha_is_econet(eth)) {
 		airoha_fe_vip_setup(eth);
+		if (airoha_is_751627(eth))
+			airoha_fe_crsn_qsel_init(eth);
 		return 0;
 	}
 
@@ -2470,7 +2506,10 @@ static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 	skb_set_hash(skb, jhash_1word(hash, 0), PKT_HASH_TYPE_L4);
 	airoha_ppe_check_skb_reason(eth->ppe, skb, hash, reason);
 
-	sport = FIELD_GET(ECONET_ERX_SPORT_MASK, erx);
+	if (airoha_is_751627(eth))
+		sport = FIELD_GET(EN7528_ERX_SPORT_MASK, erx);
+	else
+		sport = FIELD_GET(ECONET_ERX_SPORT_MASK, erx);
 	dev = econet_qdma_get_gdm_dev(eth, sport);
 	if (IS_ERR(dev)) {
 		dev_kfree_skb(skb);
@@ -2531,7 +2570,11 @@ static void __iomem *econet_irq_status_reg(struct airoha_qdma *qdma,
 	if (reg == 0)
 		return qdma->regs + REG_ECONET_INT_STATUS;
 
-	return NULL;
+	if (!airoha_is_751627(qdma->eth))
+		return NULL;
+
+	return qdma->regs + (reg == 1 ? EN7516_QDMA_INT_STATUS1_OFFSET :
+					EN7516_QDMA_INT_STATUS2_OFFSET);
 }
 
 static void __iomem *econet_irq_enable_reg(struct airoha_qdma *qdma,
@@ -2541,10 +2584,15 @@ static void __iomem *econet_irq_enable_reg(struct airoha_qdma *qdma,
 	    reg >= ECONET_QDMA_IRQ_REGS)
 		return NULL;
 
+	if (!airoha_is_751627(qdma->eth))
+		return bank == 0 && reg == 0 ?
+		       qdma->regs + REG_ECONET_INT_ENABLE : NULL;
+
 	if (bank == 0 && reg == 0)
 		return qdma->regs + REG_ECONET_INT_ENABLE;
 
-	return NULL;
+	return qdma->regs + EN7516_QDMA_INT_ENABLE_BASE +
+	       bank * EN7516_QDMA_INT_ENABLE_STRIDE + reg * sizeof(u32);
 }
 
 static void econet_qdma_set_irqmask(struct airoha_qdma *qdma, int bank,
@@ -3382,8 +3430,11 @@ static int econet_qdma_hw_init(struct airoha_qdma *qdma)
 	       ECONET_QCFG_TX_WB_DONE |
 	       FIELD_PREP(ECONET_QCFG_BURST_SIZE_MASK,
 			  ECONET_QCFG_BURST_128B);
-	if (airoha_is_751221(qdma->eth)) {
+	if (airoha_is_751221(qdma->eth) || airoha_is_751627(qdma->eth))
 		qcfg |= ECONET_QCFG_DSCP_BYTE_SWAP;
+	if (airoha_is_751627(qdma->eth) && qdma->id == 0)
+		qcfg |= ECONET_QCFG_TX_IMMEDIATE_DONE;
+	if (airoha_is_751221(qdma->eth)) {
 		if (qdma->id == 0)
 			qcfg |= ECONET_QCFG_TX_IMMEDIATE_DONE;
 		else
@@ -4818,10 +4869,10 @@ static netdev_tx_t econet_qdma_xmit(struct sk_buff *skb,
 		queue = qid % ECONET_NUM_QUEUES;
 	}
 
-	/* EN751221 keeps the MTK DSA special tag in-band and derives the
-	 * QDMA TX channel from the destination switch port mask.
+	/* EN751221 and EN751627 keep the MTK DSA special tag in-band and
+	 * derive the QDMA TX channel from the destination switch port mask.
 	 */
-	if (airoha_is_751221(dev->eth)) {
+	if (airoha_is_751221(dev->eth) || airoha_is_751627(dev->eth)) {
 		u8 dsa_chan = airoha_qdma_get_inband_mtk_channel(skb, netdev);
 
 		if (dsa_chan != MTK_INVALID_CHANNEL)
@@ -6973,8 +7024,60 @@ static const struct airoha_eth_soc_data en751221_soc_data = {
 	},
 };
 
+static int airoha_en7528_get_dev_from_sport(struct airoha_eth *eth, u32 sport,
+					    u16 *port, u16 *dev)
+{
+	*dev = 0;
+
+	switch (sport) {
+	case ECONET_FPORT_GDM2:
+	case ECONET_FPORT_QDMA1_CPU:
+		*port = AIROHA_GDM2_IDX - 1;
+		return 0;
+	case ECONET_FPORT_GDM1:
+	case ECONET_FPORT_QDMA0_CPU:
+	case 8 ... 13:
+	case 16 ... 21:
+		*port = AIROHA_GDM1_IDX - 1;
+		return 0;
+	default:
+		dev_info_ratelimited(eth->dev,
+				     "EN7528 RX unexpected sport %#x, using GDM1\n",
+				     sport);
+		*port = AIROHA_GDM1_IDX - 1;
+		return 0;
+	}
+}
+
+static const struct airoha_eth_soc_data en751627_soc_data = {
+	.version = 0x7516,
+	.mac_addr_mode = AIROHA_MAC_ADDR_GDM_MASK,
+	.num_ppe = 1,
+	.legacy_qdma = true,
+	.tso_v1 = true,
+	.ppe_datapath = true,
+	.num_rx_rings = ECONET_QDMA_NUM_CHAINS,
+	.num_tx_rings = ECONET_QDMA_NUM_CHAINS,
+	.num_tx_irqs = ECONET_QDMA_NUM_TX_DONE,
+	.num_irq_banks = AIROHA_MAX_NUM_IRQ_BANKS,
+	.max_gdm_ports = 2,
+	.pse_fq_cfg = PSE_FQ_CFG,
+	.ppe_dram_entries = PPE_DRAM_NUM_ENTRIES,
+	.foe_format = AIROHA_FOE_FORMAT_V1,
+	.ppe_fport = EN751221_GDM_FPORT_PPE,
+	.ppe_cpu_fport = {
+		EN751221_GDM_FPORT_QDMA0_CPU,
+		EN751221_GDM_FPORT_QDMA1_CPU,
+	},
+	.ops = {
+		.get_sport = airoha_en751221_get_sport,
+		.get_dev_from_legacy_sport = airoha_en7528_get_dev_from_sport,
+	},
+};
+
 static const struct of_device_id of_airoha_match[] = {
 	{ .compatible = "econet,en751221-eth", .data = &en751221_soc_data },
+	{ .compatible = "econet,en751627-eth", .data = &en751627_soc_data },
 	{ .compatible = "airoha,en7523-eth", .data = &en7523_soc_data },
 	{ .compatible = "airoha,an7552-eth", .data = &an7552_soc_data },
 	{ .compatible = "airoha,en7581-eth", .data = &en7581_soc_data },
