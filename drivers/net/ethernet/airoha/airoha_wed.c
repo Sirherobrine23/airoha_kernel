@@ -152,12 +152,18 @@ static const struct airoha_wed_soc_data en7528_wed_data = {
 	.set_lan_arb = true,
 };
 
+/* EN7580 feeds WDMA through GDM3 without switching the LAN arbiter. */
+static const struct airoha_wed_soc_data en7580_wed_data = {
+	.pcie_base = { 0x1fb81000, 0x1fb83000 },
+};
+
 static const struct airoha_wed_soc_data en7523_wed_data = {
 	.pcie_base = { 0x1fa91000, 0x1fa92000 },
 };
 
 static const struct of_device_id airoha_wed_of_match[] = {
 	{ .compatible = "econet,en7528-wed", .data = &en7528_wed_data },
+	{ .compatible = "econet,en7580-wed", .data = &en7580_wed_data },
 	{ .compatible = "airoha,en7523-wed", .data = &en7523_wed_data },
 	{ /* sentinel */ }
 };

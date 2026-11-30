@@ -1037,7 +1037,8 @@ static inline u8 airoha_qdma_num_tx_irqs(struct airoha_eth *eth)
 static inline bool airoha_has_wed(struct airoha_eth *eth)
 {
 	return IS_ENABLED(CONFIG_NET_AIROHA_SOC_WED) &&
-	       (airoha_is_7523(eth) || airoha_is_7528(eth));
+	       (airoha_is_7523(eth) || airoha_is_7528(eth) ||
+		airoha_is_7580(eth));
 }
 
 static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
