@@ -6540,6 +6540,14 @@ yt922x_dsa_port_fdb_add(struct dsa_switch *ds, int port,
 
 	if (!is_valid_ether_addr(addr) || db.type != DSA_DB_BRIDGE)
 		return -EOPNOTSUPP;
+	/* The bridge also replays its VLAN-unaware local FDB entries while
+	 * filtering is enabled. No data frame can use hardware VID 0: access
+	 * traffic uses its PVID, and tagged traffic uses its customer VID.
+	 * Accept the auxiliary notification so DSA can balance its CPU cache,
+	 * but only program the subsequent per-VLAN entries into hardware.
+	 */
+	if (!vid && br_vlan_enabled(db.bridge.dev))
+		return 0;
 	hwvid = br_vlan_enabled(db.bridge.dev) ? vid : YT922X_BRIDGE_VID;
 	alias = br_vlan_enabled(db.bridge.dev) ? 0 : vid;
 	yt922x_fdb_key(addr, hwvid, entry);
@@ -6604,6 +6612,8 @@ yt922x_dsa_port_fdb_del(struct dsa_switch *ds, int port,
 	if (vid >= VLAN_VID_MASK || db.type != DSA_DB_BRIDGE ||
 	    !is_valid_ether_addr(addr))
 		return -EOPNOTSUPP;
+	if (!vid && br_vlan_enabled(db.bridge.dev))
+		return 0;
 	if (!br_vlan_enabled(db.bridge.dev) && vid > YT922X_BRIDGE_VID)
 		return -EOPNOTSUPP;
 	hwvid = br_vlan_enabled(db.bridge.dev) ? vid : YT922X_BRIDGE_VID;
