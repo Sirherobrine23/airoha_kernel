@@ -889,6 +889,10 @@ enum yt921x_fdb_entry_status {
 #define YT92XX_SERDES_MODE_10GBASER		YT922X_SERDES_MODE(6)
 #define YT922X_PORT_NUM			9
 
+/* YT922x MIB: 46 64-bit counters per port (low word first), see yt922x_mib_names[] */
+#define YT922X_MIBn_DATA0(port)		(0xc0200 + 0x200 * (port))
+#define YT922X_MIB_NUM			46
+
 /* LAG */
 #define YT922X_LAG_NUM			4
 /* ISO */
@@ -994,6 +998,9 @@ struct yt921x_mib {
 	u64 tx_late_collisions;
 	u64 rx_oam;
 	u64 tx_oam;
+
+	/* not part of the YT9215 MIB (stays 0 there); filled by yt922x_read_mib() */
+	u64 tx_dropped;
 };
 
 struct yt921x_acl_entry {
@@ -1027,6 +1034,7 @@ struct yt921x_port {
 	u64 rx_frames;
 	u64 tx_frames;
 	bool mib_working;
+	u64 yt922x_mib[YT922X_MIB_NUM];
 	struct yt921x_priv *priv;
 	struct phylink_pcs pcs;
 
