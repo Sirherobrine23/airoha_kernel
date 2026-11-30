@@ -275,6 +275,8 @@ struct airoha_queue {
 	struct napi_struct napi;
 	struct page_pool *page_pool;
 	struct sk_buff *skb;
+	__le32 rx_ctrl;
+	__le32 rx_msg[4];
 
 	struct list_head tx_list;
 };
@@ -979,9 +981,16 @@ static inline bool airoha_is_751627(struct airoha_eth *eth)
 	return eth->soc->version == 0x7516;
 }
 
+#define OFFLOAD_FAST_TXRING_IDX		7
+
 static inline bool airoha_is_7528(struct airoha_eth *eth)
 {
 	return eth->soc->version == 0x7528;
+}
+
+static inline bool airoha_is_7580(struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x7580;
 }
 
 static inline bool airoha_is_7523(struct airoha_eth *eth)
@@ -1007,7 +1016,12 @@ static inline bool airoha_is_7583(struct airoha_eth *eth)
 static inline bool airoha_is_econet(struct airoha_eth *eth)
 {
 	return airoha_is_751221(eth) || airoha_is_751627(eth) ||
-	       airoha_is_7528(eth);
+	       airoha_is_7528(eth) || airoha_is_7580(eth);
+}
+
+static inline bool airoha_is_en7580_xsi(const struct airoha_gdm_dev *dev)
+{
+	return airoha_is_7580(dev->eth) && dev->port->id == AIROHA_GDM3_IDX;
 }
 
 static inline bool airoha_has_legacy_qdma(struct airoha_eth *eth)
@@ -1030,6 +1044,9 @@ static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
 {
 	struct airoha_qdma *qdma = q->qdma;
 	int qid = q - &qdma->q_rx[0];
+
+	if (airoha_is_econet(qdma->eth))
+		return false;
 
 	if (airoha_is_7523(qdma->eth) || airoha_is_7552(qdma->eth)) {
 		/* EN7523 and AN7552 support four LRO RX queues (11-14). */

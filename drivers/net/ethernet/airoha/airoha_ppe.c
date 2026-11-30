@@ -580,6 +580,11 @@ static void airoha_ppe_foe_set_bridge_addrs(struct airoha_foe_bridge *br,
 	br->src_mac_lo = get_unaligned_be32(eh->h_source + 2);
 }
 
+/* EN7580 has a three-bit force port, followed immediately by FQOS. */
+#define EN7580_FOE_IB2_PSE_PORT		GENMASK(7, 5)
+#define EN7580_FOE_IB2_PSE_QOS		BIT(8)
+#define EN7580_FOE_IB2_MULTICAST	BIT(10)
+
 static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 					struct airoha_foe_entry *hwe,
 					struct net_device *netdev, int type,
@@ -609,19 +614,31 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 
 		if (!airoha_ppe_get_wdma_info(netdev, data->eth.h_dest,
 					      &info)) {
-			if (airoha_is_7523(eth)) {
+			if (airoha_is_7523(eth) || airoha_is_7580(eth)) {
 				u8 ring = info.idx * 2 + info.queue;
 
 				if (info.idx > 1 || info.queue > 1 ||
 				    info.wcid > 0xff || info.bss > 0x3f)
 					return -EOPNOTSUPP;
 
-				val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ, ring) |
-				       FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT,
-						  FE_PSE_PORT_GDM3) |
-				       AIROHA_FOE_IB2_PSE_QOS;
-				qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL,
-						    6 + ring);
+				if (airoha_is_7523(eth)) {
+					val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ,
+							  ring) |
+					       FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT,
+							  FE_PSE_PORT_GDM3) |
+					       AIROHA_FOE_IB2_PSE_QOS;
+					qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL,
+							    6 + ring);
+				} else {
+					/* EN7580 routes the four WDMA RX rings
+					 * through GDM3/NBQ.
+					 */
+					val = FIELD_PREP(AIROHA_FOE_IB2_NBQ,
+							 ring) |
+					      FIELD_PREP(EN7580_FOE_IB2_PSE_PORT,
+							 FE_PSE_PORT_GDM3) |
+					      EN7580_FOE_IB2_PSE_QOS;
+				}
 				wlan_etype = (info.wcid << 6) | info.bss;
 			} else {
 				val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ,
@@ -678,7 +695,8 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 	}
 
 	if (is_multicast_ether_addr(data->eth.h_dest))
-		val |= AIROHA_FOE_IB2_MULTICAST;
+		val |= airoha_is_7580(eth) ? EN7580_FOE_IB2_MULTICAST
+					   : AIROHA_FOE_IB2_MULTICAST;
 
 	ports_pad = 0xa5a5a500 | (l4proto & 0xff);
 	if (type == PPE_PKT_TYPE_IPV4_ROUTE)
