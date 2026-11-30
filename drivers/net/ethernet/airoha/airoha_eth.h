@@ -90,6 +90,7 @@ static inline u32 airoha_ppe_ram_num_entries_shift(u32 n)
 #define AIROHA_PPE_CPU_REASON_FOE_UNHIT			0x0d
 #define AIROHA_PPE_CPU_REASON_HIT_UNBIND		0x0e
 #define AIROHA_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED	0x0f
+#define AIROHA_PPE_CPU_REASON_KEEPALIVE_DUP_OLD_HDR	0x15
 #define AN7552_MAX_NUM_LRO_QUEUES			4
 
 #define MTK_HDR_LEN			4
@@ -404,11 +405,43 @@ struct airoha_foe_mac_info {
 #define AIROHA_FOE_METER_GRP3			GENMASK(8, 5)
 #define AIROHA_FOE_METER_GRP2			GENMASK(4, 0)
 
+#define AIROHA_FOE_PORTS_SPORT		GENMASK(31, 16)
+#define AIROHA_FOE_PORTS_DPORT		GENMASK(15, 0)
 #define AIROHA_FOE_L2_ETYPE		GENMASK(31, 16)
 #define AIROHA_FOE_L2_VLAN1		GENMASK(15, 0)
 #define AIROHA_FOE_L2_DMAC_LO		GENMASK(31, 16)
 #define AIROHA_FOE_L2_VLAN2		GENMASK(15, 0)
 #define AIROHA_FOE_L2_SMAC_LO		GENMASK(31, 16)
+#define AIROHA_FOE_L2_PPPOE_ID		GENMASK(15, 0)
+
+/* Generation-1 FoE v1 layout (EN751221, EN751627 and EN7528). */
+#define AIROHA_FOE_V1_INVALID_HASH	0xffff
+#define AIROHA_FOE_V1_FP_QDMA_LAN	3
+#define AIROHA_FOE_V1_FP_QDMA_HW	6
+
+#define AIROHA_FOE_V1_IPV4_IB2_WORD	4
+#define AIROHA_FOE_V1_IPV4_DATA_WORD	10
+#define AIROHA_FOE_V1_IPV4_L2_WORD	11
+#define AIROHA_FOE_V1_IPV6_DATA_WORD	13
+#define AIROHA_FOE_V1_IPV6_IB2_WORD	14
+#define AIROHA_FOE_V1_IPV6_L2_WORD	15
+
+#define AIROHA_FOE_V1_IB1_BIND_VLAN_LAYER	GENMASK(18, 16)
+#define AIROHA_FOE_V1_IB1_BIND_PPPOE		BIT(19)
+#define AIROHA_FOE_V1_IB1_BIND_VLAN_TAG		BIT(20)
+#define AIROHA_FOE_V1_IB1_BIND_CACHE		BIT(22)
+
+#define AIROHA_FOE_V1_IB2_QID			GENMASK(3, 0)
+#define AIROHA_FOE_V1_IB2_PSE_QOS		BIT(4)
+#define AIROHA_FOE_V1_IB2_PSE_PORT		GENMASK(7, 5)
+#define AIROHA_FOE_V1_IB2_MULTICAST		BIT(8)
+#define AIROHA_FOE_V1_IB2_PCP			BIT(9)
+#define AIROHA_FOE_V1_IB2_PORT_MG		GENMASK(17, 12)
+#define AIROHA_FOE_V1_IB2_PORT_AG		GENMASK(23, 18)
+
+#define AIROHA_FOE_V1_ACTDP			GENMASK(31, 24)
+#define AIROHA_FOE_V1_SHAPER_ID			GENMASK(23, 16)
+#define AIROHA_FOE_V1_CHANNEL			GENMASK(15, 8)
 
 struct airoha_foe_bridge {
 	u32 dest_mac_hi;
@@ -533,6 +566,33 @@ struct airoha_foe_entry {
 	};
 };
 
+static inline bool airoha_foe_v1_is_ipv6_5t(const struct airoha_foe_entry *entry)
+{
+	return FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1) ==
+	       PPE_PKT_TYPE_IPV6_ROUTE_5T;
+}
+
+static inline unsigned int
+airoha_foe_v1_ib2_word(const struct airoha_foe_entry *entry)
+{
+	return airoha_foe_v1_is_ipv6_5t(entry) ? AIROHA_FOE_V1_IPV6_IB2_WORD :
+						 AIROHA_FOE_V1_IPV4_IB2_WORD;
+}
+
+static inline unsigned int
+airoha_foe_v1_data_word(const struct airoha_foe_entry *entry)
+{
+	return airoha_foe_v1_is_ipv6_5t(entry) ? AIROHA_FOE_V1_IPV6_DATA_WORD :
+						 AIROHA_FOE_V1_IPV4_DATA_WORD;
+}
+
+static inline unsigned int
+airoha_foe_v1_l2_word(const struct airoha_foe_entry *entry)
+{
+	return airoha_foe_v1_is_ipv6_5t(entry) ? AIROHA_FOE_V1_IPV6_L2_WORD :
+						 AIROHA_FOE_V1_IPV4_L2_WORD;
+}
+
 struct airoha_foe_stats {
 	u32 bytes;
 	u32 packets;
@@ -597,6 +657,30 @@ struct airoha_flow_table_entry {
 
 	struct rhash_head node;
 	unsigned long cookie;
+
+	/* FoE v1 state */
+	struct list_head v1_list;
+	struct airoha_flow_table_entry *v1_parent;
+	const void *v1_owner;
+	unsigned long v1_lastused;
+	u32 v1_children;
+	u16 addr_type;
+	u16 src_port;
+	u16 dest_port;
+	union {
+		struct {
+			u32 src_ip;
+			u32 dest_ip;
+		};
+		struct {
+			struct in6_addr src_ip6;
+			struct in6_addr dest_ip6;
+		};
+	};
+	u8 v1_l2_smac[ETH_ALEN];
+	u8 v1_l2_dmac[ETH_ALEN];
+	u16 v1_l2_vlan;
+	bool v1_dead;
 
 	/* Must be last --ends in a flexible-array member. */
 	struct airoha_foe_entry data;
@@ -693,6 +777,25 @@ struct airoha_ppe_lro_entry {
 	bool valid;
 };
 
+enum airoha_foe_format {
+	AIROHA_FOE_FORMAT_V2,
+	AIROHA_FOE_FORMAT_V1,
+};
+
+struct airoha_ppe_v1 {
+	spinlock_t lock; /* serializes FoE v1 flow lists and table writes */
+	struct list_head flows;
+	struct list_head l2_flows;
+	struct airoha_flow_table_entry **foe_owner;
+	bool armed;
+	u32 rx_multicast_skip;
+	u32 rx_keepalive;
+	u32 l2_subflows;
+	u32 l2_subflow_full;
+	u32 l2_lookups;
+	u32 l2_misses;
+};
+
 struct airoha_ppe {
 	struct airoha_ppe_dev dev;
 	struct airoha_eth *eth;
@@ -701,6 +804,7 @@ struct airoha_ppe {
 	dma_addr_t foe_dma;
 
 	struct rhashtable l2_flows;
+	struct list_head block_cb_list;
 
 	struct hlist_head *foe_flow;
 	struct hlist_head pending_flows;
@@ -712,6 +816,8 @@ struct airoha_ppe {
 	struct airoha_ppe_lro_entry lro[AIROHA_MAX_NUM_QDMA][AN7552_MAX_NUM_LRO_QUEUES];
 	bool offload_setup_done;
 
+	struct airoha_ppe_v1 v1;
+
 	struct dentry *debugfs_dir;
 };
 
@@ -720,6 +826,10 @@ struct airoha_eth_soc_data {
 	const char * const *xsi_rsts_names;
 	int num_xsi_rsts;
 	int num_ppe;
+	enum airoha_foe_format foe_format;
+	bool ppe_datapath;
+	u8 ppe_fport;
+	u8 ppe_cpu_fport[AIROHA_MAX_NUM_QDMA];
 	u8 num_tx_rings;
 	u8 num_rx_rings;
 	u8 num_irq_banks;
@@ -869,9 +979,15 @@ void airoha_ppe_set_cpu_port(struct airoha_gdm_dev *dev, u8 ppe_id, u8 fport);
 bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index);
 void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
 			  u16 hash, bool rx_wlan);
+void airoha_ppe_check_skb_reason(struct airoha_ppe *ppe, struct sk_buff *skb,
+				 u16 hash, u8 reason);
 int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data);
+int airoha_ppe_setup_tc_block(struct airoha_ppe *ppe, struct net_device *dev,
+			      struct flow_block_offload *offload);
 int airoha_ppe_setup_tc_wed(struct airoha_eth *eth, struct net_device *dev,
 			    enum tc_setup_type type, void *type_data);
+void airoha_ppe_v1_read_entry(struct airoha_ppe *ppe, u16 hash,
+			      struct airoha_foe_entry *entry);
 int airoha_ppe_init(struct airoha_eth *eth);
 void airoha_ppe_deinit(struct airoha_eth *eth);
 void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);

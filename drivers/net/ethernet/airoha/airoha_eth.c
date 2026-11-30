@@ -4191,6 +4191,15 @@ static int airoha_tc_setup_qdisc_htb(struct net_device *netdev,
 static int airoha_dev_tc_setup(struct net_device *dev,
 			       enum tc_setup_type type, void *type_data)
 {
+	struct airoha_gdm_dev *gdm = netdev_priv(dev);
+
+	if (gdm->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1) {
+		if (type == TC_SETUP_BLOCK || type == TC_SETUP_FT)
+			return airoha_ppe_setup_tc_block(gdm->eth->ppe, dev,
+							 type_data);
+		return -EOPNOTSUPP;
+	}
+
 	switch (type) {
 	case TC_SETUP_QDISC_ETS:
 		return airoha_tc_setup_qdisc_ets(dev, type_data);
