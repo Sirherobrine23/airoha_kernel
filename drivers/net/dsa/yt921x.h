@@ -1096,6 +1096,9 @@ struct yt921x_priv {
 	/* Static VID 0/1 aliases, protected by reg_lock. */
 	struct list_head yt922x_fdb_entries;
 	struct list_head yt922x_mdb_entries;
+	struct yt922x_vlan *yt922x_vlans;
+	u16 yt922x_pvid[YT921X_PORT_NUM];
+	bool yt922x_vlan_filtering[YT921X_PORT_NUM];
 };
 
 #endif

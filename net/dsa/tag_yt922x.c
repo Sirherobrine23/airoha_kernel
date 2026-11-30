@@ -7,6 +7,7 @@
  */
 
 #include <linux/etherdevice.h>
+#include <linux/if_bridge.h>
 #include <linux/dsa/yt922x.h>
 #include <linux/slab.h>
 
@@ -140,6 +141,56 @@ static const struct dsa_device_ops yt922x_netdev_ops = {
 	.needed_headroom = YT922X_TAG_LEN,
 };
 
+static struct sk_buff *yt922x_vlan_xmit(struct sk_buff *skb, struct dsa_port *dp)
+{
+	struct vlan_ethhdr *hdr;
+	u16 pvid, tci;
+
+	if (!dsa_port_is_vlan_filtering(dp))
+		return skb;
+	if (skb_vlan_tag_present(skb)) {
+		/* DSA frees the original skb if xmit returns NULL. Use the
+		 * non-consuming insertion helper on every error path.
+		 */
+		if (__vlan_insert_tag(skb, skb->vlan_proto, skb_vlan_tag_get(skb)))
+			return NULL;
+		skb->protocol = skb->vlan_proto;
+		__vlan_hwaccel_clear_tag(skb);
+	}
+	/* Reserved link-local destinations bypass Whale VLAN egress filters.
+	 * Do not add a PVID to BPDUs/LLDP, including on tagged-only trunks.
+	 */
+	if (is_link_local_ether_addr(eth_hdr(skb)->h_dest))
+		return skb;
+	if (skb->protocol == htons(ETH_P_8021Q)) {
+		if (skb_ensure_writable(skb, VLAN_ETH_HLEN))
+			goto drop;
+		hdr = skb_vlan_eth_hdr(skb);
+		tci = ntohs(hdr->h_vlan_TCI);
+		if (tci & VLAN_VID_MASK)
+			return skb;
+	} else {
+		tci = (skb->priority & 7) << VLAN_PRIO_SHIFT;
+	}
+	/* Hardware egress filtering also applies to forced CPU destinations.
+	 * Access ports therefore need their PVID even after the software
+	 * bridge removed the customer tag. The driver rejects other untagged
+	 * egress VLANs because their VID cannot be recovered here.
+	 */
+	if (br_vlan_get_pvid_rcu(dp->user, &pvid) || !pvid)
+		goto drop;
+	if (skb->protocol == htons(ETH_P_8021Q)) {
+		hdr->h_vlan_TCI = htons(tci | pvid);
+		return skb;
+	}
+	if (__vlan_insert_tag(skb, htons(ETH_P_8021Q), tci | pvid))
+		return NULL;
+	skb->protocol = htons(ETH_P_8021Q);
+	return skb;
+drop:
+	return NULL;
+}
+
 static struct sk_buff *
 yt922x_4b_tag_xmit(struct sk_buff *skb, struct net_device *netdev)
 {
@@ -148,6 +199,10 @@ yt922x_4b_tag_xmit(struct sk_buff *skb, struct net_device *netdev)
 	__be16 *tag;
 
 	if (unlikely(!ctrl))
+		return NULL;
+
+	skb = yt922x_vlan_xmit(skb, dp);
+	if (!skb)
 		return NULL;
 
 	skb_push(skb, VLAN_HLEN);
@@ -211,7 +266,8 @@ static const struct dsa_device_ops yt922x_4b_netdev_ops = {
 	.rcv = yt922x_4b_tag_rcv,
 	.connect = yt922x_tag_connect,
 	.disconnect = yt922x_tag_disconnect,
-	.needed_headroom = VLAN_HLEN,
+	/* Metadata S-tag, access PVID and the CPU port tag. */
+	.needed_headroom = 3 * VLAN_HLEN,
 };
 
 DSA_TAG_DRIVER(yt922x_netdev_ops);
