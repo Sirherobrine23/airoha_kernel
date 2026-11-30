@@ -1190,11 +1190,6 @@ struct airoha_gdm_dev {
 
 	struct airoha_hw_stats stats;
 
-	/* Serialize netdev_tx_completed_queue() calls per TX queue during
-	 * QDMA migration.
-	 */
-	spinlock_t txq_lock[AIROHA_NUM_NETDEV_TX_RINGS];
-
 	struct airoha_xpon_oam_handler __rcu *xpon_oam;
 	atomic64_t xpon_oam_rx_packets;
 	atomic64_t xpon_oam_rx_bytes;

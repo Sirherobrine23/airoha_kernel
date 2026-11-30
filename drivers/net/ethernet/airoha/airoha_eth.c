@@ -4053,7 +4053,7 @@ void airoha_qdma_cleanup(struct airoha_qdma *qdma)
 					synchronize_irq(bank->irq);
 			}
 		}
-	} else if (test_bit(DEV_STATE_INITIALIZED, &eth->state)) {
+	} else if (test_bit(DEV_STATE_INITIALIZED, &qdma->eth->state)) {
 		u32 status;
 
 		airoha_qdma_clear(qdma, REG_QDMA_GLOBAL_CFG,
@@ -4062,7 +4062,7 @@ void airoha_qdma_cleanup(struct airoha_qdma *qdma)
 				      !(status & GLOBAL_CFG_RX_DMA_BUSY_MASK),
 				      USEC_PER_MSEC, 50 * USEC_PER_MSEC, true,
 				      qdma, REG_QDMA_GLOBAL_CFG))
-			dev_warn(eth->dev, "QDMA RX DMA busy timeout\n");
+			dev_warn(qdma->eth->dev, "QDMA RX DMA busy timeout\n");
 	}
 
 	for (i = 0; i < qdma->eth->soc->rx_ring; i++) {
@@ -5646,7 +5646,7 @@ static u16 econet_rx_xpon_metadata(struct airoha_qdma *qdma,
 		FIELD_GET(ERX_SPORT_MASK, msg->erx.bitfield_0);
 	port = airoha_qdma_get_gdm_dev(eth, sport);
 	if (IS_ERR(port) || port->port->id != AIROHA_GDM2_IDX ||
-	    !(READ_ONCE(port->flags) & AIROHA_PRIV_F_XPON_MANAGED) ||
+	    !test_bit(AIROHA_DEV_F_XPON_MANAGED, &port->flags) ||
 	    READ_ONCE(port->xpon_mode) != XPON_MODE_GPON)
 		return AIROHA_PPE_RX_GEM_NONE;
 
@@ -6345,7 +6345,7 @@ static void airoha_xpon_unregister_link(struct net_device *netdev,
 		WRITE_ONCE(dev->xpon_ops, NULL);
 		synchronize_net();
 		dev->xpon_priv = NULL;
-		dev->flags &= ~AIROHA_PRIV_F_XPON_MANAGED;
+		clear_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags);
 	}
 	mutex_unlock(&dev->xpon_lock);
 	spin_lock_irqsave(&dev->xpon_state_lock, flags);
@@ -9354,7 +9354,7 @@ static int airoha_qdma_set_chan_tx_sched(struct net_device *netdev,
 
 	qdma = airoha_qdma_deref(dev);
 	if (dev->port->id == AIROHA_GDM2_IDX &&
-	    (READ_ONCE(dev->flags) & AIROHA_PRIV_F_XPON_MANAGED) &&
+	    test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) &&
 	    airoha_xpon_has_10g_mac(dev->eth)) {
 		int err = airoha_xpon_qdma_channel_close(dev, channel, false);
 
@@ -10471,7 +10471,7 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 	bool econet = airoha_is_econet(eth);
 	bool legacy_qdma = airoha_has_legacy_qdma(eth);
 	unsigned int txqs, rxqs;
-	int i;
+	int err;
 	u8 index;
 
 	if (legacy_qdma) {
@@ -10553,8 +10553,6 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 	netdev->dev.of_node = of_node_get(np);
 	dev = netdev_priv(netdev);
 	u64_stats_init(&dev->stats.syncp);
-	for (i = 0; i < ARRAY_SIZE(dev->txq_lock); i++)
-		spin_lock_init(&dev->txq_lock[i]);
 	dev->port = port;
 	dev->eth = eth;
 	dev->frontend = frontend;
@@ -10902,7 +10900,7 @@ static void airoha_eth_cleanup(struct airoha_eth *eth)
 		for (i = 0; i < AIROHA_MAX_NUM_QDMA; i++) {
 			if (eth->qdma[i].eth) {
 				airoha_qdma_stop_napi(&eth->qdma[i]);
-				if (!eth->qdma[i].econet) {
+				if (!airoha_has_legacy_qdma(eth)) {
 					airoha_whnat_clear_qdma(&eth->qdma[i]);
 					airoha_qdma_tx_cleanup(&eth->qdma[i]);
 				}
@@ -11760,7 +11758,7 @@ static int airoha_eth_probe(struct platform_device *pdev)
 
 	for (i = 0; i < AIROHA_MAX_NUM_QDMA; i++) {
 		airoha_qdma_start_napi(&eth->qdma[i]);
-		if (!eth->qdma[i].econet) {
+		if (!airoha_has_legacy_qdma(eth)) {
 			airoha_qdma_set(&eth->qdma[i], REG_QDMA_GLOBAL_CFG,
 					GLOBAL_CFG_TX_DMA_EN_MASK |
 					GLOBAL_CFG_RX_DMA_EN_MASK);

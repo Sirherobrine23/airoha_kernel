@@ -1584,7 +1584,7 @@ out:
 /* WED v1 leaves wireless receive processing on the CPU. */
 static void
 mtk_wed_ppe_check(struct mtk_wed_device *dev, struct sk_buff *skb,
-		  u32 reason, u32 hash)
+		  u32 reason, u32 hash, u16 wcid)
 {
 }
 
