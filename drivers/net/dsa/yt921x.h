@@ -1095,6 +1095,7 @@ struct yt921x_priv {
 
 	/* Static VID 0/1 aliases, protected by reg_lock. */
 	struct list_head yt922x_fdb_entries;
+	struct list_head yt922x_mdb_entries;
 };
 
 #endif

@@ -190,8 +190,15 @@ yt922x_4b_tag_rcv(struct sk_buff *skb, struct net_device *netdev)
 		return NULL;
 	skb->dev = user;
 
-	if (is_broadcast_ether_addr(eth_hdr(skb)->h_dest) &&
-	    !yt922x_hw_fwd_disabled(user))
+	if (yt922x_hw_fwd_disabled(user))
+		return skb;
+
+	/* A zero reason is a normal forwarding copy. Unknown multicast has
+	 * reason 4 and still needs software replication; control traps must
+	 * not be mistaken for a hardware-forwarded MDB hit either.
+	 */
+	if (is_broadcast_ether_addr(eth_hdr(skb)->h_dest) ||
+	    (is_multicast_ether_addr(eth_hdr(skb)->h_dest) && !(ctrl & GENMASK(15, 8))))
 		dsa_default_offload_fwd_mark(skb);
 
 	return skb;
