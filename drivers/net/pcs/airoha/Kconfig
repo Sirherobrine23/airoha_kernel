@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config PCS_AIROHA
+	tristate
+	select FWNODE_PCS
+
+config PCS_AIROHA_EN7523
+	tristate "Airoha EN7523 PCS driver"
+	depends on OF && HAS_IOMEM
+	select MFD_SYSCON
+	select PCS_AIROHA
+	select PHYLINK
+	select REGMAP_MMIO
+	help
+	  This module provides phylink PCS support for managing the Airoha
+	  EN7523 SGMII, 1000Base-X and 2500Base-X/HSGMII PCS blocks on the
+	  PON, PCIe0/PCIe1 and USB3 SerDes lanes, including PON analog PMA
+	  initialization.
