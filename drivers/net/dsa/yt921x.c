@@ -6142,30 +6142,66 @@ static int yt922x_chip_setup(struct yt921x_priv *priv)
 	return 0;
 }
 
-static int yt922x_cpu_tag_mode_set_8b(struct yt921x_priv *priv)
+static int yt922x_cpu_tag_mode_set(struct yt921x_priv *priv,
+				   enum dsa_tag_protocol proto)
 {
-	u32 val;
-	u32 val1;
-	int res;
+	static const u32 regs[] = {
+		YT921X_CPU_TAG_TPID,
+		YT922X_CPU_TAG_RX_CTRL,
+		YT922X_CPU_TAG_TX_CTRL,
+	};
+	u32 saved[ARRAY_SIZE(regs)], next[ARRAY_SIZE(regs)];
+	bool four_byte = proto == DSA_TAG_PROTO_YT922X_4B;
+	int i, res, err;
 
-	/* cpu tag mode set to 8b*/
-	res = yt921x_reg_read(priv, YT922X_CPU_TAG_RX_CTRL, &val);
-	if (res)
-		return res;
-	res = yt921x_reg_read(priv, YT922X_CPU_TAG_TX_CTRL, &val1);
-	if (res)
-		return res;
-	val &= ~YT922X_CPU_TAG_RX_MODE;
-	val1 &= ~YT922X_CPU_TAG_TX_MODE;
-	val1 &= ~YT922X_CPU_TAG_TX_TYPE;
-	res = yt921x_reg_write(priv, YT922X_CPU_TAG_RX_CTRL, val);
-	if (res)
-		return res;
-	res = yt921x_reg_write(priv, YT922X_CPU_TAG_TX_CTRL, val1);
-	if (res)
-		return res;
+	if (proto != DSA_TAG_PROTO_YT922X && !four_byte)
+		return -EOPNOTSUPP;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		res = yt921x_reg_read(priv, regs[i], &saved[i]);
+		if (res)
+			return res;
+		next[i] = saved[i];
+	}
+	next[0] &= ~YT921X_CPU_TAG_TPID_TPID_M;
+	next[0] |= FIELD_PREP(YT921X_CPU_TAG_TPID_TPID_M,
+			      four_byte ? ETH_P_8021Q : ETH_P_YT921X);
+	next[1] &= ~YT922X_CPU_TAG_RX_MODE;
+	next[2] &= ~(YT922X_CPU_TAG_TX_MODE | YT922X_CPU_TAG_TX_TYPE);
+	if (four_byte) {
+		next[1] |= YT922X_CPU_TAG_RX_MODE;
+		next[2] |= YT922X_CPU_TAG_TX_MODE;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		res = yt921x_reg_write(priv, regs[i], next[i]);
+		if (res)
+			goto restore;
+	}
 
 	return 0;
+
+restore:
+	for (i = ARRAY_SIZE(regs) - 1; i >= 0; i--) {
+		err = yt921x_reg_write(priv, regs[i], saved[i]);
+		if (err)
+			dev_err(to_device(priv), "Failed to restore tag register %#x: %d\n",
+				regs[i], err);
+	}
+	return res;
+}
+
+static int yt922x_dsa_change_tag_protocol(struct dsa_switch *ds,
+					  enum dsa_tag_protocol proto)
+{
+	struct yt921x_priv *priv = to_yt921x_priv(ds);
+	int res;
+
+	mutex_lock(&priv->reg_lock);
+	res = yt922x_cpu_tag_mode_set(priv, proto);
+	mutex_unlock(&priv->reg_lock);
+
+	return res;
 }
 
 static int yt922x_cpu_port_set(struct yt921x_priv *priv)
@@ -6175,7 +6211,7 @@ static int yt922x_cpu_port_set(struct yt921x_priv *priv)
 	int res;
 
 	/* cpu tag mode */
-	res = yt922x_cpu_tag_mode_set_8b(priv);
+	res = yt922x_cpu_tag_mode_set(priv, DSA_TAG_PROTO_YT922X);
 	if (res)
 		return res;
 
@@ -6255,6 +6291,7 @@ static void yt922x_dsa_teardown(struct dsa_switch *ds)
 static const struct dsa_switch_ops yt922x_dsa_switch_ops = {
 	/* port */
 	.get_tag_protocol	= yt922x_dsa_get_tag_protocol,
+	.change_tag_protocol	= yt922x_dsa_change_tag_protocol,
 	.phylink_get_caps	= yt922x_dsa_phylink_get_caps,
 	.port_setup		= yt922x_dsa_port_setup,
 	/* chip */

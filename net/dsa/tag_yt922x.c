@@ -7,6 +7,7 @@
  */
 
 #include <linux/etherdevice.h>
+#include <linux/dsa/yt922x.h>
 
 #include "tag.h"
 
@@ -101,8 +102,77 @@ static const struct dsa_device_ops yt922x_netdev_ops = {
 	.needed_headroom = YT922X_TAG_LEN,
 };
 
+static struct sk_buff *
+yt922x_4b_tag_xmit(struct sk_buff *skb, struct net_device *netdev)
+{
+	struct dsa_port *dp = dsa_user_to_port(netdev);
+	u16 ctrl = yt922x_4b_port_tag(dp->index);
+	__be16 *tag;
+
+	if (unlikely(!ctrl))
+		return NULL;
+
+	skb_push(skb, VLAN_HLEN);
+	dsa_alloc_etype_header(skb, VLAN_HLEN);
+	tag = dsa_etype_header_pos_tx(skb);
+	tag[0] = htons(ETH_P_8021Q);
+	tag[1] = htons(ctrl);
+
+	return skb;
+}
+
+static struct sk_buff *
+yt922x_4b_tag_rcv(struct sk_buff *skb, struct net_device *netdev)
+{
+	struct net_device *user;
+	unsigned int port;
+	u16 ctrl;
+
+	if (skb_vlan_tag_present(skb)) {
+		if (unlikely(skb->vlan_proto != htons(ETH_P_8021Q)))
+			return NULL;
+		ctrl = skb_vlan_tag_get(skb);
+		__vlan_hwaccel_clear_tag(skb);
+	} else {
+		__be16 *tag;
+
+		if (unlikely(!pskb_may_pull(skb, VLAN_HLEN)))
+			return NULL;
+		tag = dsa_etype_header_pos_rx(skb);
+		if (unlikely(tag[0] != htons(ETH_P_8021Q)))
+			return NULL;
+		ctrl = ntohs(tag[1]);
+		skb_pull_rcsum(skb, VLAN_HLEN);
+		dsa_strip_etype_header(skb, VLAN_HLEN);
+	}
+
+	port = FIELD_GET(YT922X_4B_RX_PORT_M, ctrl);
+	user = dsa_conduit_find_user(netdev, 0, port);
+	if (unlikely(!user))
+		return NULL;
+	skb->dev = user;
+
+	return skb;
+}
+
+static const struct dsa_device_ops yt922x_4b_netdev_ops = {
+	.name = "yt922x_4b",
+	.proto = DSA_TAG_PROTO_YT922X_4B,
+	.xmit = yt922x_4b_tag_xmit,
+	.rcv = yt922x_4b_tag_rcv,
+	.needed_headroom = VLAN_HLEN,
+};
+
+DSA_TAG_DRIVER(yt922x_netdev_ops);
+DSA_TAG_DRIVER(yt922x_4b_netdev_ops);
+MODULE_ALIAS_DSA_TAG_DRIVER(DSA_TAG_PROTO_YT922X, YT922X_TAG_NAME);
+MODULE_ALIAS_DSA_TAG_DRIVER(DSA_TAG_PROTO_YT922X_4B, "yt922x_4b");
+
+static struct dsa_tag_driver *yt922x_tag_drivers[] = {
+	&DSA_TAG_DRIVER_NAME(yt922x_netdev_ops),
+	&DSA_TAG_DRIVER_NAME(yt922x_4b_netdev_ops),
+};
+module_dsa_tag_drivers(yt922x_tag_drivers);
+
 MODULE_DESCRIPTION("DSA tag driver for Motorcomm YT922x switches");
 MODULE_LICENSE("GPL");
-MODULE_ALIAS_DSA_TAG_DRIVER(DSA_TAG_PROTO_YT922X, YT922X_TAG_NAME);
-
-module_dsa_tag_driver(yt922x_netdev_ops);
