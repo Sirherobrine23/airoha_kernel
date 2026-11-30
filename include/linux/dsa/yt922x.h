@@ -22,4 +22,8 @@ static inline u16 yt922x_4b_port_tag(unsigned int port)
 	return FIELD_PREP(YT922X_4B_TX_PORT_M, BIT(port));
 }
 
+struct yt922x_tagger_data {
+	bool hw_fwd_disabled;
+};
+
 #endif

@@ -8,6 +8,7 @@
 
 #include <linux/etherdevice.h>
 #include <linux/dsa/yt922x.h>
+#include <linux/slab.h>
 
 #include "tag.h"
 
@@ -57,6 +58,34 @@ yt922x_tag_xmit(struct sk_buff *skb, struct net_device *netdev)
 	return skb;
 }
 
+static bool yt922x_hw_fwd_disabled(struct net_device *user)
+{
+	struct yt922x_tagger_data *tagger_data;
+
+	tagger_data = dsa_user_to_port(user)->ds->tagger_data;
+
+	return READ_ONCE(tagger_data->hw_fwd_disabled);
+}
+
+static int yt922x_tag_connect(struct dsa_switch *ds)
+{
+	struct yt922x_tagger_data *tagger_data;
+
+	tagger_data = kzalloc(sizeof(*tagger_data), GFP_KERNEL);
+	if (!tagger_data)
+		return -ENOMEM;
+
+	ds->tagger_data = tagger_data;
+
+	return 0;
+}
+
+static void yt922x_tag_disconnect(struct dsa_switch *ds)
+{
+	kfree(ds->tagger_data);
+	ds->tagger_data = NULL;
+}
+
 static struct sk_buff *
 yt922x_tag_rcv(struct sk_buff *skb, struct net_device *netdev)
 {
@@ -91,6 +120,13 @@ yt922x_tag_rcv(struct sk_buff *skb, struct net_device *netdev)
 	skb_pull_rcsum(skb, YT922X_TAG_LEN);
 	dsa_strip_etype_header(skb, YT922X_TAG_LEN);
 
+	/* Broadcast is flooded in hardware. Unknown unicast and multicast
+	 * remain trapped, so they must still be forwarded by the bridge.
+	 */
+	if (is_broadcast_ether_addr(eth_hdr(skb)->h_dest) &&
+	    !yt922x_hw_fwd_disabled(skb->dev))
+		dsa_default_offload_fwd_mark(skb);
+
 	return skb;
 }
 
@@ -99,6 +135,8 @@ static const struct dsa_device_ops yt922x_netdev_ops = {
 	.proto  = DSA_TAG_PROTO_YT922X,
 	.xmit   = yt922x_tag_xmit,
 	.rcv    = yt922x_tag_rcv,
+	.connect = yt922x_tag_connect,
+	.disconnect = yt922x_tag_disconnect,
 	.needed_headroom = YT922X_TAG_LEN,
 };
 
@@ -152,6 +190,10 @@ yt922x_4b_tag_rcv(struct sk_buff *skb, struct net_device *netdev)
 		return NULL;
 	skb->dev = user;
 
+	if (is_broadcast_ether_addr(eth_hdr(skb)->h_dest) &&
+	    !yt922x_hw_fwd_disabled(user))
+		dsa_default_offload_fwd_mark(skb);
+
 	return skb;
 }
 
@@ -160,6 +202,8 @@ static const struct dsa_device_ops yt922x_4b_netdev_ops = {
 	.proto = DSA_TAG_PROTO_YT922X_4B,
 	.xmit = yt922x_4b_tag_xmit,
 	.rcv = yt922x_4b_tag_rcv,
+	.connect = yt922x_tag_connect,
+	.disconnect = yt922x_tag_disconnect,
 	.needed_headroom = VLAN_HLEN,
 };
 

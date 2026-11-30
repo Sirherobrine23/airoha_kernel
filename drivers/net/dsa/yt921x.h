@@ -1034,6 +1034,11 @@ struct yt921x_port {
 	struct delayed_work cpu_mac_work;
 	bool fixed_usxgmii_10g;
 	bool conduit_operational;
+
+	/* YT9224 bridge state, protected by reg_lock. */
+	struct net_device *yt922x_bridge;
+	u8 yt922x_stp_state;
+	bool yt922x_learning;
 };
 
 struct yt921x_reg_ops {
@@ -1079,6 +1084,7 @@ struct yt921x_priv {
 
 	struct yt921x_port ports[YT921X_PORT_NUM];
 	bool cpu_mac_stopping;
+	bool yt922x_bridge_broken;
 
 	u16 eee_ports_mask;
 
