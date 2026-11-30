@@ -851,7 +851,7 @@ mtk_flow_entry_update_l2(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
 		if (!mtk_flow_entry_update(ppe, cur, packets, bytes)) {
 			entry->prev_packets += cur->prev_packets;
 			entry->prev_bytes += cur->prev_bytes;
-			__mtk_foe_entry_clear(ppe, entry, false);
+			__mtk_foe_entry_clear(ppe, cur, false);
 			continue;
 		}
 
