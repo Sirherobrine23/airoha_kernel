@@ -115,8 +115,20 @@ properties:
         const: airoha,an7583-switch
 
       - description:
+          Built-in switch and companion MT7530 MCM of the EcoNet EN7512/EN7521 SoC
+        const: econet,en751221-switch
+
+      - description:
+          Built-in switch of the EcoNet EN7516/EN7527 SoC
+        const: econet,en751627-switch
+
+      - description:
           Built-in switch of the EcoNet EN7528 SoC
         const: econet,en7528-switch
+
+      - description:
+          Built-in switch of the EcoNet EN7580 SoC
+        const: econet,en7580-switch
 
   reg:
     maxItems: 1
@@ -293,6 +305,14 @@ allOf:
       properties:
         reset-gpios: false
 
+  - if:
+      required:
+        - mediatek,mcm
+      properties:
+        compatible:
+          not:
+            const: econet,en751221-switch
+    then:
       required:
         - resets
         - reset-names
@@ -339,7 +359,9 @@ allOf:
               - airoha,en7581-switch
               - airoha,an7552-switch
               - airoha,an7583-switch
+              - econet,en751627-switch
               - econet,en7528-switch
+              - econet,en7580-switch
     then:
       $ref: "#/$defs/builtin-dsa-port"
       properties:
