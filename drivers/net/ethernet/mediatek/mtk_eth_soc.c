@@ -5139,7 +5139,8 @@ static netdev_features_t mtk_features_check(struct sk_buff *skb,
 		 * software before appending the tag, so ip_summed is no longer
 		 * CHECKSUM_PARTIAL by the time this driver sees it.
 		 */
-		if (tag_ops->proto == DSA_TAG_PROTO_RTL8_4)
+		if (tag_ops->proto == DSA_TAG_PROTO_RTL8_4 ||
+		    tag_ops->proto == DSA_TAG_PROTO_YT922X)
 			features &= ~(NETIF_F_CSUM_MASK | NETIF_F_GSO_MASK);
 	}
 
