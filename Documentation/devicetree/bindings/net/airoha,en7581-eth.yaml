@@ -16,6 +16,7 @@ description:
 properties:
   compatible:
     enum:
+      - econet,en7580-eth
       - airoha,en7523-eth
       - airoha,en7581-eth
       - airoha,an7583-eth
@@ -63,11 +64,11 @@ properties:
       - const: pdma
 
   resets:
-    minItems: 7
+    minItems: 4
     maxItems: 9
 
   reset-names:
-    minItems: 7
+    minItems: 4
     maxItems: 9
     items:
       enum:
@@ -116,6 +117,30 @@ properties:
 
 allOf:
   - $ref: ethernet-controller.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: econet,en7580-eth
+    then:
+      properties:
+        reg:
+          minItems: 4
+
+        reg-names:
+          minItems: 4
+
+        resets:
+          minItems: 4
+          maxItems: 4
+
+        reset-names:
+          items:
+            - const: fe
+            - const: pdma
+            - const: qdma
+            - const: gdmp
+
   - if:
       properties:
         compatible:
