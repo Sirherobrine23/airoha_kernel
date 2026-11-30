@@ -211,6 +211,11 @@ mtk_flow_get_dsa_port(struct net_device **dev, u16 *push_vid)
 			*push_vid = dsa_tag_8021q_standalone_vid(dp);
 		break;
 	case DSA_TAG_PROTO_YT922X_4B:
+		/* The software tagger supplies access-port PVIDs. PPE cannot
+		 * reproduce this policy yet, so retain the software path.
+		 */
+		if (dsa_port_is_vlan_filtering(dp))
+			return -EOPNOTSUPP;
 		if (!yt922x_4b_port_tag(dp->index))
 			return -ENODEV;
 		if (push_vid)

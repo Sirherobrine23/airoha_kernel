@@ -1041,6 +1041,20 @@ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash,
 	int dscp;
 	u8 *tag;
 
+#if IS_ENABLED(CONFIG_NET_DSA)
+	/* An untagged access frame does not expose its bridge PVID to PPE.
+	 * Do not bind it using a MAC-only key shared by distinct VLANs.
+	 */
+	if (netdev_uses_dsa(skb->dev) &&
+	    skb->dev->dsa_ptr->tag_ops->proto == DSA_TAG_PROTO_YT922X_4B) {
+		struct dsa_port *dp;
+
+		dsa_switch_for_each_user_port(dp, skb->dev->dsa_ptr->ds)
+			if (dsa_port_is_vlan_filtering(dp))
+				return;
+	}
+#endif
+
 	spin_lock_bh(&ppe_lock);
 
 	if (FIELD_GET(MTK_FOE_IB1_STATE, hwe->ib1) == MTK_FOE_STATE_BIND)
