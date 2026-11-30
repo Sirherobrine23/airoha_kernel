@@ -1055,6 +1055,9 @@ struct dsa_switch_ops {
 				     struct netlink_ext_ack *extack);
 	void	(*port_set_host_flood)(struct dsa_switch *ds, int port,
 				       bool uc, bool mc);
+	/* Synchronize static multicast entries with bridge snooping changes. */
+	int	(*port_bridge_mcast_snooping)(struct dsa_switch *ds, int port,
+					      bool enabled);
 
 	/*
 	 * VLAN support
