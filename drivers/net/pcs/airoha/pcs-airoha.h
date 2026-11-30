@@ -10,6 +10,13 @@
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 
+/* XFI_MAC */
+#define AIROHA_PCS_XFI_MAC_XFI_GIB_CFG		0x0
+#define   AIROHA_PCS_XFI_TX_FC_EN		BIT(5)
+#define   AIROHA_PCS_XFI_RX_FC_EN		BIT(4)
+#define AIROHA_PCS_XFI_MAC_XFI_CNT_CLR		0x100
+#define   AIROHA_PCS_XFI_GLB_CNT_CLR		BIT(0)
+
 /* HSGMII_AN */
 #define AIROHA_PCS_HSGMII_AN_SGMII_REG_AN_0	0x0
 #define   AIROHA_PCS_HSGMII_AN_SGMII_RESET_PHY	BIT(15)
