@@ -62,26 +62,28 @@ config NET_AIROHA_SOC_WED
 	  If unsure, say N.
 
 config AIROHA_XPON
-	bool "Airoha xPON MAC support"
+	bool "Airoha/EcoNet xPON MAC support"
 	depends on ARCH_AIROHA || ECONET || COMPILE_TEST
 	depends on NET_AIROHA != n
 	depends on OF
-	depends on OPTICAL_FRONTEND != n
 	depends on MFD_SYSCON
-	depends on PTP_1588_CLOCK_OPTIONAL != n
-	select PHY_AIROHA_XPON
+	depends on PTP_1588_CLOCK_OPTIONAL
+	imply BOB
+	select XPON_PHY_AIROHA
 	select XPON
 	select XPON_OMCI
 	select XPON_OAM
 	help
-	  Enable support for PON on ethernet driver for SoC familys support
+	  Enable xPON MAC support (GPON, EPON, XG-PON, XGS-PON, XEPON and ToD)
+	  integrated into the Airoha/EcoNet Frame Engine Ethernet driver.
 
 config AIROHA_XDSL
-	tristate "EcoNet xDSL frontend"
+	bool "EcoNet xDSL frontend"
 	depends on SOC_ECONET_EN751221 || SOC_ECONET_EN751627 || COMPILE_TEST
-	depends on NET_AIROHA
+	depends on NET_AIROHA != n
 	depends on OF
 	help
-	  Add support for xDSL Ethernet support on SoC Family have xDSL controllers
+	  Add support for xDSL Ethernet frontend integrated into the Airoha/EcoNet
+	  Frame Engine Ethernet driver.
 
 endif # NET_VENDOR_AIROHA

@@ -76,6 +76,7 @@ struct airoha_xdsl_soc_data {
 
 struct airoha_xdsl {
 	struct device *dev;
+	void *devres_group;
 	const struct airoha_xdsl_soc_data *soc;
 	void __iomem *dmt_base;
 	void __iomem *ptm_base;
@@ -275,27 +276,25 @@ static irqreturn_t airoha_xdsl_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static int airoha_xdsl_resolve_datapath(struct airoha_xdsl *priv)
+static const struct airoha_xdsl_soc_data en751221_xdsl_data = {
+	.name = "EN7512",
+	.afe = AIROHA_XDSL_AFE_A60928,
+};
+
+static const struct airoha_xdsl_soc_data en751627_xdsl_data = {
+	.name = "EN7516",
+	.afe = AIROHA_XDSL_AFE_A10627,
+};
+
+static const struct of_device_id airoha_xdsl_of_match[] = {
+	{ .compatible = "econet,en751221-xdsl", .data = &en751221_xdsl_data },
+	{ .compatible = "econet,en751627-xdsl", .data = &en751627_xdsl_data },
+	{ }
+};
+
+bool airoha_xdsl_node_match(struct device_node *np)
 {
-	struct device_node *eth_node;
-
-	eth_node = of_parse_phandle(priv->dev->of_node, "ethernet", 0);
-	if (!eth_node)
-		return dev_err_probe(priv->dev, -EINVAL,
-				     "missing GDM2 ethernet phandle\n");
-
-	if (!of_device_is_available(eth_node)) {
-		of_node_put(eth_node);
-		return dev_err_probe(priv->dev, -EINVAL,
-					     "xDSL GDM frontend is disabled\n");
-	}
-	priv->gdm_dev = of_find_net_device_by_node(eth_node);
-	of_node_put(eth_node);
-	if (!priv->gdm_dev)
-		return dev_err_probe(priv->dev, -EPROBE_DEFER,
-				     "GDM2 netdev is not registered yet\n");
-
-	return 0;
+	return of_match_node(airoha_xdsl_of_match, np) != NULL;
 }
 
 static int airoha_xdsl_map_resource(struct platform_device *pdev,
@@ -319,21 +318,37 @@ static int airoha_xdsl_map_resource(struct platform_device *pdev,
 	return PTR_ERR_OR_ZERO(*base);
 }
 
-static int airoha_xdsl_probe(struct platform_device *pdev)
+int airoha_xdsl_add_hw(struct airoha_eth *eth, struct device_node *np,
+		       struct net_device *netdev)
 {
-	struct device *dev = &pdev->dev;
+	struct platform_device *pdev = to_platform_device(eth->dev);
+	struct device *dev = eth->dev;
+	const struct of_device_id *match;
 	struct airoha_xdsl *priv;
+	void __iomem *xmac_base;
+	void *group;
 	int ret;
 
-	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
-	if (!priv)
+	match = of_match_node(airoha_xdsl_of_match, np);
+	if (!match)
+		return dev_err_probe(dev, -ENODEV,
+				     "unsupported xDSL compatible on %pOF\n",
+				     np);
+
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	if (!group)
 		return -ENOMEM;
 
-	priv->dev = dev;
-	priv->soc = device_get_match_data(dev);
-	if (!priv->soc)
-		return -EINVAL;
+	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv) {
+		ret = -ENOMEM;
+		goto err_release;
+	}
 
+	priv->dev = dev;
+	priv->devres_group = group;
+	priv->soc = match->data;
+	priv->gdm_dev = netdev;
 	mutex_init(&priv->state_lock);
 
 	ret = airoha_xdsl_map_resource(pdev, "dmt",
@@ -341,107 +356,99 @@ static int airoha_xdsl_probe(struct platform_device *pdev)
 				       AIROHA_XDSL_DMT_MIN_SIZE,
 				       &priv->dmt_base);
 	if (ret)
-		return ret;
+		goto err_release;
 
-	ret = airoha_xdsl_map_resource(pdev, "ptm",
-				       AIROHA_XDSL_PTM_PHYS_BASE,
-				       AIROHA_XDSL_PTM_MIN_SIZE,
-				       &priv->ptm_base);
-	if (ret)
-		return ret;
+	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "ptm")) {
+		ret = airoha_xdsl_map_resource(pdev, "ptm",
+					       AIROHA_XDSL_PTM_PHYS_BASE,
+					       AIROHA_XDSL_PTM_MIN_SIZE,
+					       &priv->ptm_base);
+		if (ret)
+			goto err_release;
+	} else {
+		xmac_base = devm_platform_ioremap_resource_byname(pdev, "xmac");
+		if (IS_ERR(xmac_base)) {
+			ret = PTR_ERR(xmac_base);
+			goto err_release;
+		}
+		priv->ptm_base = xmac_base + 0x2000;
+	}
 
-	priv->scu = syscon_regmap_lookup_by_phandle(dev->of_node,
-						    "airoha,scu");
-	if (IS_ERR(priv->scu))
-		return dev_err_probe(dev, PTR_ERR(priv->scu),
-				     "failed to get SCU regmap\n");
+	priv->scu = syscon_regmap_lookup_by_phandle_optional(dev->of_node,
+							     "airoha,scu");
+	if (!priv->scu)
+		priv->scu = syscon_regmap_lookup_by_phandle(np, "airoha,scu");
+	if (IS_ERR(priv->scu)) {
+		ret = dev_err_probe(dev, PTR_ERR(priv->scu),
+				    "failed to get SCU regmap\n");
+		goto err_release;
+	}
 
 	priv->dmt_irq = platform_get_irq_byname(pdev, "dmt");
-	if (priv->dmt_irq < 0)
-		return dev_err_probe(dev, priv->dmt_irq,
-				     "failed to get DMT interrupt\n");
+	if (priv->dmt_irq < 0) {
+		ret = dev_err_probe(dev, priv->dmt_irq,
+				    "failed to get DMT interrupt\n");
+		goto err_release;
+	}
 
 	priv->dmt_reset = devm_reset_control_get_exclusive(dev, "dmt");
-	if (IS_ERR(priv->dmt_reset))
-		return dev_err_probe(dev, PTR_ERR(priv->dmt_reset),
-				     "failed to get DMT reset\n");
+	if (IS_ERR(priv->dmt_reset)) {
+		ret = dev_err_probe(dev, PTR_ERR(priv->dmt_reset),
+				    "failed to get DMT reset\n");
+		goto err_release;
+	}
 
 	priv->ptm_reset = devm_reset_control_get_exclusive(dev, "ptm");
-	if (IS_ERR(priv->ptm_reset))
-		return dev_err_probe(dev, PTR_ERR(priv->ptm_reset),
-				     "failed to get PTM reset\n");
+	if (IS_ERR(priv->ptm_reset)) {
+		ret = dev_err_probe(dev, PTR_ERR(priv->ptm_reset),
+				    "failed to get PTM reset\n");
+		goto err_release;
+	}
 
 	ret = devm_request_irq(dev, priv->dmt_irq, airoha_xdsl_irq,
-			       IRQF_NO_AUTOEN, dev_name(dev), priv);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to request DMT interrupt\n");
-
-	ret = airoha_xdsl_resolve_datapath(priv);
-	if (ret)
-		return ret;
+			       IRQF_NO_AUTOEN, "airoha-xdsl-dmt", priv);
+	if (ret) {
+		dev_err_probe(dev, ret, "failed to request DMT interrupt\n");
+		goto err_release;
+	}
 
 	ret = airoha_eth_register_xdsl(priv->gdm_dev, &airoha_xdsl_link_ops,
 				       priv);
 	if (ret) {
-		put_device(&priv->gdm_dev->dev);
-		priv->gdm_dev = NULL;
-		return dev_err_probe(dev, ret,
-				     "failed to register GDM2 xDSL frontend\n");
+		dev_err_probe(dev, ret,
+			      "failed to register GDM2 xDSL frontend\n");
+		goto err_release;
 	}
 	priv->registered = true;
+	eth->xdsl = priv;
+	devres_close_group(dev, group);
 
-	platform_set_drvdata(pdev, priv);
 	airoha_xdsl_publish_link(priv, false, 0, 0);
-
 	dev_info(dev, "%s xDSL/PTM frontend, AFE %s, IRQ %d\n",
 		 priv->soc->name,
 		 priv->soc->afe == AIROHA_XDSL_AFE_A60928 ? "A60928" : "A10627",
 		 priv->dmt_irq);
-
 	return 0;
+
+err_release:
+	devres_release_group(dev, group);
+	return ret;
 }
 
-static void airoha_xdsl_remove(struct platform_device *pdev)
+void airoha_xdsl_del_hw(struct airoha_eth *eth)
 {
-	struct airoha_xdsl *priv = platform_get_drvdata(pdev);
+	struct airoha_xdsl *priv = eth->xdsl;
+	struct device *dev = eth->dev;
+	void *group;
 
 	if (!priv)
 		return;
 
+	eth->xdsl = NULL;
+	group = priv->devres_group;
 	if (priv->registered)
 		airoha_eth_unregister_xdsl(priv->gdm_dev,
 					   &airoha_xdsl_link_ops, priv);
 	airoha_xdsl_hw_stop(priv);
-	if (priv->gdm_dev)
-		put_device(&priv->gdm_dev->dev);
+	devres_release_group(dev, group);
 }
-
-static const struct airoha_xdsl_soc_data en751221_xdsl_data = {
-	.name = "EN7512",
-	.afe = AIROHA_XDSL_AFE_A60928,
-};
-
-static const struct airoha_xdsl_soc_data en751627_xdsl_data = {
-	.name = "EN7516",
-	.afe = AIROHA_XDSL_AFE_A10627,
-};
-
-static const struct of_device_id airoha_xdsl_of_match[] = {
-	{ .compatible = "econet,en751221-xdsl", .data = &en751221_xdsl_data },
-	{ .compatible = "econet,en751627-xdsl", .data = &en751627_xdsl_data },
-	{ }
-};
-MODULE_DEVICE_TABLE(of, airoha_xdsl_of_match);
-
-static struct platform_driver airoha_xdsl_driver = {
-	.probe = airoha_xdsl_probe,
-	.remove = airoha_xdsl_remove,
-	.driver = {
-		.name = "airoha-xdsl",
-		.of_match_table = airoha_xdsl_of_match,
-	},
-};
-module_platform_driver(airoha_xdsl_driver);
-
-MODULE_DESCRIPTION("EcoNet EN7512/EN7516 xDSL/PTM frontend");
-MODULE_LICENSE("GPL");

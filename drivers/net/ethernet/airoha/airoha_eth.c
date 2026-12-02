@@ -2279,21 +2279,22 @@ static int airoha_qdma_get_mips_irqs(struct platform_device *pdev,
 	int bank;
 
 	for (bank = 0; bank < eth->soc->irq_banks; bank++) {
-		int irq_idx;
+		char irq_name[16];
+		int irq;
 
-		/* EN751221 exposes only LAN0/WAN0. EN7516/EN7527/EN7528
-		 * expose LAN0/WAN0 first and then LAN1..3/WAN1..3.
-		 */
-		if (!bank)
-			irq_idx = qdma->id;
-		else
-			irq_idx = qdma->id ? bank + 4 : bank + 1;
+		snprintf(irq_name, sizeof(irq_name), "%s%d",
+			 qdma->id ? "wan" : "lan", bank);
+		irq = platform_get_irq_byname_optional(pdev, irq_name);
+		if (irq == -ENXIO) {
+			int irq_idx = qdma->id * eth->soc->irq_banks + bank;
 
-		irqs[bank] = platform_get_irq(pdev, irq_idx);
-		if (irqs[bank] < 0)
-			return dev_err_probe(eth->dev, irqs[bank],
-					     "failed to get QDMA%u IRQ bank %d\n",
-					     qdma->id, bank);
+			irq = platform_get_irq(pdev, irq_idx);
+		}
+		if (irq < 0)
+			return dev_err_probe(eth->dev, irq,
+					     "failed to get QDMA%u IRQ bank %d (%s)\n",
+					     qdma->id, bank, irq_name);
+		irqs[bank] = irq;
 	}
 
 	return 0;
@@ -2903,13 +2904,31 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 				atomic64_add(skb_len, &dev->xpon_oam_rx_bytes);
 
 				rcu_read_lock();
-				handler = rcu_dereference(dev->xpon_oam);
-				if (handler && handler->rx)
-					consumed = handler->rx(handler->priv,
-							       q->skb, channel,
-							       gem_port_id, flags);
-				else
-					atomic64_inc(&dev->xpon_oam_rx_no_handler);
+				if (dev->xpon_netlink) {
+					u32 ctrl_flags = xpon_tech_is_ieee(
+						(enum xpon_tech)READ_ONCE(dev->xpon_mode)) ?
+						XPON_CTRL_F_OAM : XPON_CTRL_F_OMCI;
+
+					if (flags & AIROHA_XPON_OAM_RX_F_MIC_PRESENT)
+						ctrl_flags |= XPON_CTRL_F_MIC_PRESENT;
+					if (flags & AIROHA_XPON_OAM_RX_F_MIC_VALID)
+						ctrl_flags |= XPON_CTRL_F_MIC_VALID;
+					if (flags & AIROHA_XPON_OAM_RX_F_CRC_ERROR)
+						ctrl_flags |= XPON_CTRL_F_CRC_ERROR;
+					consumed = xpon_netdev_rx_ctrl(dev->xpon_netlink,
+								       q->skb,
+								       gem_port_id,
+								       channel,
+								       ctrl_flags);
+				} else {
+					handler = rcu_dereference(dev->xpon_oam);
+					if (handler && handler->rx)
+						consumed = handler->rx(handler->priv,
+								       q->skb, channel,
+								       gem_port_id, flags);
+					else
+						atomic64_inc(&dev->xpon_oam_rx_no_handler);
+				}
 				rcu_read_unlock();
 
 				if (consumed) {
@@ -3842,26 +3861,26 @@ static int airoha_qdma_modern_init_irqs(struct platform_device *pdev,
 	for (i = 0; i < eth->soc->irq_banks; i++) {
 		struct airoha_irq_bank *irq_bank = &qdma->irq_banks[i];
 		int err, irq_index = 4 * id + i;
+		char irq_name[16];
 		const char *name;
 
 		spin_lock_init(&irq_bank->irq_lock);
 		irq_bank->qdma = qdma;
 
-		if (airoha_is(eth, econet_en7580, airoha_an7552)) {
-			char irq_name[16];
-			int j;
-
-			/* The EN7580 DT interleaves lan0/wan0 before lan1..3. */
-			snprintf(irq_name, sizeof(irq_name), "%s%d",
-				 id ? "wan" : "lan", i);
-			irq_bank->irq = platform_get_irq_byname(pdev, irq_name);
-			for (j = 0; j < airoha_qdma_irq_reg_count(qdma); j++)
-				airoha_qdma_wr(qdma, REG_INT_ENABLE(i, j), 0);
-		} else {
+		snprintf(irq_name, sizeof(irq_name), "%s%d",
+			 id ? "wan" : "lan", i);
+		irq_bank->irq = platform_get_irq_byname_optional(pdev, irq_name);
+		if (irq_bank->irq == -ENXIO)
 			irq_bank->irq = platform_get_irq(pdev, irq_index);
-		}
 		if (irq_bank->irq < 0)
 			return irq_bank->irq;
+
+		if (airoha_is(eth, econet_en7580, airoha_an7552)) {
+			int j;
+
+			for (j = 0; j < airoha_qdma_irq_reg_count(qdma); j++)
+				airoha_qdma_wr(qdma, REG_INT_ENABLE(i, j), 0);
+		}
 
 		name = devm_kasprintf(eth->dev, GFP_KERNEL,
 				      KBUILD_MODNAME ".%d", irq_index);
@@ -4673,32 +4692,10 @@ static bool airoha_xpon_receive_data(struct airoha_gdm_dev *dev,
 				     struct sk_buff *skb, u8 channel,
 				     u16 wire_id)
 {
-	const struct airoha_xpon_link_ops *ops;
-	struct xpon_vlan_config config;
-	bool consumed = false;
-	int ret = 0;
-
-	if (READ_ONCE(dev->xpon_mode) == XPON_MODE_GPON) {
-		spin_lock_bh(&dev->xpon_service_lock);
-		ret = airoha_xpon_vlan_select(&dev->xpon_vlans, skb, wire_id,
-					      true, &config);
-		spin_unlock_bh(&dev->xpon_service_lock);
-		if (ret > 0)
-			ret = airoha_xpon_vlan_apply(skb, &config.downstream, NULL);
-		if (ret < 0) {
-			dev_kfree_skb_any(skb);
-			netdev_from_priv(dev)->stats.rx_dropped++;
-			return true;
-		}
-	}
-
-	rcu_read_lock();
-	ops = READ_ONCE(dev->xpon_ops);
-	if (ops && ops->data_rx)
-		consumed = ops->data_rx(READ_ONCE(dev->xpon_priv), skb,
-					channel, wire_id);
-	rcu_read_unlock();
-	return consumed;
+	if (dev->xpon_netlink)
+		return xpon_netdev_rx_data(dev->xpon_netlink, skb, wire_id,
+					   channel);
+	return false;
 }
 
 static int airoha_gdm_xpon_start(struct airoha_gdm_dev *dev)
@@ -4706,8 +4703,11 @@ static int airoha_gdm_xpon_start(struct airoha_gdm_dev *dev)
 	int ret = 0;
 
 	mutex_lock(&dev->xpon_lock);
-	if (dev->xpon_ops && !dev->xpon_started) {
-		ret = dev->xpon_ops->start(dev->xpon_priv);
+	if (!dev->xpon_started) {
+		if (dev->xpon_netlink)
+			ret = xpon_netdev_open(dev->xpon_netlink);
+		else if (dev->xpon_ops)
+			ret = dev->xpon_ops->start(dev->xpon_priv);
 		if (!ret)
 			dev->xpon_started = true;
 	}
@@ -4719,9 +4719,12 @@ static int airoha_gdm_xpon_start(struct airoha_gdm_dev *dev)
 static void airoha_gdm_xpon_stop(struct airoha_gdm_dev *dev)
 {
 	mutex_lock(&dev->xpon_lock);
-	if (dev->xpon_ops && dev->xpon_started) {
+	if (dev->xpon_started) {
 		dev->xpon_started = false;
-		dev->xpon_ops->stop(dev->xpon_priv);
+		if (dev->xpon_netlink)
+			xpon_netdev_stop(dev->xpon_netlink);
+		else if (dev->xpon_ops)
+			dev->xpon_ops->stop(dev->xpon_priv);
 	}
 	mutex_unlock(&dev->xpon_lock);
 }
@@ -5716,11 +5719,24 @@ bool econet_rx_xpon_oam(struct airoha_eth *eth, u8 qdma_id,
 	atomic64_add(skb_len, &port->xpon_oam_rx_bytes);
 
 	rcu_read_lock();
-	handler = rcu_dereference(port->xpon_oam);
-	if (handler && handler->rx)
-		consumed = handler->rx(handler->priv, skb, channel, gem_port_id, flags);
-	else
-		atomic64_inc(&port->xpon_oam_rx_no_handler);
+	if (port->xpon_netlink) {
+		u32 ctrl_flags = xpon_tech_is_ieee(
+			(enum xpon_tech)READ_ONCE(port->xpon_mode)) ?
+			XPON_CTRL_F_OAM : XPON_CTRL_F_OMCI;
+
+		if (flags & AIROHA_XPON_OAM_RX_F_CRC_ERROR)
+			ctrl_flags |= XPON_CTRL_F_CRC_ERROR;
+
+		consumed = xpon_netdev_rx_ctrl(port->xpon_netlink, skb,
+					       gem_port_id, channel,
+					       ctrl_flags);
+	} else {
+		handler = rcu_dereference(port->xpon_oam);
+		if (handler && handler->rx)
+			consumed = handler->rx(handler->priv, skb, channel, gem_port_id, flags);
+		else
+			atomic64_inc(&port->xpon_oam_rx_no_handler);
+	}
 	rcu_read_unlock();
 
 	if (consumed) {
@@ -5743,9 +5759,9 @@ bool econet_rx_xpon_oam(struct airoha_eth *eth, u8 qdma_id,
 void econet_xpon_irq(struct airoha_eth *eth, u8 qdma_id,
 			      enum xpon_mode mode)
 {
-	const struct airoha_xpon_link_ops *ops;
+	void (*mac_irq)(void *priv);
 	struct airoha_gdm_dev *port;
-	void *xpon_priv;
+	void *priv;
 
 	if (!airoha_is(eth, econet_en751221, econet_en751627, econet_en7528) || qdma_id != 1)
 		return;
@@ -5756,11 +5772,24 @@ void econet_xpon_irq(struct airoha_eth *eth, u8 qdma_id,
 	if (!test_bit(AIROHA_DEV_F_XPON_MANAGED, &port->flags) || READ_ONCE(port->xpon_mode) != mode)
 		return;
 
-	ops = READ_ONCE(port->xpon_ops);
-	xpon_priv = READ_ONCE(port->xpon_priv);
-	if (ops && ops->mac_irq)
-		ops->mac_irq(xpon_priv);
+	mac_irq = READ_ONCE(port->xpon_mac_irq);
+	priv = READ_ONCE(port->xpon_mac_irq_priv);
+	if (mac_irq)
+		mac_irq(priv);
 }
+
+int airoha_eth_register_xpon_mac_irq(struct net_device *netdev,
+				     void (*fn)(void *priv), void *priv)
+{
+	struct airoha_gdm_dev *dev = airoha_gdm_from_netdev(netdev);
+
+	if (!dev)
+		return -EINVAL;
+	WRITE_ONCE(dev->xpon_mac_irq_priv, priv);
+	WRITE_ONCE(dev->xpon_mac_irq, fn);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(airoha_eth_register_xpon_mac_irq);
 
 static int airoha_fe_init(struct airoha_eth *eth);
 
@@ -5941,7 +5970,6 @@ static int airoha_xpon_fe_mode(struct airoha_eth *eth, enum xpon_mode mode,
 
 	switch (mode) {
 	case XPON_MODE_GPON:
-	case XPON_MODE_GPON_SYM:
 		*fe_mode = mac_10g ? AIROHA_XPON_FE_ITU_10G :
 				     AIROHA_XPON_FE_ITU_1G;
 		break;
@@ -5952,18 +5980,11 @@ static int airoha_xpon_fe_mode(struct airoha_eth *eth, enum xpon_mode mode,
 	case XPON_MODE_XGPON:
 	case XPON_MODE_XGSPON:
 	case XPON_MODE_NGPON2:
-	case XPON_MODE_NGPON2_10G_10G:
-	case XPON_MODE_NGPON2_10G_2G:
-	case XPON_MODE_NGPON2_2G_2G:
 		if (!mac_10g)
 			return -EOPNOTSUPP;
 		*fe_mode = AIROHA_XPON_FE_ITU_10G;
 		break;
 	case XPON_MODE_XEPON:
-	case XPON_MODE_XEPON_10G_1G:
-	case XPON_MODE_XEPON_10G_10G:
-	case XPON_MODE_XEPON_1G_1G:
-	case XPON_MODE_TURBO_EPON:
 		if (!mac_10g)
 			return -EOPNOTSUPP;
 		*fe_mode = AIROHA_XPON_FE_IEEE_10G;
@@ -9280,6 +9301,9 @@ airoha_ethtool_get_link_ksettings(struct net_device *netdev,
 	if (!xpon_managed && !xdsl_managed)
 		return phylink_ethtool_ksettings_get(dev->phylink, cmd);
 
+	if (xpon_managed && dev->xpon_netlink)
+		return xpon_ethtool_get_link_ksettings(dev->xpon_netlink, cmd);
+
 	if (xdsl_managed) {
 		struct airoha_xdsl_link_state state;
 
@@ -10288,6 +10312,43 @@ struct airoha_gdm_dev *airoha_gdm_from_netdev(struct net_device *netdev)
 	return netdev_priv(netdev);
 }
 
+static int
+airoha_ethtool_get_link_ext_state(struct net_device *netdev,
+				  struct ethtool_link_ext_state_info *info)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+
+	if (test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) &&
+	    dev->xpon_netlink)
+		return xpon_ethtool_get_link_ext_state(dev->xpon_netlink, info);
+	return -ENODATA;
+}
+
+static int airoha_ethtool_get_module_info(struct net_device *netdev,
+					  struct ethtool_modinfo *modinfo)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+
+	if (test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) &&
+	    dev->xpon_netlink)
+		return xpon_ethtool_get_module_info(dev->xpon_netlink, modinfo);
+	return -EOPNOTSUPP;
+}
+
+static int
+airoha_ethtool_get_module_eeprom_by_page(struct net_device *netdev,
+					 const struct ethtool_module_eeprom *page,
+					 struct netlink_ext_ack *extack)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+
+	if (test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) &&
+	    dev->xpon_netlink)
+		return xpon_ethtool_get_module_eeprom_by_page(dev->xpon_netlink,
+							      page, extack);
+	return -EOPNOTSUPP;
+}
+
 static const struct ethtool_ops airoha_ethtool_ops = {
 	.get_drvinfo		= airoha_eth_get_drvinfo,
 	.get_sset_count		= airoha_get_sset_count,
@@ -10299,6 +10360,9 @@ static const struct ethtool_ops airoha_ethtool_ops = {
 	.set_link_ksettings	= airoha_ethtool_set_link_ksettings,
 	.nway_reset		= airoha_ethtool_nway_reset,
 	.get_link		= ethtool_op_get_link,
+	.get_link_ext_state	= airoha_ethtool_get_link_ext_state,
+	.get_module_info	= airoha_ethtool_get_module_info,
+	.get_module_eeprom_by_page = airoha_ethtool_get_module_eeprom_by_page,
 };
 
 static int airoha_metadata_dst_alloc(struct airoha_gdm_port *port)
@@ -10654,40 +10718,53 @@ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
 
 	if (id == AIROHA_GDM2_IDX) {
 		int enableds = 0;
+
 		for_each_child_of_node(np, node) {
 			if (!of_device_is_available(node))
 				continue;
-			if (of_device_is_compatible(node, "airoha,eth-port"))
-				enableds++;
-			else if (of_device_is_compatible(node, "airoha,eth-pon"))
-				enableds++;
-			else if (of_device_is_compatible(node, "airoha,eth-xdsl"))
+			if (of_device_is_compatible(node, "airoha,eth-port") ||
+			    of_device_is_compatible(node, "airoha,eth-pon") ||
+			    airoha_xpon_node_match(node) ||
+			    of_device_is_compatible(node, "airoha,eth-xdsl") ||
+			    airoha_xdsl_node_match(node))
 				enableds++;
 		}
 
 		if (enableds >= 2) {
-			dev_err(eth->dev, "more than nodes enabled in gdm2 (enableds %d)", enableds);
+			dev_err(eth->dev, "more than one node enabled in gdm2 (enableds %d)\n",
+				enableds);
 			return -EINVAL;
 		} else if (enableds == 0 && of_device_is_available(np) &&
-			   of_device_is_compatible(np, "airoha,eth-pon")) {
-			return airoha_alloc_gdm_device(eth, port, nbq, np, AIROHA_GDM_FRONTEND_PON);
+			   (of_device_is_compatible(np, "airoha,eth-pon") ||
+			    airoha_xpon_node_match(np))) {
+			return airoha_alloc_gdm_device(eth, port, nbq, np,
+						       AIROHA_GDM_FRONTEND_PON);
+		} else if (enableds == 0 && of_device_is_available(np) &&
+			   (of_device_is_compatible(np, "airoha,eth-xdsl") ||
+			    airoha_xdsl_node_match(np))) {
+			return airoha_alloc_gdm_device(eth, port, nbq, np,
+						       AIROHA_GDM_FRONTEND_XDSL);
 		} else if (enableds == 0 && of_device_is_available(np) &&
 			   of_device_is_compatible(np, "airoha,eth-port")) {
-			return airoha_alloc_gdm_device(eth, port, nbq, np, AIROHA_GDM_FRONTEND_ETHERNET);
-		} else if (enableds == 0)
+			return airoha_alloc_gdm_device(eth, port, nbq, np,
+						       AIROHA_GDM_FRONTEND_ETHERNET);
+		} else if (enableds == 0) {
 			return 0; /* return okay, because not connected in gdm2 */
+		}
 
 		for_each_child_of_node(np, node) {
 			if (!of_device_is_available(node))
 				continue;
 
-			if(of_device_is_compatible(node, "airoha,eth-pon"))
+			if (of_device_is_compatible(node, "airoha,eth-pon") ||
+			    airoha_xpon_node_match(node))
 				return airoha_alloc_gdm_device(eth, port, nbq,
 							       node, AIROHA_GDM_FRONTEND_PON);
-			else if(of_device_is_compatible(node, "airoha,eth-xdsl"))
+			else if (of_device_is_compatible(node, "airoha,eth-xdsl") ||
+				 airoha_xdsl_node_match(node))
 				return airoha_alloc_gdm_device(eth, port, nbq,
 							       node, AIROHA_GDM_FRONTEND_XDSL);
-			else if(of_device_is_compatible(node, "airoha,eth-port"))
+			else if (of_device_is_compatible(node, "airoha,eth-port"))
 				return airoha_alloc_gdm_device(eth, port, nbq,
 							       node, AIROHA_GDM_FRONTEND_ETHERNET);
 		}
@@ -10729,12 +10806,155 @@ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
 	return !d ? airoha_alloc_gdm_device(eth, port, nbq, np, kind) : 0;
 }
 
+static int airoha_xpon_ndev_ctrl_xmit(struct net_device *netdev,
+				      struct sk_buff *skb, u16 port_id,
+				      u8 channel, u32 flags)
+{
+	return airoha_eth_xmit_xpon_oam(netdev, skb, channel, port_id);
+}
+
+static netdev_tx_t
+airoha_xpon_ndev_data_xmit(struct net_device *netdev, struct sk_buff *skb,
+			   const struct xpon_endpoint_config *ep)
+{
+	return airoha_eth_xmit_xpon_data(netdev, skb, ep->channel, ep->wire_id,
+					 ep->queue);
+}
+
+static int airoha_xpon_ndev_set_mode(struct net_device *netdev,
+				     const struct xpon_link_mode *mode)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+	enum xpon_mode m = (enum xpon_mode)mode->tech;
+	int err;
+
+	WRITE_ONCE(dev->xpon_mode, m);
+	err = airoha_eth_set_xpon_mode(netdev, m);
+	if (err)
+		return err;
+
+	err = airoha_eth_xpon_control_start(netdev);
+	if (err && err != -EOPNOTSUPP)
+		return err;
+
+	/*
+	 * 1G GPON enables the GDM2 RX datapath immediately after releasing
+	 * GPON MBI/MPI in gpon_hw_prepare(); other modes enable it here.
+	 */
+	if (m == XPON_MODE_GPON)
+		return 0;
+
+	return airoha_eth_set_xpon_datapath(netdev, m, true);
+}
+
+static int airoha_xpon_ndev_offload_rule(struct net_device *netdev,
+					 const struct xpon_rule *rule,
+					 bool add)
+{
+	struct xpon_vlan_config vcfg = {};
+	struct airoha_xpon_service_cfg scfg = {};
+	int ret;
+
+	if (!add) {
+		airoha_eth_xpon_delete_vlan(netdev, rule->id);
+		airoha_eth_xpon_del_service(netdev, rule->id, NULL);
+		return 0;
+	}
+
+	scfg.cookie = rule->id;
+	scfg.gem_port_id = rule->wire_id;
+	scfg.tcont = rule->tcont_hw_slot & 0x1f;
+	scfg.queue = rule->queue;
+	scfg.vlan_valid = (rule->match.outer_vid < 4096);
+	scfg.vlan_id = scfg.vlan_valid ? rule->match.outer_vid : 0;
+	scfg.pcp_valid = (rule->match.outer_pcp < 8);
+	scfg.pcp = scfg.pcp_valid ? rule->match.outer_pcp : 0;
+	scfg.default_service = !scfg.vlan_valid && !scfg.pcp_valid;
+	scfg.valid = true;
+
+	ret = airoha_eth_xpon_add_service(netdev, &scfg);
+	if (ret)
+		return ret;
+
+	if (rule->action.drop ||
+	    (rule->action.push_outer && rule->action.new_outer_vid < 4096)) {
+		vcfg.cookie = rule->id;
+		vcfg.port_id = rule->uni_id;
+		vcfg.wire_id = rule->wire_id;
+		vcfg.priority = rule->priority;
+		vcfg.upstream.tag_mode = (rule->match.tag_count == 0) ?
+					 XPON_VLAN_UNTAGGED :
+					 ((rule->match.tag_count == 2) ?
+					  XPON_VLAN_DOUBLE_TAG :
+					  XPON_VLAN_SINGLE_TAG);
+		vcfg.upstream.drop = rule->action.drop;
+		if (scfg.vlan_valid) {
+			vcfg.upstream.tci = scfg.vlan_id;
+			vcfg.upstream.tci_mask = VLAN_VID_MASK;
+		}
+		if (rule->action.push_outer && rule->action.new_outer_vid < 4096) {
+			vcfg.upstream.new_tpid = rule->action.new_outer_tpid;
+			vcfg.upstream.new_tci = rule->action.new_outer_vid;
+			vcfg.upstream.new_tci_mask = VLAN_VID_MASK;
+			vcfg.downstream_valid = true;
+			vcfg.downstream.tag_mode = vcfg.upstream.tag_mode;
+			vcfg.downstream.tpid = vcfg.upstream.new_tpid;
+			vcfg.downstream.tci = vcfg.upstream.new_tci;
+			vcfg.downstream.tci_mask = vcfg.upstream.new_tci_mask;
+			vcfg.downstream.new_tci = vcfg.upstream.tci;
+			vcfg.downstream.new_tci_mask = vcfg.upstream.tci_mask;
+		}
+		airoha_eth_xpon_replace_vlan(netdev, &vcfg);
+	}
+	return 0;
+}
+
+static const struct xpon_netdev_ops airoha_xpon_netdev_ops = {
+	.ctrl_xmit	= airoha_xpon_ndev_ctrl_xmit,
+	.data_xmit	= airoha_xpon_ndev_data_xmit,
+	.set_mode	= airoha_xpon_ndev_set_mode,
+	.offload_rule	= airoha_xpon_ndev_offload_rule,
+};
+
+static int airoha_eth_attach_xpon(struct airoha_eth *eth,
+				  struct airoha_gdm_dev *dev,
+				  struct net_device *netdev)
+{
+	struct device_node *np = netdev->dev.of_node;
+	int err;
+
+	if (!np)
+		return 0;
+
+	set_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags);
+	dev->xpon_netlink = xpon_netdev_attach_fwnode(of_fwnode_handle(np),
+						      netdev,
+						      &airoha_xpon_netdev_ops,
+						      dev);
+	if (IS_ERR(dev->xpon_netlink)) {
+		dev_warn(eth->dev, "GDM2: xPON netdev attach failed: %ld\n",
+			 PTR_ERR(dev->xpon_netlink));
+		dev->xpon_netlink = NULL;
+	}
+
+	err = airoha_xpon_add_hw(eth, np, netdev);
+	if (err) {
+		dev_warn(eth->dev, "GDM2: xPON MAC init failed (%d); Ethernet stays up\n",
+			 err);
+		if (dev->xpon_netlink) {
+			xpon_netdev_detach(dev->xpon_netlink);
+			dev->xpon_netlink = NULL;
+		}
+		clear_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags);
+	}
+	return 0;
+}
+
 static int airoha_register_gdm_devices(struct airoha_eth *eth)
 {
 	struct airoha_gdm_port *port;
 	struct airoha_gdm_dev *dev;
 	struct net_device *netdev;
-	struct device_node *np;
 	int i, j, err;
 
 	for (i = 0; i < eth->soc->max_gdm_ports; i++) {
@@ -10783,28 +11003,13 @@ static int airoha_register_gdm_devices(struct airoha_eth *eth)
 
 	switch (dev->frontend) {
 	case AIROHA_GDM_FRONTEND_PON:
-		np = of_parse_phandle(netdev->dev.of_node,
-				      "airoha,xpon", 0);
-		if (!np)
-			return dev_err_probe(eth->dev, -EINVAL,
-					     "GDM2: missing xPON phandle\n");
-
-		if (!of_device_is_available(np)) {
-			of_node_put(np);
-			return dev_err_probe(eth->dev, -EINVAL,
-					     "GDM2: xPON hardware disabled\n");
-		}
-
-		err = airoha_xpon_add_hw(eth, np, netdev);
-		of_node_put(np);
-
-		return err;
+		return airoha_eth_attach_xpon(eth, dev, netdev);
 
 	case AIROHA_GDM_FRONTEND_XDSL:
-		/*
-		 * xDSL still uses an independent platform driver.
-		 * Its provider registers through the existing link ops.
-		 */
+		err = airoha_xdsl_add_hw(eth, netdev->dev.of_node, netdev);
+		if (err)
+			dev_warn(eth->dev, "GDM2: xDSL init failed (%d); Ethernet stays up\n",
+				 err);
 		return 0;
 
 	case AIROHA_GDM_FRONTEND_ETHERNET:
@@ -10900,8 +11105,18 @@ static void airoha_eth_cleanup(struct airoha_eth *eth)
 {
 	int i;
 
-	/* The xPON services and IRQs must stop before unregistering GDM2. */
 	airoha_xpon_del_hw(eth);
+	airoha_xdsl_del_hw(eth);
+
+	if (eth->ports && eth->ports[AIROHA_GDM2_IDX - 1] &&
+	    eth->ports[AIROHA_GDM2_IDX - 1]->devs[0]) {
+		struct airoha_gdm_dev *gdm2 = eth->ports[AIROHA_GDM2_IDX - 1]->devs[0];
+
+		if (gdm2->xpon_netlink) {
+			xpon_netdev_detach(gdm2->xpon_netlink);
+			gdm2->xpon_netlink = NULL;
+		}
+	}
 	airoha_fe_irq_cleanup(eth);
 	airoha_wed_exit();
 	if (test_and_clear_bit(DEV_STATE_NAPI_STARTED, &eth->state)) {

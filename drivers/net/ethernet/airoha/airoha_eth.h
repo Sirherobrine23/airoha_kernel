@@ -991,6 +991,47 @@ enum airoha_dev_flags {
 #define AIROHA_XPON_OAM_RX_F_MIC_VALID		BIT(1)
 #define AIROHA_XPON_OAM_RX_F_CRC_ERROR		BIT(2)
 
+/* Internal Ethernet/PPE mode & VLAN offload descriptors driven by net/xpon */
+enum xpon_mode {
+	XPON_MODE_NONE = XPON_TECH_UNSPEC,
+	XPON_MODE_GPON = XPON_TECH_GPON,
+	XPON_MODE_EPON = XPON_TECH_EPON,
+	XPON_MODE_XGPON = XPON_TECH_XGPON,
+	XPON_MODE_XGSPON = XPON_TECH_XGSPON,
+	XPON_MODE_XEPON = XPON_TECH_XEPON,
+	XPON_MODE_NGPON2 = XPON_TECH_NGPON2,
+};
+
+enum {
+	XPON_VLAN_SINGLE_TAG = 0,
+	XPON_VLAN_DOUBLE_TAG = 1,
+	XPON_VLAN_UNTAGGED = 2,
+};
+
+struct xpon_vlan_rule {
+	__be16 tpid;
+	__be16 new_tpid;
+	u16 tci;
+	u16 tci_mask;
+	u16 new_tci;
+	u16 new_tci_mask;
+	__be16 inner_tpid;
+	u16 inner_tci;
+	u16 inner_tci_mask;
+	u8 tag_mode;
+	bool drop;
+};
+
+struct xpon_vlan_config {
+	u32 cookie;
+	u16 port_id;
+	u16 wire_id;
+	u16 priority;
+	struct xpon_vlan_rule upstream;
+	struct xpon_vlan_rule downstream;
+	bool downstream_valid;
+};
+
 struct airoha_xpon_oam_handler {
 	bool (*rx)(void *priv, struct sk_buff *skb, u8 channel, u16 gem_port_id,
 		   u32 flags);
@@ -1200,6 +1241,9 @@ struct airoha_gdm_dev {
 
 	/* Serializes xPON registration, netdev notifications and control-plane IO. */
 	struct mutex xpon_lock;
+	struct xpon_netdev_link *xpon_netlink;
+	void (*xpon_mac_irq)(void *priv);
+	void *xpon_mac_irq_priv;
 	const struct airoha_xpon_link_ops *xpon_ops;
 	void *xpon_priv;
 	enum xpon_mode xpon_mode;
@@ -1470,7 +1514,8 @@ enum airoha_tso_version {
 	AIROHA_TSO_V2,
 };
 
-struct xpon_priv;
+struct airoha_xpon;
+struct airoha_xdsl;
 
 struct airoha_eth {
 	struct device *dev;
@@ -1502,7 +1547,8 @@ struct airoha_eth {
 
 	struct airoha_qdma qdma[AIROHA_MAX_NUM_QDMA];
 	struct airoha_gdm_port **ports;
-	struct xpon_priv *xpon;
+	struct airoha_xpon *xpon;
+	struct airoha_xdsl *xdsl;
 
 	/* retire_all releases each GDM2 channel instead of dropping */
 	bool channel_retire;
@@ -1679,6 +1725,8 @@ int airoha_eth_set_xpon_datapath(struct net_device *netdev,
 				 enum xpon_mode mode, bool enable);
 int airoha_eth_set_xpon_tcont_channel(struct net_device *netdev,
 				      unsigned int channel, bool enable);
+int airoha_eth_register_xpon_mac_irq(struct net_device *netdev,
+				     void (*fn)(void *priv), void *priv);
 int airoha_get_fe_port(struct airoha_gdm_dev *dev);
 bool airoha_is_valid_gdm_dev(struct airoha_eth *eth,
 			     struct airoha_gdm_dev *dev);
@@ -3773,11 +3821,17 @@ void econet_xpon_irq(struct airoha_eth *eth, u8 qdma_id,
 	})
 
 #if IS_ENABLED(CONFIG_AIROHA_XPON)
+bool airoha_xpon_node_match(struct device_node *np);
 int airoha_xpon_add_hw(struct airoha_eth *eth, struct device_node *np,
 		       struct net_device *netdev);
 void airoha_xpon_del_hw(struct airoha_eth *eth);
 void airoha_xpon_shutdown_hw(struct airoha_eth *eth);
 #else
+static inline bool airoha_xpon_node_match(struct device_node *np)
+{
+	return false;
+}
+
 static inline int airoha_xpon_add_hw(struct airoha_eth *eth,
 				     struct device_node *np,
 				     struct net_device *netdev)
@@ -3793,5 +3847,28 @@ static inline void airoha_xpon_shutdown_hw(struct airoha_eth *eth)
 {
 }
 #endif
-	
+
+#if IS_ENABLED(CONFIG_AIROHA_XDSL)
+bool airoha_xdsl_node_match(struct device_node *np);
+int airoha_xdsl_add_hw(struct airoha_eth *eth, struct device_node *np,
+		       struct net_device *netdev);
+void airoha_xdsl_del_hw(struct airoha_eth *eth);
+#else
+static inline bool airoha_xdsl_node_match(struct device_node *np)
+{
+	return false;
+}
+
+static inline int airoha_xdsl_add_hw(struct airoha_eth *eth,
+				     struct device_node *np,
+				     struct net_device *netdev)
+{
+	return 0;
+}
+
+static inline void airoha_xdsl_del_hw(struct airoha_eth *eth)
+{
+}
+#endif
+
 #endif /* AIROHA_ETH_H */
