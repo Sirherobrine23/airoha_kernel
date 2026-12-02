@@ -23,8 +23,6 @@ config PHY_AIROHA_AN7583_PCIE
 	  This driver create the basic PHY instance and provides initialize
 	  callback for PCIe GEN3 port.
 
-source "drivers/phy/airoha/xpon/Kconfig"
-
 config PHY_AIROHA_USB
 	tristate "Airoha USB PHY Driver"
 	depends on ARCH_AIROHA || COMPILE_TEST

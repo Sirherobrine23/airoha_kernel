@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config XPON_PHY_AIROHA
+	tristate "Airoha/EcoNet digital xPON PHY backends"
+	depends on XPON_PHY
+	depends on ARCH_AIROHA || ECONET || COMPILE_TEST
+	depends on OF && MFD_SYSCON
+	help
+	  Shared Airoha/EcoNet digital xPON PHY backend infrastructure for
+	  GPON, EPON, XGS-PON and XEPON SoCs using the vendor-neutral
+	  xPON PHY subsystem.
+
+if XPON_PHY_AIROHA
+
+config XPON_PHY_AIROHA_EN751221
+	tristate "EcoNet EN751221 xPON PHY"
+	default y
+	depends on ECONET || COMPILE_TEST
+
+config XPON_PHY_AIROHA_EN7528
+	tristate "EcoNet EN7528 / EN751627 xPON PHY"
+	default y
+	depends on ECONET || COMPILE_TEST
+
+config XPON_PHY_AIROHA_EN7580
+	tristate "EcoNet EN7580 XGS-PON/XEPON PHY"
+	default y
+	depends on ECONET || COMPILE_TEST
+
+config XPON_PHY_AIROHA_EN7523
+	tristate "Airoha EN7523 xPON PHY"
+	default y
+	depends on ARCH_AIROHA || COMPILE_TEST
+
+config XPON_PHY_AIROHA_AN7552
+	tristate "Airoha AN7552 xPON PHY"
+	default y
+	depends on ARCH_AIROHA || COMPILE_TEST
+
+config XPON_PHY_AIROHA_AN758X
+	tristate
+
+config XPON_PHY_AIROHA_AN7581
+	tristate "Airoha AN7581 GPON/XGS-PON PHY"
+	select XPON_PHY_AIROHA_AN758X
+	default y
+	depends on ARCH_AIROHA || COMPILE_TEST
+
+config XPON_PHY_AIROHA_AN7583
+	tristate "Airoha AN7583 GPON/XGS-PON PHY"
+	select XPON_PHY_AIROHA_AN758X
+	default y
+	depends on ARCH_AIROHA || COMPILE_TEST
+
+endif # XPON_PHY_AIROHA

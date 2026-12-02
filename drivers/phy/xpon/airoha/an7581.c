@@ -951,9 +951,8 @@ static void an7581_cleanup(void *data)
 	an7581_shutdown(data);
 }
 
-static int an7581_init(struct phy *phy)
+static int an7581_init(struct airoha_xpon_phy *priv)
 {
-	struct airoha_xpon_phy *priv = phy_get_drvdata(phy);
 	struct an7581_xpon_phy *an = priv->soc_priv;
 
 	mutex_lock(&an->lock);
@@ -962,28 +961,24 @@ static int an7581_init(struct phy *phy)
 	return 0;
 }
 
-static int an7581_exit(struct phy *phy)
+static void an7581_exit(struct airoha_xpon_phy *priv)
 {
-	struct airoha_xpon_phy *priv = phy_get_drvdata(phy);
 	struct an7581_xpon_phy *an = priv->soc_priv;
-	int ret;
 
-	ret = an7581_power_off(priv);
+	an7581_power_off(priv);
 	mutex_lock(&an->lock);
 	priv->initialized = false;
 	mutex_unlock(&an->lock);
-	return ret;
 }
 
-static int an7581_set_mode(struct phy *phy, enum phy_mode mode, int submode)
+static int an7581_set_submode(struct airoha_xpon_phy *priv,
+			      enum airoha_xpon_phy_submode submode)
 {
-	struct airoha_xpon_phy *priv = phy_get_drvdata(phy);
 	struct an7581_xpon_phy *an = priv->soc_priv;
 	int ret = 0;
 
-	if (mode != PHY_MODE_ETHERNET ||
-	    (submode != AIROHA_XPON_PHY_SUBMODE_GPON &&
-	     submode != AIROHA_XPON_PHY_SUBMODE_XGSPON))
+	if (submode != AIROHA_XPON_PHY_SUBMODE_GPON &&
+	    submode != AIROHA_XPON_PHY_SUBMODE_XGSPON)
 		return -EOPNOTSUPP;
 	mutex_lock(&an->lock);
 	if (priv->powered)
@@ -994,9 +989,8 @@ static int an7581_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 	return ret;
 }
 
-static int an7581_power_on(struct phy *phy)
+static int an7581_power_on(struct airoha_xpon_phy *priv)
 {
-	struct airoha_xpon_phy *priv = phy_get_drvdata(phy);
 	struct an7581_xpon_phy *an = priv->soc_priv;
 	u32 value;
 	int ret;
@@ -1125,11 +1119,6 @@ out:
 	return ret;
 }
 
-static int an7581_phy_power_off(struct phy *phy)
-{
-	return an7581_power_off(phy_get_drvdata(phy));
-}
-
 static int an7581_set_tx_calibration_mode(struct airoha_xpon_phy *priv,
 					  bool enable)
 {
@@ -1162,13 +1151,9 @@ out:
 	return ret;
 }
 
-static const struct phy_ops an7581_phy_ops = {
-	.init = an7581_init,
-	.exit = an7581_exit,
-	.set_mode = an7581_set_mode,
-	.power_on = an7581_power_on,
-	.power_off = an7581_phy_power_off,
-	.owner = THIS_MODULE,
+static const struct xpon_link_mode an7581_modes[] = {
+	{ .tech = XPON_TECH_GPON, .rx_rate_mbps = 2488, .tx_rate_mbps = 1244 },
+	{ .tech = XPON_TECH_XGSPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 9953 },
 };
 
 static int an7581_probe(struct airoha_xpon_phy *priv, struct platform_device *pdev)
@@ -1211,7 +1196,13 @@ static const struct airoha_xpon_phy_soc_data airoha_an7581_xpon_phy_data = {
 	.gpon_bit_delay_enable = XPON_PHYSET5_BIT_DELAY_EN,
 	.manages_fw_ready = true,
 	.has_gpon_bip = true,
-	.ops = &an7581_phy_ops,
+	.modes = an7581_modes,
+	.num_modes = ARRAY_SIZE(an7581_modes),
+	.init = an7581_init,
+	.exit = an7581_exit,
+	.set_submode = an7581_set_submode,
+	.power_on = an7581_power_on,
+	.power_off = an7581_power_off,
 	.probe = an7581_probe,
 	.shutdown = an7581_shutdown,
 	.get_link_state = an7581_get_link_state,

@@ -175,6 +175,7 @@ source "drivers/phy/sunplus/Kconfig"
 source "drivers/phy/tegra/Kconfig"
 source "drivers/phy/ti/Kconfig"
 source "drivers/phy/intel/Kconfig"
+source "drivers/phy/xpon/Kconfig"
 source "drivers/phy/xilinx/Kconfig"
 
 endmenu

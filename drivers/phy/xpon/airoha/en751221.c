@@ -120,6 +120,7 @@ static const struct airoha_xpon_phy_soc_data econet_en751221_xpon_phy_data = {
 	.gpon_bit_delay_mask = XPON_PHYSET5_BIT_DELAY_MASK,
 	.gpon_bit_delay_enable = XPON_PHYSET5_BIT_DELAY_EN,
 	.manages_fw_ready = true,
+	.needs_tx_calib = true,
 	.configure = econet_en751221_xpon_phy_configure,
 };
 

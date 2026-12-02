@@ -893,41 +893,34 @@ static void en7580_phy_shutdown(void *data)
 		dev_warn(priv->dev, "failed to hold XGS-PON PHY reset: %d\n", ret);
 }
 
-static int en7580_phy_init(struct phy *phy)
+static int en7580_phy_init(struct airoha_xpon_phy *priv)
 {
-	struct airoha_xpon_phy *priv = phy_get_drvdata(phy);
 	struct en7580_xpon_phy *soc = priv->soc_priv;
 
-	/* Configuration and reset release are deferred to phy_power_on(). */
+	/* Configuration and reset release are deferred to power_on(). */
 	mutex_lock(&soc->xgspon_lock);
 	priv->initialized = true;
 	mutex_unlock(&soc->xgspon_lock);
 	return 0;
 }
 
-static int en7580_phy_exit(struct phy *phy)
+static void en7580_phy_exit(struct airoha_xpon_phy *priv)
 {
-	struct airoha_xpon_phy *priv = phy_get_drvdata(phy);
 	struct en7580_xpon_phy *soc = priv->soc_priv;
-	int ret;
 
-	ret = en7580_phy_power_off_priv(priv);
+	en7580_phy_power_off_priv(priv);
 	mutex_lock(&soc->xgspon_lock);
 	priv->initialized = false;
 	mutex_unlock(&soc->xgspon_lock);
-	return ret;
 }
 
-static int en7580_phy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
+static int en7580_phy_set_submode(struct airoha_xpon_phy *priv,
+				  enum airoha_xpon_phy_submode submode)
 {
-	struct airoha_xpon_phy *priv = phy_get_drvdata(phy);
-
-	if (mode != PHY_MODE_ETHERNET ||
-	    (submode != AIROHA_XPON_PHY_SUBMODE_XGSPON &&
-	     submode != AIROHA_XPON_PHY_SUBMODE_XEPON_10G_10G &&
-	     submode != AIROHA_XPON_PHY_SUBMODE_XEPON_10G_1G))
+	if (submode != AIROHA_XPON_PHY_SUBMODE_XGSPON &&
+	    submode != AIROHA_XPON_PHY_SUBMODE_XEPON_10G_10G &&
+	    submode != AIROHA_XPON_PHY_SUBMODE_XEPON_10G_1G)
 		return -EOPNOTSUPP;
-	/* Live changes are owned by the MAC/core and require a stopped PHY. */
 	if (priv->powered)
 		return -EBUSY;
 	priv->submode = submode;
@@ -965,9 +958,8 @@ static void en7580_xepon_set_rate(struct airoha_xpon_phy *priv)
 			      asymmetric ? 1 : 2);
 }
 
-static int en7580_phy_power_on(struct phy *phy)
+static int en7580_phy_power_on(struct airoha_xpon_phy *priv)
 {
-	struct airoha_xpon_phy *priv = phy_get_drvdata(phy);
 	struct en7580_xpon_phy *soc = priv->soc_priv;
 	u32 value;
 	int ret;
@@ -1064,9 +1056,9 @@ err_power:
 	return ret;
 }
 
-static int en7580_phy_power_off(struct phy *phy)
+static int en7580_phy_power_off(struct airoha_xpon_phy *priv)
 {
-	return en7580_phy_power_off_priv(phy_get_drvdata(phy));
+	return en7580_phy_power_off_priv(priv);
 }
 
 static int en7580_phy_status_show(struct seq_file *s, void *unused)
@@ -1149,13 +1141,10 @@ static void en7580_phy_debugfs_init(struct airoha_xpon_phy *priv)
 		dev_warn(priv->dev, "failed to retain PHY debugfs status\n");
 }
 
-static const struct phy_ops en7580_xgspon_phy_ops = {
-	.init = en7580_phy_init,
-	.exit = en7580_phy_exit,
-	.set_mode = en7580_phy_set_mode,
-	.power_on = en7580_phy_power_on,
-	.power_off = en7580_phy_power_off,
-	.owner = THIS_MODULE,
+static const struct xpon_link_mode en7580_modes[] = {
+	{ .tech = XPON_TECH_XGSPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 9953 },
+	{ .tech = XPON_TECH_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 10312 },
+	{ .tech = XPON_TECH_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 1250 },
 };
 
 static int en7580_phy_read_impedance(struct device *dev, const char *name, u8 *val)
@@ -1228,11 +1217,17 @@ static const struct airoha_xpon_phy_soc_data airoha_en7580_xpon_phy_data = {
 	.pma_offset = EN7580_XPON_PHY_PMA_OFFSET,
 	.min_size = EN7580_XPON_PHY_PCS_MIN_SIZE,
 	.default_submode = AIROHA_XPON_PHY_SUBMODE_XGSPON,
+	.modes = en7580_modes,
+	.num_modes = ARRAY_SIZE(en7580_modes),
 	.probe = en7580_xpon_phy_probe,
 	.shutdown = en7580_xpon_phy_shutdown,
+	.init = en7580_phy_init,
+	.exit = en7580_phy_exit,
+	.set_submode = en7580_phy_set_submode,
+	.power_on = en7580_phy_power_on,
+	.power_off = en7580_phy_power_off,
 	.get_link_state = en7580_phy_get_link_state,
 	.set_tx_enable = en7580_phy_set_tx_enable,
-	.ops = &en7580_xgspon_phy_ops,
 };
 
 static const struct of_device_id en7580_xpon_phy_of_match[] = {

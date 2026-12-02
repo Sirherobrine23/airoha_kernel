@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-$(CONFIG_XPON_PHY_AIROHA) += xpon-phy-airoha.o
+xpon-phy-airoha-y := core.o
+
+obj-$(CONFIG_XPON_PHY_AIROHA_EN751221) += en751221.o
+obj-$(CONFIG_XPON_PHY_AIROHA_EN7528) += en7528.o
+obj-$(CONFIG_XPON_PHY_AIROHA_EN7580) += en7580.o
+obj-$(CONFIG_XPON_PHY_AIROHA_EN7523) += en7523.o
+obj-$(CONFIG_XPON_PHY_AIROHA_AN7552) += an7552.o
+obj-$(CONFIG_XPON_PHY_AIROHA_AN758X) += an758x-xgspon.o
+obj-$(CONFIG_XPON_PHY_AIROHA_AN7581) += an7581.o
+obj-$(CONFIG_XPON_PHY_AIROHA_AN7583) += an7583.o

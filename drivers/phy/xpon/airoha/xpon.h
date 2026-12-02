@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-#ifndef __AIROHA_XPON_PHY_H
-#define __AIROHA_XPON_PHY_H
+#ifndef __AIROHA_XPON_PHY_V2_H
+#define __AIROHA_XPON_PHY_V2_H
 
 #include <linux/bits.h>
 #include <linux/io.h>
+#include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
-#include <linux/phy/phy-airoha-xpon.h>
-#include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
+#include <net/xpon/phy.h>
 
 struct gpio_desc;
 struct regmap;
@@ -136,13 +136,6 @@ struct reset_control;
 #define XPON_FEC_STATUS_ACTIVE			BIT(15)
 
 #define XPON_SETTING_EN7571			0x0000014f
-/*
- * XPON_SETTING also selects the pin conventions of the attached optical
- * transceiver.  Each of these bits inverts one signal, so RX_SD_INV turns a
- * receive signal-detect input into a receive loss-of-signal input.  The right
- * combination is a property of the board's optics rather than of the SoC, so
- * it is described in the devicetree.
- */
 #define XPON_SETTING_TX_SD_INV			BIT(4)
 #define XPON_SETTING_TX_FAULT_INV		BIT(5)
 #define XPON_SETTING_RX_SD_INV			BIT(6)
@@ -156,6 +149,15 @@ struct reset_control;
 #define XPON_READY_RECOVERY_MS			5000
 
 #define AIROHA_XPON_PHY_DELAY			0xffff
+
+/* Internal Airoha PHY submode selector (never exported outside Airoha). */
+enum airoha_xpon_phy_submode {
+	AIROHA_XPON_PHY_SUBMODE_GPON = 0,
+	AIROHA_XPON_PHY_SUBMODE_EPON = 1,
+	AIROHA_XPON_PHY_SUBMODE_XGSPON = 2,
+	AIROHA_XPON_PHY_SUBMODE_XEPON_10G_10G = 3,
+	AIROHA_XPON_PHY_SUBMODE_XEPON_10G_1G = 4,
+};
 
 struct airoha_xpon_phy;
 struct airoha_an758x_xgspon;
@@ -172,11 +174,23 @@ struct airoha_xpon_phy_soc_data {
 	bool manages_fw_ready;
 	bool has_gpon_bip;
 	bool has_xgspon_profiles;
+	bool needs_tx_calib;
 	enum airoha_xpon_phy_submode default_submode;
-	const struct phy_ops *ops;
+	const struct xpon_link_mode *modes;
+	size_t num_modes;
+
 	int (*pre_init)(struct airoha_xpon_phy *priv);
 	int (*probe)(struct airoha_xpon_phy *priv, struct platform_device *pdev);
 	void (*shutdown)(struct airoha_xpon_phy *priv);
+
+	/* Optional custom lifecycle overrides (used by 10G SoCs). */
+	int (*init)(struct airoha_xpon_phy *priv);
+	void (*exit)(struct airoha_xpon_phy *priv);
+	int (*set_submode)(struct airoha_xpon_phy *priv,
+			   enum airoha_xpon_phy_submode submode);
+	int (*power_on)(struct airoha_xpon_phy *priv);
+	int (*power_off)(struct airoha_xpon_phy *priv);
+
 	int (*get_link_state)(struct airoha_xpon_phy *priv, bool *ready, bool *los);
 	int (*set_tx_enable)(struct airoha_xpon_phy *priv, bool enable);
 	int (*set_tx_calibration_mode)(struct airoha_xpon_phy *priv, bool enable);
@@ -188,13 +202,13 @@ struct airoha_xpon_phy_soc_data {
 struct airoha_xpon_phy {
 	struct device *dev;
 	const struct airoha_xpon_phy_soc_data *soc;
+	struct xpon_phy *xphy;
+	struct xpon_phy_desc xphy_desc;
 	void __iomem *base;
 	void __iomem *pma_base;
 	void __iomem *ana_base;
 	void *soc_priv;
 	struct airoha_an758x_xgspon *xgspon;
-	/* Each instance pins its backend module rather than the shared core. */
-	struct phy_ops phy_ops;
 	struct regmap *scu;
 	struct gpio_desc *tx_disable_gpio;
 	struct gpio_desc *vcc_disable_gpio;
@@ -205,16 +219,18 @@ struct airoha_xpon_phy {
 	bool initialized;
 	bool powered;
 	bool ready_reported;
-	/* Serializes the RX counter command register (latch/clear). */
+	bool tx_enabled;
 	spinlock_t counter_lock;
 };
 
-/* Register offsets are relative to the backend's PCS/ANA/PMA windows. */
 struct airoha_xpon_phy_step {
 	u16 reg;
 	u32 mask;
 	u32 value;
 };
+
+extern const struct xpon_link_mode airoha_xpon_phy_1g_modes[];
+extern const size_t airoha_xpon_phy_1g_num_modes;
 
 u32 airoha_xpon_phy_read(struct airoha_xpon_phy *priv, u32 reg);
 void airoha_xpon_phy_write(struct airoha_xpon_phy *priv, u32 reg, u32 val);
@@ -229,4 +245,4 @@ void airoha_xpon_phy_shutdown(struct platform_device *pdev);
 void econet_xpon_phy_counter_init(struct airoha_xpon_phy *priv);
 void econet_xpon_phy_counter_clear(struct airoha_xpon_phy *priv, u32 mask);
 
-#endif /* __AIROHA_XPON_PHY_H */
+#endif /* __AIROHA_XPON_PHY_V2_H */
