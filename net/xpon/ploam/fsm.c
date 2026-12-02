@@ -184,6 +184,7 @@ static void ploam_gpon_deactivate_locked(struct xpon_device *xpon,
 	if (hops && hops->gpon_set_onu_id)
 		hops->gpon_set_onu_id(xpon, GPON_PLOAM_ONU_UNASSIGNED);
 
+	xpon_rules_clear_origin(xpon, XPON_UAPI_RULE_OMCI);
 	xpon_status_clear_tables(xpon);
 	ploam_gpon_set_state_locked(xpon, target);
 }
@@ -523,8 +524,11 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 		bool delay_mode = !!(status & BIT(5));
 		u16 delay_time = get_unaligned_be16(&msg->content[8]);
 
-		if (msg->onu_id != GPON_PLOAM_ONU_BCAST ||
-		    p->state != GPON_O2_STANDBY)
+		if (msg->onu_id != GPON_PLOAM_ONU_BCAST)
+			break;
+		if (p->state == GPON_O1_INITIAL)
+			ploam_gpon_set_state_locked(xpon, GPON_O2_STANDBY);
+		if (p->state != GPON_O2_STANDBY)
 			break;
 
 		if (xpon->phy) {
@@ -877,17 +881,67 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 }
 EXPORT_SYMBOL_GPL(xpon_ploam_gpon_rx);
 
-void xpon_ploam_gpon_notify_los(struct xpon_device *xpon)
+void xpon_ploam_notify_signal(struct xpon_device *xpon, bool signal_ok)
 {
 	struct xpon_ploam_state *p;
+	const struct xpon_ploam_hw_ops *hops;
 
 	if (!xpon)
 		return;
 	p = &xpon->ploam;
+	hops = xpon->ops->ploam_ops;
+
 	mutex_lock(&p->lock);
-	if (p->active && !p->is_xgs && p->state == GPON_O5_OPERATION)
-		ploam_gpon_set_state_locked(xpon, GPON_O6_POPUP);
+	if (!p->active) {
+		mutex_unlock(&p->lock);
+		return;
+	}
+
+	if (p->is_xgs) {
+		if (!signal_ok) {
+			if (p->state >= XGSPON_O2_3 && p->state <= XGSPON_O6) {
+				if (p->omcc_valid) {
+					p->omcc_valid = false;
+					xpon_report_omcc(xpon, p->onu_id,
+							 p->omcc_gem_port,
+							 false);
+					p->omcc_gem_port = 0;
+				}
+				p->onu_id = XGSPON_PLOAM_ONU_ID_UNASSIGNED;
+				p->xgs_keys_ready = false;
+				xpon_rules_clear_origin(xpon,
+							XPON_UAPI_RULE_OMCI);
+				xpon_status_clear_tables(xpon);
+				if (hops && hops->xgs_reset)
+					hops->xgs_reset(xpon);
+				ploam_xgs_set_state_locked(xpon, XGSPON_O1);
+			}
+		} else if (p->state == XGSPON_O1) {
+			ploam_xgs_set_state_locked(xpon, XGSPON_O2_3);
+		}
+	} else {
+		if (!signal_ok) {
+			if (p->state == GPON_O5_OPERATION)
+				ploam_gpon_set_state_locked(xpon,
+							    GPON_O6_POPUP);
+			else if (p->state == GPON_O3_SERIAL_NUMBER ||
+				 p->state == GPON_O4_RANGING)
+				ploam_gpon_deactivate_locked(xpon,
+							     GPON_O1_INITIAL);
+			else if (p->state == GPON_O2_STANDBY)
+				ploam_gpon_set_state_locked(xpon,
+							    GPON_O1_INITIAL);
+		} else if (p->state == GPON_O1_INITIAL) {
+			ploam_gpon_set_state_locked(xpon, GPON_O2_STANDBY);
+		}
+	}
 	mutex_unlock(&p->lock);
+}
+EXPORT_SYMBOL_GPL(xpon_ploam_notify_signal);
+
+void xpon_ploam_gpon_notify_los(struct xpon_device *xpon)
+{
+	xpon_ploam_notify_signal(xpon, false);
 }
 EXPORT_SYMBOL_GPL(xpon_ploam_gpon_notify_los);
 

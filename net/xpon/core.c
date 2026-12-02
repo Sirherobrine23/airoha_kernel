@@ -672,20 +672,22 @@ static void xpon_phy_attached(void *priv, struct xpon_phy *phy)
 	xpon_queue_event(xpon, XPON_EVENT_READINESS);
 }
 
-static void xpon_phy_event_cb(void *priv, struct xpon_phy *phy, u32 events,
-			      const struct xpon_phy_status *st)
+static void xpon_update_optical_signal(struct xpon_device *xpon,
+				       const struct xpon_phy_status *st)
 {
-	struct xpon_device *xpon = priv;
 	struct bob_device *bob = xpon_active_bob(xpon);
+	struct xpon_phy_status pst = {};
 	struct bob_state bs = {};
 	bool los, sd;
 	unsigned long flags;
 
+	if (!st && xpon->phy && !xpon_phy_get_status(xpon->phy, &pst))
+		st = &pst;
 	if (bob)
 		bob_get_state(bob, &bs);
 
 	/* Combine LOS from both PHY and BoB (driver-agnostic GPIO ownership) */
-	los = ((st->valid & XPON_PHY_STATUS_F_LOS) && st->los) ||
+	los = (st && (st->valid & XPON_PHY_STATUS_F_LOS) && st->los) ||
 	      ((bs.valid & BOB_STATE_F_RX_LOS) && bs.rx_los);
 	sd = !los;
 
@@ -694,11 +696,24 @@ static void xpon_phy_event_cb(void *priv, struct xpon_phy *phy, u32 events,
 	xpon->state.signal_detect = sd;
 	spin_unlock_irqrestore(&xpon->state_lock, flags);
 
-	if (los && xpon_mode_is_itu(xpon))
-		xpon_ploam_gpon_notify_los(xpon);
+	if (xpon_mode_is_itu(xpon))
+		xpon_ploam_notify_signal(xpon, sd);
 
 	xpon_sync_netdev_state(xpon);
 	xpon_queue_event(xpon, XPON_EVENT_OPTICAL | XPON_EVENT_CARRIER);
+}
+
+void xpon_refresh_optical_signal(struct xpon_device *xpon)
+{
+	if (!xpon || READ_ONCE(xpon->unregistering))
+		return;
+	xpon_update_optical_signal(xpon, NULL);
+}
+
+static void xpon_phy_event_cb(void *priv, struct xpon_phy *phy, u32 events,
+			      const struct xpon_phy_status *st)
+{
+	xpon_update_optical_signal(priv, st);
 }
 
 static void xpon_phy_detaching(void *priv, struct xpon_phy *phy)

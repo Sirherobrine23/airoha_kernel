@@ -397,6 +397,7 @@ struct xpon_ploam_hw_ops {
 /* Driver-to-core PLOAM RX feed */
 void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 			const struct gpon_ploam_msg *msg);
+void xpon_ploam_notify_signal(struct xpon_device *xpon, bool signal_ok);
 void xpon_ploam_gpon_notify_los(struct xpon_device *xpon);
 void xpon_ploam_gpon_notify_ber(struct xpon_device *xpon, u32 bip_count);
 void xpon_ploam_gpon_notify_dying_gasp(struct xpon_device *xpon);

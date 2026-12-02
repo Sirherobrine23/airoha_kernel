@@ -744,6 +744,7 @@ static void gpon_ploam_state_changed(struct xpon_device *xpon,
 	if (state == GPON_O2_STANDBY) {
 		u32 irq_mask = p->data->gpon_irq_mask ?
 			       p->data->gpon_irq_mask : GPON_INT_DEFAULT_MASK;
+		int drain = 64;
 
 		if (p->dying_gasp_irq > 0)
 			irq_mask &= ~INT_DYING_GASP;
@@ -751,6 +752,9 @@ static void gpon_ploam_state_changed(struct xpon_device *xpon,
 		p->byte_delay = 0;
 		p->bit_delay = 0;
 		p->gpon_eqd = 0;
+		while (drain-- > 0 &&
+		       (gpon_rr(p, GPON_PLOAMd_FIFO_STS) & PLOAMd_FIFO_USED_MASK))
+			(void)gpon_rr(p, GPON_PLOAMd_RDATA);
 		gpon_wr(p, GPON_RSP_TIME, p->data->gpon_rsp_time_activation);
 		gpon_wr(p, GPON_INT_STATUS, U32_MAX);
 		gpon_wr(p, GPON_INT_ENABLE, irq_mask);
@@ -770,12 +774,18 @@ static void gpon_ploam_deactivate(struct xpon_device *xpon)
 {
 	struct airoha_xpon *p = xpon_device_priv(xpon);
 	struct net_device *ndev = xpon_device_netdev(xpon);
+	u16 slot;
 
 	gpon_wr(p, GPON_OMCI_ID, 0);
 	gpon_wr(p, GPON_EQD, 0);
 	gpon_wr(p, GPON_PRE_ASSIGNED_DLY, 0);
+	gpon_rmw(p, GPON_GBL_CFG, GBL_CFG_US_FEC_EN, 0);
+	gpon_wr(p, GPON_AES_CFG, 0);
+	for (slot = 0; slot < GPON_MAX_TCONT; slot++)
+		gpon_set_tcont_hw(p, slot, 0, false);
 	p->gpon_key_sf = 0;
 	p->aes_key_active = false;
+	atomic_set(&p->gpon_aes_switched, 0);
 	bitmap_zero(p->encrypted_gems, GPON_MAX_GEM_ID);
 	if (ndev)
 		airoha_eth_xpon_retire_all(ndev);

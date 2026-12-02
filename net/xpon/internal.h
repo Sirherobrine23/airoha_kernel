@@ -266,6 +266,7 @@ void xpon_queue_event(struct xpon_device *xpon, u32 events);
 void xpon_schedule_reconcile(struct xpon_device *xpon);
 int xpon_set_mode(struct xpon_device *xpon, const struct xpon_link_mode *mode);
 void xpon_sync_netdev_state(struct xpon_device *xpon);
+void xpon_refresh_optical_signal(struct xpon_device *xpon);
 void xpon_set_omci_operational(struct xpon_device *xpon, bool operational);
 void xpon_set_active_rules(struct xpon_device *xpon, u32 count);
 struct bob_device *xpon_active_bob(struct xpon_device *xpon);

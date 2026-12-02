@@ -131,6 +131,8 @@ static void xpon_bob_event(void *priv, struct bob_device *bob, u32 events)
 	struct xpon_bob_path *path = priv;
 	struct xpon_device *xpon = path->xpon;
 
+	if (events & BOB_EVENT_LOS)
+		xpon_refresh_optical_signal(xpon);
 	if (events & (BOB_EVENT_LOS | BOB_EVENT_TX_FAULT | BOB_EVENT_ROGUE_ONU))
 		xpon_schedule_reconcile(xpon);
 	xpon_queue_event(xpon, XPON_EVENT_OPTICAL);
