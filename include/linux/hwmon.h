@@ -14,9 +14,13 @@
 
 #include <linux/bitops.h>
 #include <linux/cleanup.h>
+#include <linux/err.h>
+#include <linux/kconfig.h>
 
 struct device;
 struct attribute_group;
+struct fwnode_handle;
+struct notifier_block;
 
 enum hwmon_sensor_types {
 	hwmon_chip,
@@ -497,6 +501,96 @@ void hwmon_lock(struct device *dev);
 void hwmon_unlock(struct device *dev);
 
 DEFINE_GUARD(hwmon_lock, struct device *, hwmon_lock(_T), hwmon_unlock(_T))
+
+/**
+ * struct hwmon_event_data - payload for kernel-to-kernel hwmon event notifiers
+ * @hdev: hwmon class device reporting the event
+ * @type: sensor type
+ * @attr: sensor attribute enum value
+ * @channel: zero-based sensor channel index
+ */
+struct hwmon_event_data {
+	struct device *hdev;
+	enum hwmon_sensor_types type;
+	u32 attr;
+	int channel;
+};
+
+#if IS_REACHABLE(CONFIG_HWMON)
+struct device *hwmon_device_get_by_parent(struct device *parent);
+struct device *hwmon_device_get_by_fwnode(struct fwnode_handle *fwnode);
+struct device *hwmon_device_get_by_name(const char *name);
+void hwmon_device_put(struct device *hdev);
+
+bool hwmon_has_attr(struct device *hdev, enum hwmon_sensor_types type,
+		    u32 attr, int channel);
+int hwmon_channel_count(struct device *hdev, enum hwmon_sensor_types type);
+int hwmon_read(struct device *hdev, enum hwmon_sensor_types type,
+	       u32 attr, int channel, long *val);
+int hwmon_read_string(struct device *hdev, enum hwmon_sensor_types type,
+		      u32 attr, int channel, const char **str);
+
+int hwmon_register_notifier(struct device *hdev, struct notifier_block *nb);
+int hwmon_unregister_notifier(struct device *hdev, struct notifier_block *nb);
+#else
+static inline struct device *hwmon_device_get_by_parent(struct device *parent)
+{
+	return NULL;
+}
+
+static inline struct device *
+hwmon_device_get_by_fwnode(struct fwnode_handle *fwnode)
+{
+	return NULL;
+}
+
+static inline struct device *hwmon_device_get_by_name(const char *name)
+{
+	return NULL;
+}
+
+static inline void hwmon_device_put(struct device *hdev)
+{
+}
+
+static inline bool hwmon_has_attr(struct device *hdev,
+				  enum hwmon_sensor_types type,
+				  u32 attr, int channel)
+{
+	return false;
+}
+
+static inline int hwmon_channel_count(struct device *hdev,
+				      enum hwmon_sensor_types type)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int hwmon_read(struct device *hdev, enum hwmon_sensor_types type,
+			     u32 attr, int channel, long *val)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int hwmon_read_string(struct device *hdev,
+				    enum hwmon_sensor_types type,
+				    u32 attr, int channel, const char **str)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int hwmon_register_notifier(struct device *hdev,
+					  struct notifier_block *nb)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int hwmon_unregister_notifier(struct device *hdev,
+					    struct notifier_block *nb)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 /**
  * hwmon_is_bad_char - Is the char invalid in a hwmon name

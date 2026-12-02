@@ -20,8 +20,10 @@
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/pci.h>
 #include <linux/property.h>
+#include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/thermal.h>
@@ -38,6 +40,9 @@ struct hwmon_device {
 	struct device dev;
 	const struct hwmon_chip_info *chip;
 	struct mutex lock;
+	struct rw_semaphore k2k_rwsem;
+	bool unregistered;
+	struct atomic_notifier_head event_notifier;
 	struct list_head tzdata;
 	struct attribute_group group;
 	const struct attribute_group **groups;
@@ -318,6 +323,11 @@ static int hwmon_attr_base(enum hwmon_sensor_types type)
 	return 1;
 }
 
+static int hwmon_match_device(struct device *dev, const void *data)
+{
+	return dev->class == &hwmon_class;
+}
+
 #if IS_REACHABLE(CONFIG_I2C)
 
 /*
@@ -335,11 +345,6 @@ static int hwmon_attr_base(enum hwmon_sensor_types type)
  * device. This assumes that only a single hardware monitoring device is
  * attached to an i2c client device.
  */
-
-static int hwmon_match_device(struct device *dev, const void *data)
-{
-	return dev->class == &hwmon_class;
-}
 
 static ssize_t pec_show(struct device *dev, struct device_attribute *dummy,
 			char *buf)
@@ -797,6 +802,18 @@ int hwmon_notify_event(struct device *dev, enum hwmon_sensor_types type,
 	if (type == hwmon_temp)
 		hwmon_thermal_notify(dev, channel);
 
+	if (dev->class == &hwmon_class) {
+		struct hwmon_device *hwdev = to_hwmon_device(dev);
+		struct hwmon_event_data ev = {
+			.hdev = dev,
+			.type = type,
+			.attr = attr,
+			.channel = channel,
+		};
+
+		atomic_notifier_call_chain(&hwdev->event_notifier, attr, &ev);
+	}
+
 	return 0;
 }
 EXPORT_SYMBOL_GPL(hwmon_notify_event);
@@ -816,6 +833,232 @@ void hwmon_unlock(struct device *dev)
 	mutex_unlock(&hwdev->lock);
 }
 EXPORT_SYMBOL_GPL(hwmon_unlock);
+
+static int hwmon_match_fwnode(struct device *dev, const void *data)
+{
+	const struct fwnode_handle *fwnode = data;
+
+	if (dev_fwnode(dev) == fwnode)
+		return 1;
+	if (dev->parent && dev_fwnode(dev->parent) == fwnode)
+		return 1;
+	return 0;
+}
+
+static int hwmon_match_name(struct device *dev, const void *data)
+{
+	struct hwmon_device *hwdev = to_hwmon_device(dev);
+	const char *name = data;
+
+	return hwdev->name && !strcmp(hwdev->name, name);
+}
+
+static umode_t hwmon_k2k_attr_mode(struct hwmon_device *hwdev,
+				   enum hwmon_sensor_types type,
+				   u32 attr, int channel)
+{
+	const struct hwmon_chip_info *chip = hwdev->chip;
+	const struct hwmon_channel_info *info;
+	int i, c;
+
+	if (!chip || !chip->ops || !chip->info || channel < 0 || attr >= 32)
+		return 0;
+
+	for (i = 0; chip->info[i]; i++) {
+		info = chip->info[i];
+		if (info->type != type)
+			continue;
+
+		for (c = 0; info->config[c]; c++) {
+			if (c != channel)
+				continue;
+			if (!(info->config[c] & BIT(attr)))
+				return 0;
+			if (chip->ops->visible)
+				return chip->ops->visible;
+			if (chip->ops->is_visible)
+				return chip->ops->is_visible(dev_get_drvdata(&hwdev->dev),
+							     type, attr, channel);
+			return 0;
+		}
+		return 0;
+	}
+
+	return 0;
+}
+
+struct device *hwmon_device_get_by_parent(struct device *parent)
+{
+	if (!parent)
+		return NULL;
+
+	return device_find_child(parent, NULL, hwmon_match_device);
+}
+EXPORT_SYMBOL_GPL(hwmon_device_get_by_parent);
+
+struct device *hwmon_device_get_by_fwnode(struct fwnode_handle *fwnode)
+{
+	if (!fwnode)
+		return NULL;
+
+	return class_find_device(&hwmon_class, NULL, fwnode, hwmon_match_fwnode);
+}
+EXPORT_SYMBOL_GPL(hwmon_device_get_by_fwnode);
+
+struct device *hwmon_device_get_by_name(const char *name)
+{
+	if (!name || !*name)
+		return NULL;
+
+	return class_find_device(&hwmon_class, NULL, name, hwmon_match_name);
+}
+EXPORT_SYMBOL_GPL(hwmon_device_get_by_name);
+
+void hwmon_device_put(struct device *hdev)
+{
+	put_device(hdev);
+}
+EXPORT_SYMBOL_GPL(hwmon_device_put);
+
+bool hwmon_has_attr(struct device *hdev, enum hwmon_sensor_types type,
+		    u32 attr, int channel)
+{
+	struct hwmon_device *hwdev;
+	bool visible = false;
+
+	if (!hdev || hdev->class != &hwmon_class)
+		return false;
+
+	hwdev = to_hwmon_device(hdev);
+	down_read(&hwdev->k2k_rwsem);
+	if (!hwdev->unregistered)
+		visible = hwmon_k2k_attr_mode(hwdev, type, attr, channel) != 0;
+	up_read(&hwdev->k2k_rwsem);
+
+	return visible;
+}
+EXPORT_SYMBOL_GPL(hwmon_has_attr);
+
+int hwmon_channel_count(struct device *hdev, enum hwmon_sensor_types type)
+{
+	struct hwmon_device *hwdev;
+	int i, count = 0;
+
+	if (!hdev || hdev->class != &hwmon_class)
+		return -EINVAL;
+
+	hwdev = to_hwmon_device(hdev);
+	down_read(&hwdev->k2k_rwsem);
+	if (hwdev->unregistered) {
+		up_read(&hwdev->k2k_rwsem);
+		return -ENODEV;
+	}
+	if (!hwdev->chip || !hwdev->chip->info) {
+		up_read(&hwdev->k2k_rwsem);
+		return -EOPNOTSUPP;
+	}
+	for (i = 0; hwdev->chip->info[i]; i++) {
+		const struct hwmon_channel_info *info = hwdev->chip->info[i];
+
+		if (info->type != type)
+			continue;
+		while (info->config[count])
+			count++;
+		break;
+	}
+	up_read(&hwdev->k2k_rwsem);
+
+	return count;
+}
+EXPORT_SYMBOL_GPL(hwmon_channel_count);
+
+int hwmon_read(struct device *hdev, enum hwmon_sensor_types type,
+	       u32 attr, int channel, long *val)
+{
+	struct hwmon_device *hwdev;
+	umode_t mode;
+	int ret;
+
+	if (!hdev || hdev->class != &hwmon_class || !val)
+		return -EINVAL;
+
+	hwdev = to_hwmon_device(hdev);
+	down_read(&hwdev->k2k_rwsem);
+	if (hwdev->unregistered) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (!hwdev->chip || !hwdev->chip->ops || !hwdev->chip->ops->read) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	mode = hwmon_k2k_attr_mode(hwdev, type, attr, channel);
+	if (!(mode & 0444)) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	ret = hwdev->chip->ops->read(hdev, type, attr, channel, val);
+out:
+	up_read(&hwdev->k2k_rwsem);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(hwmon_read);
+
+int hwmon_read_string(struct device *hdev, enum hwmon_sensor_types type,
+		      u32 attr, int channel, const char **str)
+{
+	struct hwmon_device *hwdev;
+	umode_t mode;
+	int ret;
+
+	if (!hdev || hdev->class != &hwmon_class || !str)
+		return -EINVAL;
+
+	hwdev = to_hwmon_device(hdev);
+	down_read(&hwdev->k2k_rwsem);
+	if (hwdev->unregistered) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (!hwdev->chip || !hwdev->chip->ops || !hwdev->chip->ops->read_string) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	mode = hwmon_k2k_attr_mode(hwdev, type, attr, channel);
+	if (!(mode & 0444)) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	ret = hwdev->chip->ops->read_string(hdev, type, attr, channel, str);
+out:
+	up_read(&hwdev->k2k_rwsem);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(hwmon_read_string);
+
+int hwmon_register_notifier(struct device *hdev, struct notifier_block *nb)
+{
+	struct hwmon_device *hwdev;
+
+	if (!hdev || hdev->class != &hwmon_class || !nb)
+		return -EINVAL;
+
+	hwdev = to_hwmon_device(hdev);
+	return atomic_notifier_chain_register(&hwdev->event_notifier, nb);
+}
+EXPORT_SYMBOL_GPL(hwmon_register_notifier);
+
+int hwmon_unregister_notifier(struct device *hdev, struct notifier_block *nb)
+{
+	struct hwmon_device *hwdev;
+
+	if (!hdev || hdev->class != &hwmon_class || !nb)
+		return -EINVAL;
+
+	hwdev = to_hwmon_device(hdev);
+	return atomic_notifier_chain_unregister(&hwdev->event_notifier, nb);
+}
+EXPORT_SYMBOL_GPL(hwmon_unregister_notifier);
 
 static int hwmon_num_channel_attrs(const struct hwmon_channel_info *info)
 {
@@ -978,6 +1221,8 @@ __hwmon_device_register(struct device *dev, const char *name, void *drvdata,
 	hdev->of_node = tdev ? tdev->of_node : NULL;
 	hwdev->chip = chip;
 	mutex_init(&hwdev->lock);
+	init_rwsem(&hwdev->k2k_rwsem);
+	ATOMIC_INIT_NOTIFIER_HEAD(&hwdev->event_notifier);
 	dev_set_drvdata(hdev, drvdata);
 	dev_set_name(hdev, HWMON_ID_FORMAT, id);
 	err = device_register(hdev);
@@ -1125,9 +1370,14 @@ EXPORT_SYMBOL_GPL(hwmon_device_register);
  */
 void hwmon_device_unregister(struct device *dev)
 {
+	struct hwmon_device *hwdev;
 	int id;
 
 	if (likely(sscanf(dev_name(dev), HWMON_ID_FORMAT, &id) == 1)) {
+		hwdev = to_hwmon_device(dev);
+		down_write(&hwdev->k2k_rwsem);
+		hwdev->unregistered = true;
+		up_write(&hwdev->k2k_rwsem);
 		device_unregister(dev);
 		ida_free(&hwmon_ida, id);
 	} else
