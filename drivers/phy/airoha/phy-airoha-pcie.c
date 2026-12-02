@@ -1363,6 +1363,8 @@ static int airoha_en7523_probe(struct airoha_pcie_phy *pcie_phy, struct platform
 
 	np = of_parse_phandle(dev->of_node, "airoha,chip_scu", 0);
 	if (!np)
+		np = of_parse_phandle(dev->of_node, "airoha,chip-scu", 0);
+	if (!np)
 		return dev_err_probe(dev, -EINVAL, "cannot get scu schip node");
 
 	pcie_phy->chip_scu = syscon_node_to_regmap(np);
