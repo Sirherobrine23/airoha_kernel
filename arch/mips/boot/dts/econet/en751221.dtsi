@@ -547,46 +547,7 @@
 
 			tx-disable-gpios = <&pinctrl 16 GPIO_ACTIVE_HIGH>;
 
-			#phy-cells = <0>;
-
-			status = "disabled";
-		};
-
-		xpon: xmac@1fb60000 {
-			compatible = "econet,en751221-xpon";
-
-			reg = <0x1fb60000 0x10000>,
-			      <0x1fa2ff24 0x4>;
-			reg-names = "mac", "tx-off";
-
-			interrupts = <18>;
-			interrupt-names = "dying-gasp";
-
-			resets = <&scuclk EN751221_XPON_MAC_RST>;
-			reset-names = "mac";
-
-			phys = <&xpon_phy>;
-			phy-names = "xpon";
-
-			ethernet = <&gdm2_pon>;
-			airoha,scu = <&scuclk>;
-		};
-
-		xdsl: dsl@1f900000 {
-			compatible = "econet,en751221-xdsl";
-			reg = <0x1f900000 0x10000>,
-			      <0x1fb62000 0x200>;
-			reg-names = "dmt", "ptm";
-
-			interrupts = <19>;
-			interrupt-names = "dmt";
-
-			resets = <&scuclk EN751221_DMT_RST>,
-			         <&scuclk EN751221_PTM_MAC_RST>;
-			reset-names = "dmt", "ptm";
-
-			ethernet = <&gdm2_xdsl>;
-			airoha,scu = <&scuclk>;
+			#xpon-phy-cells = <0>;
 
 			status = "disabled";
 		};
@@ -597,23 +558,32 @@
 			reg = <0x1fb50000 0x2600>,
 			      <0x1fb54000 0x1000>,
 			      <0x1fb55000 0x1000>,
-			      <0x1fbf9000 0x1000>;
-			reg-names = "fe", "qdma0", "qdma1", "gdmp";
+			      <0x1fbf9000 0x1000>,
+			      <0x1fb60000 0x10000>,
+			      <0x1f900000 0x10000>;
+			reg-names = "fe", "qdma0", "qdma1", "gdmp",
+				    "xmac", "dmt";
 
 			memory-region = <&qdma0_buf>, <&qdma1_buf>;
 			memory-region-names = "qdma0-buf", "qdma1-buf";
 
-			interrupts = <21>, <22>;
-			interrupt-names = "qdma0", "qdma1";
+			interrupts = <21>, <22>, <18>, <19>;
+			interrupt-names = "lan0", "wan0", "gasp", "dmt";
+
+			airoha,scu = <&scuclk>;
 
 			resets = <&scuclk EN751221_FE_RST>,
 			         <&scuclk EN751221_FE_QDMA1_RST>,
 			         <&scuclk EN751221_FE_QDMA2_RST>,
 			         <&scuclk EN751221_GDMA_RST>,
 			         <&scuclk EN751221_FE_UNZIP_RST>,
-			         <&scuclk EN751221_GDMP_RST>;
+			         <&scuclk EN751221_GDMP_RST>,
+			         <&scuclk EN751221_XPON_MAC_RST>,
+			         <&scuclk EN751221_DMT_RST>,
+			         <&scuclk EN751221_PTM_MAC_RST>;
 			reset-names = "fe", "pdma", "qdma", /* rename to pdma, qdma */
-			              "gdma", "fe-unzip", "gdmp";
+			              "gdma", "fe-unzip", "gdmp",
+			              "xmac", "dmt", "ptm";
 
 			#address-cells = <1>;
 			#size-cells = <0>;
@@ -638,16 +608,18 @@
 				#address-cells = <1>;
 				#size-cells = <0>;
 
-				gdm2_pon: ethernet-port@0 {
-					compatible = "airoha,eth-pon";
+				xpon: ethernet-port@0 {
+					compatible = "airoha,eth-pon", "airoha,en751221-xpon";
 					reg = <0>;
-					airoha,xpon = <&xpon>;
 					phy-mode = "internal";
 					status = "disabled";
+
+					phys = <&xpon_phy>;
+					phy-names = "xpon";
 				};
 
-				gdm2_xdsl: ethernet-port@1 {
-					compatible = "airoha,eth-xdsl";
+				xdsl: ethernet-port@1 {
+					compatible = "airoha,eth-xdsl", "econet,en751221-xdsl";
 					reg = <1>;
 					phy-mode = "internal";
 					status = "disabled";

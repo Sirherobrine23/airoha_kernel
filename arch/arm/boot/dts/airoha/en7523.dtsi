@@ -874,30 +874,9 @@
 
 		tx-disable-gpios = <&pinctrl 16 GPIO_ACTIVE_HIGH>;
 
-		#phy-cells = <0>;
+		#xpon-phy-cells = <0>;
 
 		status = "disabled";
-	};
-
-	xpon: xmac@1fb60000 {
-		compatible = "airoha,en7523-xpon";
-
-		reg = <0x1fb60000 0x10000>;
-		reg-names = "mac";
-
-		interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>,
-		             <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "mac", "dying-gasp";
-
-		resets = <&scuclk EN7523_XPON_MAC_RST>;
-		reset-names = "mac";
-
-		phys = <&xpon_phy>;
-		phy-names = "xpon";
-
-		ethernet = <&gdm2_pon>;
-		airoha,scu = <&scuclk>;
-
 	};
 
 	pon_pcs: pcs@1fa08000 {
@@ -1019,19 +998,21 @@
 		reg = <0x1fb50000 0x2600>,
 		      <0x1fb54000 0x2000>,
 		      <0x1fb56000 0x2000>,
-		      <0x1fbf9000 0x1000>;
-		reg-names = "fe", "qdma0", "qdma1", "gdmp";
+		      <0x1fbf9000 0x1000>,
+		      <0x1fb60000 0x10000>;
+		reg-names = "fe", "qdma0", "qdma1", "gdmp", "xmac";
 
 		resets = <&scuclk EN7523_FE_RST>,
 		         <&scuclk EN7523_FE_PDMA_RST>,
 		         <&scuclk EN7523_FE_QDMA_RST>,
 		         <&scuclk EN7523_GDMP_RST>,
 		         <&scuclk EN7523_TDMA_RST>,
+		         <&scuclk EN7523_XPON_MAC_RST>,
 		         <&scuclk EN7523_DUAL_HSI0_MAC_RST>,
 		         <&scuclk EN7523_DUAL_HSI1_MAC_RST>,
 		         <&scuclk EN7523_HSI_MAC_RST>;
 		reset-names = "fe", "pdma", "qdma",
-		              "gdmp", "tdma",
+		              "gdmp", "tdma", "xmac",
 		              "hsi0-mac", "hsi1-mac", "hsi-mac";
 
 		interrupts = <GIC_SPI 37 IRQ_TYPE_LEVEL_HIGH>,
@@ -1043,16 +1024,19 @@
 		             <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>,
 		             <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
 		             <GIC_SPI 49 IRQ_TYPE_LEVEL_HIGH>,
-		             <GIC_SPI 64 IRQ_TYPE_LEVEL_HIGH>;
+		             <GIC_SPI 64 IRQ_TYPE_LEVEL_HIGH>,
+		             <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>,
+		             <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>;
 		interrupt-names = "lan0", "lan1", "lan2", "lan3",
 				  "wan0", "wan1", "wan2", "wan3",
-				  "fe-error", "pdma";
+				  "fe-error", "pdma", "gasp", "xmac";
 
 		memory-region = <&qdma0_buf>, <&qdma1_buf>;
 		memory-region-names = "qdma0-buf", "qdma1-buf";
 
 		airoha,npu = <&npu>;
 		airoha,wed = <&wed0>, <&wed1>;
+		airoha,scu = <&scuclk>;
 
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -1077,15 +1061,17 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 
-			gdm2_pon: ethernet-port@0 {
-				compatible = "airoha,eth-pon";
+			xpon: ethernet-port@0 {
+				compatible = "airoha,eth-pon", "airoha,en7523-xpon";
 				reg = <0>;
-				airoha,xpon = <&xpon>;
 				phy-mode = "internal";
 				status = "disabled";
+
+				phys = <&xpon_phy>;
+				phy-names = "xpon";
 			};
 
-			gdm2_eth: ethernet-port@1 {
+			gdm2: ethernet-port@1 {
 				compatible = "airoha,eth-port";
 				reg = <1>;
 				pcs-handle = <&pon_pcs>;

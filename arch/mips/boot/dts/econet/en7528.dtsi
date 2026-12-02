@@ -732,28 +732,9 @@
 
 			tx-disable-gpios = <&pinctrl 16 GPIO_ACTIVE_HIGH>;
 
-			#phy-cells = <0>;
+			#xpon-phy-cells = <0>;
 
 			status = "disabled";
-		};
-
-		xpon: xmac@1fb60000 {
-			compatible = "airoha,en7528-xpon";
-
-			reg = <0x1fb60000 0x10000>;
-			reg-names = "mac";
-
-			interrupts = <GIC_SHARED 26 IRQ_TYPE_LEVEL_HIGH>,
-			             <GIC_SHARED 18 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "mac", "dying-gasp";
-
-			resets = <&scuclk EN7528_XPON_MAC_RST>;
-			reset-names = "mac";
-			phys = <&xpon_phy>;
-			phy-names = "xpon";
-			ethernet = <&gdm2_pon>;
-			airoha,scu = <&scuclk>;
-
 		};
 
 		wed0: wed@1fa02000 {
@@ -794,28 +775,37 @@
 			reg = <0x1fb50000 0x2600>,
 			      <0x1fb54000 0x1000>,
 			      <0x1fb55000 0x1000>,
-			      <0x1fa40000 0x8000>;
-			reg-names = "fe", "qdma0", "qdma1", "gdmp";
+			      <0x1fa40000 0x8000>,
+			      <0x1fb60000 0x10000>;
+			reg-names = "fe", "qdma0", "qdma1",
+				    "gdmp", "xmac";
 
 			memory-region = <&qdma0_buf>, <&qdma1_buf>;
 			memory-region-names = "qdma0-buf", "qdma1-buf";
+			airoha,wed = <&wed0>, <&wed1>;
+			airoha,scu = <&scuclk>;
 
 			resets = <&scuclk EN7528_FE_RST>,
 			         <&scuclk EN7528_FE_QDMA1_RST>,
 			         <&scuclk EN7528_FE_QDMA2_RST>,
-			         <&scuclk EN7528_GDMP_RST>;
-			reset-names = "fe", "pdma", "qdma", "gdmp";
+			         <&scuclk EN7528_GDMP_RST>,
+			         <&scuclk EN7528_XPON_MAC_RST>;
+			reset-names = "fe", "pdma", "qdma", "gdmp",
+				      "xmac";
 
-			airoha,wed = <&wed0>, <&wed1>;
 			interrupts = <GIC_SHARED 21 IRQ_TYPE_LEVEL_HIGH>,  /* QDMA LAN0 */
-			             <GIC_SHARED 22 IRQ_TYPE_LEVEL_HIGH>,  /* QDMA WAN0 */
 			             <GIC_SHARED 39 IRQ_TYPE_LEVEL_HIGH>,  /* QDMA LAN1 */
 			             <GIC_SHARED 40 IRQ_TYPE_LEVEL_HIGH>,  /* QDMA LAN2 */
 			             <GIC_SHARED 41 IRQ_TYPE_LEVEL_HIGH>,  /* QDMA LAN3 */
+			             <GIC_SHARED 22 IRQ_TYPE_LEVEL_HIGH>,  /* QDMA WAN0 */
 			             <GIC_SHARED 42 IRQ_TYPE_LEVEL_HIGH>,  /* QDMA WAN1 */
 			             <GIC_SHARED 43 IRQ_TYPE_LEVEL_HIGH>,  /* QDMA WAN2 */
 			             <GIC_SHARED 44 IRQ_TYPE_LEVEL_HIGH>,  /* QDMA WAN3 */
-			             <GIC_SHARED 33 IRQ_TYPE_LEVEL_HIGH>;  /* Frame Error */
+			             <GIC_SHARED 33 IRQ_TYPE_LEVEL_HIGH>,  /* Frame Error */
+			             <GIC_SHARED 18 IRQ_TYPE_LEVEL_HIGH>;  /* Gasp */
+			interrupt-names = "lan0", "lan1", "lan2", "lan3",
+					  "wan0", "wan1", "wan2", "wan3",
+					  "fe-error", "gasp";
 
 			#address-cells = <1>;
 			#size-cells = <0>;
@@ -833,12 +823,14 @@
 				};
 			};
 
-			gdm2_pon: ethernet@2 {
-				compatible = "airoha,eth-pon", "airoha,eth-mac";
+			xpon: ethernet@2 {
+				compatible = "airoha,eth-mac", "airoha,en7528-xpon";
 				reg = <2>;
-				airoha,xpon = <&xpon>;
 				phy-mode = "internal";
 				status = "disabled";
+
+				phys = <&xpon_phy>;
+				phy-names = "xpon";
 			};
 		};
 

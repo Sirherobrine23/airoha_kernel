@@ -4,38 +4,49 @@
 $id: http://devicetree.org/schemas/net/airoha,en7580-xpon.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Airoha EN7580 XGS-PON MAC
+title: Airoha / EcoNet xPON MAC Controller
 
 maintainers:
-  - Matheus Sampaio Queiroga <srherobrine20@gmail.com>
+  - Airoha Linux Maintainers <linux-airoha@lists.infradead.org>
 
 description: |
-  The MIPS EN7580 contains a 10G PON MAC engine at offset 0x5000 in the
-  shared xPON region at 0x1fb60000. Its register layout, PLOAM format and
-  activation protocol differ from the older GPON engine at offset 0x4000.
-  The EN7580 WAN selector uses 0x0a for XGS-PON. This compatible describes
-  only EN7580; it is not a fallback for AN7581 or AN7583.
+  Airoha and EcoNet integrated xPON MAC (GPON, EPON, XG-PON, XGS-PON, XEPON,
+  and optional Time-of-Day PHC).
+
+  The xPON MAC node only describes its own hardware resources, its digital
+  xPON PHY (xpon-phys), its analog BoB optical front-ends (bobs), and the
+  physical subscriber Ethernet ports controlled by OLT commands (xpon-unis).
+  It does NOT reference the Ethernet netdev (gdm2_pon references this node
+  one-way via airoha,xpon) and does NOT fix ONU type in Devicetree (ONU type
+  is configured at runtime via net/xpon config).
 
 properties:
   compatible:
-    const: airoha,en7580-xpon
+    enum:
+      - econet,en751221-xpon
+      - airoha,en751627-xpon
+      - airoha,en7528-xpon
+      - airoha,en7580-xpon
+      - airoha,en7523-xpon
+      - airoha,an7552-xpon
+      - airoha,an7581-xpon
+      - airoha,an7583-xpon
 
   reg:
-    maxItems: 1
-    description: Shared xPON register region, including the entire 10G MAC.
-
-  reg-names:
-    const: mac
-
-  interrupts:
     minItems: 1
     maxItems: 2
 
+  reg-names:
+    minItems: 1
+    maxItems: 2
+
+  interrupts:
+    minItems: 1
+    maxItems: 3
+
   interrupt-names:
     minItems: 1
-    items:
-      - const: mac
-      - const: dying-gasp
+    maxItems: 3
 
   resets:
     maxItems: 1
@@ -45,65 +56,47 @@ properties:
 
   airoha,scu:
     $ref: /schemas/types.yaml#/definitions/phandle
-    description: System controller containing the WAN mode selector.
+    description: Phandle to the SoC SCU syscon node for WAN mux and dying gasp.
 
-  ethernet:
-    $ref: /schemas/types.yaml#/definitions/phandle
-    description: GDM2 Ethernet datapath associated with this MAC.
-
-  phys:
-    maxItems: 1
-    description: Digital PON PHY used for optical link operation.
-
-  phy-names:
-    const: xpon
-
-  sfp:
-    $ref: /schemas/types.yaml#/definitions/phandle
-    description: Pluggable optical module or cage.
-
-  optical-frontends:
+  xpon-phys:
     $ref: /schemas/types.yaml#/definitions/phandle-array
     maxItems: 1
+    description: Phandle to the digital xPON PHY provider.
 
-  optical-frontend-names:
-    items:
-      - const: pon
+  bobs:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description: |
+      Phandles to one or more BOSA-on-Board (BoB) optical front-ends attached
+      to this xPON MAC.
+
+  xpon-unis:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description: |
+      Ordered phandles to physical subscriber Ethernet UNI ports (DSA or MAC
+      port nodes) controlled by OLT OMCI/OAM administrative state commands.
 
 required:
   - compatible
   - reg
-  - reg-names
-  - resets
-  - reset-names
-  - airoha,scu
-  - ethernet
-
-dependencies:
-  interrupts: [interrupt-names]
-  interrupt-names: [interrupts]
-  phys: [phy-names]
-  phy-names: [phys]
-  optical-frontends: [optical-frontend-names]
-  optical-frontend-names: [optical-frontends]
 
 additionalProperties: false
 
 examples:
   - |
-    #include <dt-bindings/interrupt-controller/mips-gic.h>
-    #include <dt-bindings/reset/econet,en7580-scu.h>
-
-    xmac@1fb60000 {
-        compatible = "airoha,en7580-xpon";
-        reg = <0x1fb60000 0x10000>;
-        reg-names = "mac";
-        interrupts = <GIC_SHARED 26 IRQ_TYPE_LEVEL_HIGH>,
-                     <GIC_SHARED 18 IRQ_TYPE_LEVEL_HIGH>;
-        interrupt-names = "mac", "dying-gasp";
-        resets = <&scuclk EN7580_XPON_MAC_RST>;
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    xpon: xmac@1fb60000 {
+        compatible = "airoha,an7581-xpon";
+        reg = <0x0 0x1fb60000 0x0 0x10000>,
+              <0x0 0x1fbe2300 0x0 0xd4>;
+        reg-names = "mac", "tod";
+        interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>,
+                     <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>,
+                     <GIC_SPI 78 IRQ_TYPE_LEVEL_HIGH>;
+        interrupt-names = "mac", "dying-gasp", "tod";
+        resets = <&scuclk 24>;
         reset-names = "mac";
+        xpon-phys = <&xpon_phy>;
+        bobs = <&bosa0>;
+        xpon-unis = <&gsw_port0>, <&gsw_port1>, <&gsw_port2>, <&gsw_port3>;
         airoha,scu = <&scuclk>;
-        ethernet = <&gdm2>;
     };
-...
