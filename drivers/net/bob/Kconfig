@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+menu "BOSA-on-Board (BoB) optical frontend support"
+
+config BOB
+	tristate "BOSA-on-Board (BoB) core subsystem"
+	help
+	  Generic provider/consumer framework for soldered BOSA-on-Board (BoB)
+	  optical frontends such as burst-mode laser-diode drivers, limiting
+	  amplifiers and APD controllers used by PON devices.
+
+	  The core provides normalized telemetry, asynchronous attach/ready
+	  lifecycle notifications, mode/rate matching, SFF-8472 I2C helpers,
+	  unified calibration loading and hwmon integration.
+
+if BOB
+
+config BOB_HWMON
+	bool "Expose BoB optical telemetry through hwmon"
+	depends on HWMON
+	default y
+	help
+	  Export normalized temperature, supply voltage, laser bias current
+	  and Tx/Rx optical power measurements through hwmon. Consumers in the
+	  kernel can also query the exported sensors via hwmon K2K helpers.
+
+config BOB_SFF8472
+	tristate
+	depends on I2C
+	help
+	  Shared SFF-8472 I2C paged transport and DDMI/status decoder for BoB
+	  drivers (such as Semtech GN25L9x/GN28L9x and UX3320).
+
+config BOB_CALIB
+	tristate
+	select FW_LOADER
+	help
+	  Shared NVMEM and firmware calibration loader for BoB drivers.
+
+source "drivers/net/bob/airoha/Kconfig"
+source "drivers/net/bob/semtech/Kconfig"
+source "drivers/net/bob/ux/Kconfig"
+
+endif # BOB
+
+endmenu

@@ -403,13 +403,18 @@ static void en7570_op_diag(struct airoha_lddla *lddla, struct seq_file *s)
 	seq_printf(s, "rssi factor: %d (x1000)\n", priv->rssi_factor);
 }
 
+static const struct bob_mode en7570_modes[] = {
+	{ .protocol = BOB_PROTO_GPON, .rx_rate_mbps = 2488, .tx_rate_mbps = 1244, .flags = BOB_MODE_F_BURST_TX },
+	{ .protocol = BOB_PROTO_EPON, .rx_rate_mbps = 1250, .tx_rate_mbps = 1250, .flags = BOB_MODE_F_BURST_TX },
+};
+
 static const struct airoha_lddla_ops en7570_ops = {
 	.name = "en7570",
 	.part_number = "EN7570-LDDLA",
 	.serial = "EN7570SN00000001",
 	.date_code = "260608",
-	.protocols = OPTICAL_FRONTEND_PROTO_EPON |
-		     OPTICAL_FRONTEND_PROTO_GPON,
+	.modes = en7570_modes,
+	.num_modes = ARRAY_SIZE(en7570_modes),
 	.thresholds = &airoha_lddla_default_thresholds,
 	.bob_size_min = AIROHA_LDDLA_BOB_MIN_SIZE,
 	.bob_size_max = AIROHA_LDDLA_BOB_MAX_SIZE,

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config BOB_UX_UX3320
+	tristate "Xiamen UX UX3320B1 BoB driver"
+	depends on BOB && I2C
+	select FW_LOADER
+	select BOB_SFF8472
+	select BOB_CALIB
+	help
+	  Support the Xiamen UX UX3320B1 laser driver / limiting amplifier
+	  as a BOSA-on-Board (BoB) provider.

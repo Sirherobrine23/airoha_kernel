@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config BOB_SEMTECH_GN25L9X
+	tristate "Semtech GN25L9x/GN28L9x xPON BoB driver"
+	depends on BOB && I2C
+	select FW_LOADER
+	select REGMAP_I2C
+	select BOB_SFF8472
+	select BOB_CALIB
+	help
+	  Support the Semtech GN25L95/GN25L98 2.5 Gbit/s and GN28L96/GN28L98
+	  10 Gbit/s burst-mode BOSA-on-Board laser drivers and limiting
+	  post amplifiers.

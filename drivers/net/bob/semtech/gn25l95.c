@@ -15,6 +15,7 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/bob.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
@@ -26,7 +27,6 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
-#include <linux/optical_frontend.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
@@ -151,7 +151,7 @@ enum gn25l9x_variant {
 };
 
 struct gn25l95_chip_data {
-	struct optical_frontend_desc frontend;
+	struct bob_desc bob;
 	u8 default_i2c_addr;
 	const char *default_fw_name;
 	enum gn25l9x_variant variant;
@@ -161,7 +161,7 @@ struct gn25l95_priv {
 	struct device *dev;
 	struct i2c_client *client;
 	const struct gn25l95_chip_data *data;
-	struct optical_frontend *frontend;
+	struct bob_device *bob;
 	struct regmap *regmap;
 	struct mutex lock; /* serializes register access and calibration */
 	struct delayed_work tick_work;
@@ -190,14 +190,14 @@ static const struct regmap_config gn25l95_regmap_config = {
 	.cache_type = REGCACHE_NONE,
 };
 
-static const struct optical_frontend_thresholds gn25l95_thresholds = {
-	.valid = OPTICAL_FRONTEND_THRESHOLD_F_TEMPERATURE |
-		 OPTICAL_FRONTEND_THRESHOLD_F_VOLTAGE |
-		 OPTICAL_FRONTEND_THRESHOLD_F_BIAS |
-		 OPTICAL_FRONTEND_THRESHOLD_F_TX_POWER |
-		 OPTICAL_FRONTEND_THRESHOLD_F_RX_POWER,
-	.temperature_low_mc = -5000,
-	.temperature_high_mc = 85000,
+static const struct bob_thresholds gn25l95_thresholds = {
+	.valid = BOB_TELEM_F_TEMP |
+		 BOB_TELEM_F_VOLTAGE |
+		 BOB_TELEM_F_BIAS |
+		 BOB_TELEM_F_TX_POWER |
+		 BOB_TELEM_F_RX_POWER,
+	.temp_low_mc = -5000,
+	.temp_high_mc = 85000,
 	.voltage_low_uv = 2900000,
 	.voltage_high_uv = 3700000,
 	.bias_low_ua = 1000,
@@ -208,8 +208,24 @@ static const struct optical_frontend_thresholds gn25l95_thresholds = {
 	.rx_power_high_nw = 251100,
 };
 
+static const struct bob_mode gn25l9x_modes[] = {
+	{ .protocol = BOB_PROTO_GPON, .rx_rate_mbps = 2488, .tx_rate_mbps = 1244, .flags = BOB_MODE_F_BURST_TX },
+	{ .protocol = BOB_PROTO_EPON, .rx_rate_mbps = 1250, .tx_rate_mbps = 1250, .flags = BOB_MODE_F_BURST_TX },
+};
+
+static const struct bob_mode gn28l96_modes[] = {
+	{ .protocol = BOB_PROTO_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 10312, .flags = BOB_MODE_F_BURST_TX },
+	{ .protocol = BOB_PROTO_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 1250, .flags = BOB_MODE_F_BURST_TX },
+	{ .protocol = BOB_PROTO_XGPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 2488, .flags = BOB_MODE_F_BURST_TX },
+	{ .protocol = BOB_PROTO_XGSPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 9953, .flags = BOB_MODE_F_BURST_TX },
+};
+
+static const struct bob_mode gn28l98_modes[] = {
+	{ .protocol = BOB_PROTO_XGSPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 9953, .flags = BOB_MODE_F_BURST_TX },
+};
+
 static const struct gn25l95_chip_data gn25l95_data = {
-	.frontend = {
+	.bob = {
 		.name = "gn25l95",
 		.type = "lddla",
 		.vendor_name = "Semtech",
@@ -217,20 +233,15 @@ static const struct gn25l95_chip_data gn25l95_data = {
 		.part_number = "GN25L95",
 		.serial = "UNKNOWN",
 		.date_code = "000000",
-		.capabilities = OPTICAL_FRONTEND_CAP_TEMPERATURE |
-				OPTICAL_FRONTEND_CAP_VOLTAGE |
-				OPTICAL_FRONTEND_CAP_BIAS |
-				OPTICAL_FRONTEND_CAP_TX_POWER |
-				OPTICAL_FRONTEND_CAP_RX_POWER |
-				OPTICAL_FRONTEND_CAP_ALARMS |
-				OPTICAL_FRONTEND_CAP_TX_REARM |
-				OPTICAL_FRONTEND_CAP_TX_DISABLE |
-				OPTICAL_FRONTEND_CAP_TX_FAULT |
-				OPTICAL_FRONTEND_CAP_RX_LOS |
-				OPTICAL_FRONTEND_CAP_BURST_TX |
-				OPTICAL_FRONTEND_CAP_APD,
-		.protocols = OPTICAL_FRONTEND_PROTO_EPON |
-			     OPTICAL_FRONTEND_PROTO_GPON,
+		.flags = BOB_DESC_F_REGISTER_HWMON,
+		.capabilities = BOB_CAP_TEMP | BOB_CAP_VOLTAGE | BOB_CAP_BIAS |
+				BOB_CAP_TX_POWER | BOB_CAP_RX_POWER |
+				BOB_CAP_ALARMS | BOB_CAP_TX_REARM |
+				BOB_CAP_TX_DISABLE | BOB_CAP_TX_FAULT |
+				BOB_CAP_RX_LOS | BOB_CAP_ROGUE_ONU |
+				BOB_CAP_APD,
+		.modes = gn25l9x_modes,
+		.num_modes = ARRAY_SIZE(gn25l9x_modes),
 		.thresholds = &gn25l95_thresholds,
 		.telemetry_cache_ms = 100,
 	},
@@ -240,7 +251,7 @@ static const struct gn25l95_chip_data gn25l95_data = {
 };
 
 static const struct gn25l95_chip_data gn25l98_data = {
-	.frontend = {
+	.bob = {
 		.name = "gn25l98",
 		.type = "lddla",
 		.vendor_name = "Semtech",
@@ -248,20 +259,15 @@ static const struct gn25l95_chip_data gn25l98_data = {
 		.part_number = "GN25L98",
 		.serial = "UNKNOWN",
 		.date_code = "000000",
-		.capabilities = OPTICAL_FRONTEND_CAP_TEMPERATURE |
-				OPTICAL_FRONTEND_CAP_VOLTAGE |
-				OPTICAL_FRONTEND_CAP_BIAS |
-				OPTICAL_FRONTEND_CAP_TX_POWER |
-				OPTICAL_FRONTEND_CAP_RX_POWER |
-				OPTICAL_FRONTEND_CAP_ALARMS |
-				OPTICAL_FRONTEND_CAP_TX_REARM |
-				OPTICAL_FRONTEND_CAP_TX_DISABLE |
-				OPTICAL_FRONTEND_CAP_TX_FAULT |
-				OPTICAL_FRONTEND_CAP_RX_LOS |
-				OPTICAL_FRONTEND_CAP_BURST_TX |
-				OPTICAL_FRONTEND_CAP_APD,
-		.protocols = OPTICAL_FRONTEND_PROTO_EPON |
-			     OPTICAL_FRONTEND_PROTO_GPON,
+		.flags = BOB_DESC_F_REGISTER_HWMON,
+		.capabilities = BOB_CAP_TEMP | BOB_CAP_VOLTAGE | BOB_CAP_BIAS |
+				BOB_CAP_TX_POWER | BOB_CAP_RX_POWER |
+				BOB_CAP_ALARMS | BOB_CAP_TX_REARM |
+				BOB_CAP_TX_DISABLE | BOB_CAP_TX_FAULT |
+				BOB_CAP_RX_LOS | BOB_CAP_ROGUE_ONU |
+				BOB_CAP_APD,
+		.modes = gn25l9x_modes,
+		.num_modes = ARRAY_SIZE(gn25l9x_modes),
 		.thresholds = &gn25l95_thresholds,
 		.telemetry_cache_ms = 100,
 	},
@@ -271,7 +277,7 @@ static const struct gn25l95_chip_data gn25l98_data = {
 };
 
 static const struct gn25l95_chip_data gn28l96_data = {
-	.frontend = {
+	.bob = {
 		.name = "gn28l96",
 		.type = "lddla",
 		.vendor_name = "Semtech",
@@ -279,21 +285,15 @@ static const struct gn25l95_chip_data gn28l96_data = {
 		.part_number = "GN28L96",
 		.serial = "UNKNOWN",
 		.date_code = "000000",
-		.capabilities = OPTICAL_FRONTEND_CAP_TEMPERATURE |
-				OPTICAL_FRONTEND_CAP_VOLTAGE |
-				OPTICAL_FRONTEND_CAP_BIAS |
-				OPTICAL_FRONTEND_CAP_TX_POWER |
-				OPTICAL_FRONTEND_CAP_RX_POWER |
-				OPTICAL_FRONTEND_CAP_ALARMS |
-				OPTICAL_FRONTEND_CAP_TX_REARM |
-				OPTICAL_FRONTEND_CAP_TX_DISABLE |
-				OPTICAL_FRONTEND_CAP_TX_FAULT |
-				OPTICAL_FRONTEND_CAP_RX_LOS |
-				OPTICAL_FRONTEND_CAP_BURST_TX |
-				OPTICAL_FRONTEND_CAP_APD,
-		.protocols = OPTICAL_FRONTEND_PROTO_XEPON |
-			     OPTICAL_FRONTEND_PROTO_XGPON |
-			     OPTICAL_FRONTEND_PROTO_XGSPON,
+		.flags = BOB_DESC_F_REGISTER_HWMON,
+		.capabilities = BOB_CAP_TEMP | BOB_CAP_VOLTAGE | BOB_CAP_BIAS |
+				BOB_CAP_TX_POWER | BOB_CAP_RX_POWER |
+				BOB_CAP_ALARMS | BOB_CAP_TX_REARM |
+				BOB_CAP_TX_DISABLE | BOB_CAP_TX_FAULT |
+				BOB_CAP_RX_LOS | BOB_CAP_ROGUE_ONU |
+				BOB_CAP_APD,
+		.modes = gn28l96_modes,
+		.num_modes = ARRAY_SIZE(gn28l96_modes),
 		.telemetry_cache_ms = 100,
 	},
 	.default_i2c_addr = GN25L95_I2C_A2_ADDR,
@@ -302,7 +302,7 @@ static const struct gn25l95_chip_data gn28l96_data = {
 };
 
 static const struct gn25l95_chip_data gn28l98_data = {
-	.frontend = {
+	.bob = {
 		.name = "gn28l98",
 		.type = "lddla",
 		.vendor_name = "Semtech",
@@ -310,17 +310,14 @@ static const struct gn25l95_chip_data gn28l98_data = {
 		.part_number = "GN28L98",
 		.serial = "UNKNOWN",
 		.date_code = "000000",
-		.capabilities = OPTICAL_FRONTEND_CAP_TEMPERATURE |
-				OPTICAL_FRONTEND_CAP_VOLTAGE |
-				OPTICAL_FRONTEND_CAP_BIAS |
-				OPTICAL_FRONTEND_CAP_TX_POWER |
-				OPTICAL_FRONTEND_CAP_RX_POWER |
-				OPTICAL_FRONTEND_CAP_ALARMS |
-				OPTICAL_FRONTEND_CAP_TX_FAULT |
-				OPTICAL_FRONTEND_CAP_RX_LOS |
-				OPTICAL_FRONTEND_CAP_BURST_TX |
-				OPTICAL_FRONTEND_CAP_APD,
-		.protocols = OPTICAL_FRONTEND_PROTO_XGSPON,
+		.flags = BOB_DESC_F_REGISTER_HWMON,
+		.capabilities = BOB_CAP_TEMP | BOB_CAP_VOLTAGE | BOB_CAP_BIAS |
+				BOB_CAP_TX_POWER | BOB_CAP_RX_POWER |
+				BOB_CAP_ALARMS | BOB_CAP_TX_FAULT |
+				BOB_CAP_RX_LOS | BOB_CAP_ROGUE_ONU |
+				BOB_CAP_APD,
+		.modes = gn28l98_modes,
+		.num_modes = ARRAY_SIZE(gn28l98_modes),
 		.telemetry_cache_ms = 100,
 	},
 	.default_i2c_addr = GN25L95_I2C_A2_ADDR,
@@ -1646,25 +1643,25 @@ static void gn25l95_decode_alarms(struct gn25l95_priv *priv, u8 alarm1,
 	u32 alarm = 0;
 
 	if (alarm1 & GN25L95_ALARM_TEMP_HIGH)
-		alarm |= OPTICAL_FRONTEND_ALARM_HIGH_TEMP;
+		alarm |= BOB_ALARM_TEMP_HIGH;
 	if (alarm1 & GN25L95_ALARM_TEMP_LOW)
-		alarm |= OPTICAL_FRONTEND_ALARM_LOW_TEMP;
+		alarm |= BOB_ALARM_TEMP_LOW;
 	if (alarm1 & GN25L95_ALARM_VCC_HIGH)
-		alarm |= OPTICAL_FRONTEND_ALARM_HIGH_VOLTAGE;
+		alarm |= BOB_ALARM_VOLTAGE_HIGH;
 	if (alarm1 & GN25L95_ALARM_VCC_LOW)
-		alarm |= OPTICAL_FRONTEND_ALARM_LOW_VOLTAGE;
+		alarm |= BOB_ALARM_VOLTAGE_LOW;
 	if (alarm1 & GN25L95_ALARM_TX_BIAS_HIGH)
-		alarm |= OPTICAL_FRONTEND_ALARM_TX_HIGH_BIAS;
+		alarm |= BOB_ALARM_TX_BIAS_HIGH;
 	if (alarm1 & GN25L95_ALARM_TX_BIAS_LOW)
-		alarm |= OPTICAL_FRONTEND_ALARM_TX_LOW_BIAS;
+		alarm |= BOB_ALARM_TX_BIAS_LOW;
 	if (alarm1 & GN25L95_ALARM_TX_POWER_HIGH)
-		alarm |= OPTICAL_FRONTEND_ALARM_TX_HIGH_POWER;
+		alarm |= BOB_ALARM_TX_POWER_HIGH;
 	if (alarm1 & GN25L95_ALARM_TX_POWER_LOW)
-		alarm |= OPTICAL_FRONTEND_ALARM_TX_LOW_POWER;
+		alarm |= BOB_ALARM_TX_POWER_LOW;
 	if (alarm2 & GN25L95_ALARM_RX_POWER_HIGH)
-		alarm |= OPTICAL_FRONTEND_ALARM_RX_HIGH_POWER;
+		alarm |= BOB_ALARM_RX_POWER_HIGH;
 	if (alarm2 & GN25L95_ALARM_RX_POWER_LOW)
-		alarm |= OPTICAL_FRONTEND_ALARM_RX_LOW_POWER;
+		alarm |= BOB_ALARM_RX_POWER_LOW;
 
 	priv->alarm = alarm;
 }
@@ -1701,30 +1698,28 @@ static int gn25l95_refresh_all(struct gn25l95_priv *priv)
 	return 0;
 }
 
-static int
-gn25l95_frontend_get_telemetry(
-	struct optical_frontend *frontend,
-	struct optical_frontend_telemetry *telemetry)
+static int gn25l95_bob_get_telemetry(struct bob_device *bob,
+				     struct bob_telemetry *telemetry)
 {
-	struct gn25l95_priv *priv = optical_frontend_get_drvdata(frontend);
+	struct gn25l95_priv *priv = bob_get_drvdata(bob);
 	int ret;
 
 	mutex_lock(&priv->lock);
 	ret = gn25l95_refresh_all(priv);
 	if (!ret) {
-		telemetry->temperature_mc =
+		telemetry->temp_mc =
 			(s16)priv->ddmi_temperature * 1000 / 256;
 		telemetry->voltage_uv = priv->ddmi_voltage * 100U;
 		telemetry->bias_ua = priv->ddmi_current * 2U;
 		telemetry->tx_power_nw = priv->ddmi_tx_power * 100U;
 		telemetry->rx_power_nw = priv->ddmi_rx_power * 100U;
 		telemetry->alarms = priv->alarm;
-		telemetry->valid = OPTICAL_FRONTEND_TELEMETRY_F_TEMPERATURE |
-				   OPTICAL_FRONTEND_TELEMETRY_F_VOLTAGE |
-				   OPTICAL_FRONTEND_TELEMETRY_F_BIAS |
-				   OPTICAL_FRONTEND_TELEMETRY_F_TX_POWER |
-				   OPTICAL_FRONTEND_TELEMETRY_F_RX_POWER |
-				   OPTICAL_FRONTEND_TELEMETRY_F_ALARMS;
+		telemetry->valid = BOB_TELEM_F_TEMP |
+				   BOB_TELEM_F_VOLTAGE |
+				   BOB_TELEM_F_BIAS |
+				   BOB_TELEM_F_TX_POWER |
+				   BOB_TELEM_F_RX_POWER |
+				   BOB_TELEM_F_ALARMS;
 	}
 	mutex_unlock(&priv->lock);
 
@@ -1744,11 +1739,10 @@ static unsigned int gn25l95_normalize_status(struct gn25l95_priv *priv,
 	return status;
 }
 
-static int
-gn25l95_frontend_get_state(struct optical_frontend *frontend,
-			     struct optical_frontend_state *state)
+static int gn25l95_bob_get_state(struct bob_device *bob,
+				 struct bob_state *state)
 {
-	struct gn25l95_priv *priv = optical_frontend_get_drvdata(frontend);
+	struct gn25l95_priv *priv = bob_get_drvdata(bob);
 	unsigned int status;
 	int ret;
 
@@ -1762,15 +1756,19 @@ gn25l95_frontend_get_state(struct optical_frontend *frontend,
 
 	state->present = true;
 	state->ready = !(status & GN25L95_STATUS_DATA_READY_BAR);
+	state->calibrated = priv->calibrated || priv->eeprom_present;
 	state->rx_los = !!(status & GN25L95_STATUS_RX_LOS);
 	state->tx_fault = !!(status & GN25L95_STATUS_TX_FAULT);
+	state->rogue_onu = !!(status & GN25L95_STATUS_ROGUE_ONU);
 	state->tx_enabled = !(status & (GN25L95_STATUS_TX_DISABLE |
 				       GN25L95_STATUS_SOFT_TX_DISABLE));
-	state->valid = OPTICAL_FRONTEND_STATE_F_PRESENT |
-		       OPTICAL_FRONTEND_STATE_F_READY |
-		       OPTICAL_FRONTEND_STATE_F_RX_LOS |
-		       OPTICAL_FRONTEND_STATE_F_TX_FAULT |
-		       OPTICAL_FRONTEND_STATE_F_TX_ENABLED;
+	state->valid = BOB_STATE_F_PRESENT |
+		       BOB_STATE_F_READY |
+		       BOB_STATE_F_CALIBRATED |
+		       BOB_STATE_F_RX_LOS |
+		       BOB_STATE_F_TX_FAULT |
+		       BOB_STATE_F_ROGUE_ONU |
+		       BOB_STATE_F_TX_ENABLED;
 
 	return 0;
 }
@@ -1811,9 +1809,9 @@ static int gn25l95_tx_rearm_locked(struct gn25l95_priv *priv)
 	return 0;
 }
 
-static int gn25l95_frontend_tx_rearm(struct optical_frontend *frontend)
+static int gn25l95_bob_tx_rearm(struct bob_device *bob)
 {
-	struct gn25l95_priv *priv = optical_frontend_get_drvdata(frontend);
+	struct gn25l95_priv *priv = bob_get_drvdata(bob);
 	int ret;
 
 	mutex_lock(&priv->lock);
@@ -1846,10 +1844,9 @@ static int gn25l98_tx_enable_locked(struct gn25l95_priv *priv, bool enable)
 	return ret;
 }
 
-static int gn25l95_frontend_tx_enable(struct optical_frontend *frontend, bool enable)
+static int gn25l95_bob_tx_enable(struct bob_device *bob, bool enable)
 {
-	struct gn25l95_priv *priv =
-		optical_frontend_get_drvdata(frontend);
+	struct gn25l95_priv *priv = bob_get_drvdata(bob);
 	int ret = 0;
 
 	mutex_lock(&priv->lock);
@@ -1874,17 +1871,17 @@ static int gn25l95_frontend_tx_enable(struct optical_frontend *frontend, bool en
 	return ret;
 }
 
-static const struct optical_frontend_ops gn25l95_frontend_ops = {
-	.get_telemetry = gn25l95_frontend_get_telemetry,
-	.get_state = gn25l95_frontend_get_state,
-	.tx_enable = gn25l95_frontend_tx_enable,
-	.tx_rearm = gn25l95_frontend_tx_rearm,
+static const struct bob_ops gn25l95_bob_ops = {
+	.get_telemetry = gn25l95_bob_get_telemetry,
+	.get_state = gn25l95_bob_get_state,
+	.tx_enable = gn25l95_bob_tx_enable,
+	.tx_rearm = gn25l95_bob_tx_rearm,
 };
 
 /* GN28L98 vendor calibration/control registers still need documentation. */
-static const struct optical_frontend_ops gn28l98_frontend_ops = {
-	.get_telemetry = gn25l95_frontend_get_telemetry,
-	.get_state = gn25l95_frontend_get_state,
+static const struct bob_ops gn28l98_bob_ops = {
+	.get_telemetry = gn25l95_bob_get_telemetry,
+	.get_state = gn25l95_bob_get_state,
 };
 
 static int gn25l95_diag_show(struct seq_file *s, void *unused)
@@ -1898,7 +1895,7 @@ static int gn25l95_diag_show(struct seq_file *s, void *unused)
 	if (priv->native_a0)
 		gn25l95_read_a0(priv, 0, &a0_id, 1);
 
-	seq_printf(s, "chip:        %s\n", priv->data->frontend.part_number);
+	seq_printf(s, "chip:        %s\n", priv->data->bob.part_number);
 	if (priv->data->variant == GN28L9X_VARIANT_96)
 		seq_printf(s, "revision:    %.2s\n", priv->revision);
 	seq_printf(s, "native A0:   %s\n", priv->native_a0 ? "yes" : "no");
@@ -1945,7 +1942,7 @@ static ssize_t gn25l95_tx_rearm_write(struct file *file,
 	if (!rearm)
 		return -EINVAL;
 
-	ret = optical_frontend_tx_rearm(priv->frontend);
+	ret = bob_tx_rearm(priv->bob);
 	return ret ? ret : count;
 }
 
@@ -1961,7 +1958,7 @@ static void gn25l95_debugfs_init(struct gn25l95_priv *priv)
 	priv->debugfs = debugfs_create_dir(dev_name(priv->dev), NULL);
 	debugfs_create_file("diag", 0444, priv->debugfs, priv,
 			    &gn25l95_diag_fops);
-	if (priv->data->frontend.capabilities & OPTICAL_FRONTEND_CAP_TX_REARM)
+	if (priv->data->bob.capabilities & BOB_CAP_TX_REARM)
 		debugfs_create_file("tx_rearm", 0200, priv->debugfs, priv,
 				    &gn25l95_tx_rearm_fops);
 }
@@ -1992,7 +1989,7 @@ static void gn25l95_tick_work(struct work_struct *work)
 	mutex_lock(&priv->lock);
 	if (!gn25l95_refresh_all(priv)) {
 		mutex_unlock(&priv->lock);
-		optical_frontend_invalidate_telemetry(priv->frontend);
+		bob_invalidate_telemetry(priv->bob);
 	} else {
 		mutex_unlock(&priv->lock);
 	}
@@ -2022,7 +2019,7 @@ static int gn25l95_probe(struct i2c_client *client)
 	priv->data = i2c_get_match_data(client);
 	if (!priv->data)
 		priv->data = &gn25l95_data;
-	part_number = priv->data->frontend.part_number;
+	part_number = priv->data->bob.part_number;
 	mutex_init(&priv->lock);
 	INIT_DELAYED_WORK(&priv->tick_work, gn25l95_tick_work);
 	i2c_set_clientdata(client, priv);
@@ -2126,17 +2123,13 @@ register_frontend:
 			return dev_err_probe(dev, ret, "failed to read DDMI data\n");
 	}
 
-	priv->frontend = devm_optical_frontend_register(
-		dev, &priv->data->frontend,
+	priv->bob = devm_bob_register(
+		dev, &priv->data->bob,
 		priv->data->variant == GN28L9X_VARIANT_98 ?
-		&gn28l98_frontend_ops : &gn25l95_frontend_ops, priv);
-	if (IS_ERR(priv->frontend))
-		return dev_err_probe(dev, PTR_ERR(priv->frontend),
-				     "failed to register optical frontend\n");
-
-	ret = devm_optical_frontend_hwmon_register(priv->frontend);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to register hwmon\n");
+		&gn28l98_bob_ops : &gn25l95_bob_ops, priv);
+	if (IS_ERR(priv->bob))
+		return dev_err_probe(dev, PTR_ERR(priv->bob),
+				     "failed to register BoB device\n");
 
 
 	gn25l95_debugfs_init(priv);

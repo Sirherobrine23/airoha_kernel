@@ -439,13 +439,18 @@ static void en7571_op_diag(struct airoha_lddla *lddla, struct seq_file *s)
 		   tgen, dummy, safe);
 }
 
+static const struct bob_mode en7571_modes[] = {
+	{ .protocol = BOB_PROTO_GPON, .rx_rate_mbps = 2488, .tx_rate_mbps = 1244, .flags = BOB_MODE_F_BURST_TX },
+	{ .protocol = BOB_PROTO_EPON, .rx_rate_mbps = 1250, .tx_rate_mbps = 1250, .flags = BOB_MODE_F_BURST_TX },
+};
+
 static const struct airoha_lddla_ops en7571_ops = {
 	.name = "en7571",
 	.part_number = "EN7571-LDDLA",
 	.serial = "EN7571SN00000001",
 	.date_code = "260609",
-	.protocols = OPTICAL_FRONTEND_PROTO_EPON |
-		     OPTICAL_FRONTEND_PROTO_GPON,
+	.modes = en7571_modes,
+	.num_modes = ARRAY_SIZE(en7571_modes),
 	.thresholds = &airoha_lddla_default_thresholds,
 	.bob_size_min = AIROHA_LDDLA_BOB_MIN_SIZE,
 	.bob_size_max = AIROHA_LDDLA_BOB_MAX_SIZE,

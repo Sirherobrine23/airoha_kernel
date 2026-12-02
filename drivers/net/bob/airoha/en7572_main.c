@@ -454,14 +454,14 @@ static void en7572_tick_work(struct work_struct *work)
 /* Per-chip ops table						      */
 /* ------------------------------------------------------------------ */
 
-static const struct optical_frontend_thresholds en7572_thresholds = {
-	.valid = OPTICAL_FRONTEND_THRESHOLD_F_TEMPERATURE |
-		 OPTICAL_FRONTEND_THRESHOLD_F_VOLTAGE |
-		 OPTICAL_FRONTEND_THRESHOLD_F_BIAS |
-		 OPTICAL_FRONTEND_THRESHOLD_F_TX_POWER |
-		 OPTICAL_FRONTEND_THRESHOLD_F_RX_POWER,
-	.temperature_low_mc = -50000,
-	.temperature_high_mc = 100000,
+static const struct bob_thresholds en7572_thresholds = {
+	.valid = BOB_TELEM_F_TEMP |
+		 BOB_TELEM_F_VOLTAGE |
+		 BOB_TELEM_F_BIAS |
+		 BOB_TELEM_F_TX_POWER |
+		 BOB_TELEM_F_RX_POWER,
+	.temp_low_mc = -50000,
+	.temp_high_mc = 100000,
 	.voltage_low_uv = 2900000,
 	.voltage_high_uv = 3700000,
 	.bias_low_ua = 1000,
@@ -472,16 +472,31 @@ static const struct optical_frontend_thresholds en7572_thresholds = {
 	.rx_power_high_nw = 6553500,
 };
 
+static const struct bob_mode en7572_modes[] = {
+	{ .protocol = BOB_PROTO_EPON, .rx_rate_mbps = 1250, .tx_rate_mbps = 1250, .flags = BOB_MODE_F_BURST_TX },
+	{ .protocol = BOB_PROTO_GPON, .rx_rate_mbps = 2488, .tx_rate_mbps = 1244, .flags = BOB_MODE_F_BURST_TX },
+	{ .protocol = BOB_PROTO_XGPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 2488, .flags = BOB_MODE_F_BURST_TX },
+	{ .protocol = BOB_PROTO_XGSPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 9953, .flags = BOB_MODE_F_BURST_TX },
+	{ .protocol = BOB_PROTO_NGPON2, .rx_rate_mbps = 9953, .tx_rate_mbps = 9953, .flags = BOB_MODE_F_BURST_TX },
+	{ .protocol = BOB_PROTO_NGPON2, .rx_rate_mbps = 9953, .tx_rate_mbps = 2488, .flags = BOB_MODE_F_BURST_TX },
+};
+
+static const struct bob_mode en7573_modes[] = {
+	{ .protocol = BOB_PROTO_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 10312, .flags = BOB_MODE_F_BURST_TX },
+	{ .protocol = BOB_PROTO_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 1250, .flags = BOB_MODE_F_BURST_TX },
+	{ .protocol = BOB_PROTO_XGPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 2488, .flags = BOB_MODE_F_BURST_TX },
+	{ .protocol = BOB_PROTO_XGSPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 9953, .flags = BOB_MODE_F_BURST_TX },
+	{ .protocol = BOB_PROTO_NGPON2, .rx_rate_mbps = 9953, .tx_rate_mbps = 9953, .flags = BOB_MODE_F_BURST_TX },
+	{ .protocol = BOB_PROTO_NGPON2, .rx_rate_mbps = 9953, .tx_rate_mbps = 2488, .flags = BOB_MODE_F_BURST_TX },
+};
+
 static const struct airoha_lddla_ops en7572_ops = {
 	.name		= "en7572",
 	.part_number	= "EN7572",
 	.serial		= "0000000000000000",
 	.date_code	= "000000",
-	.protocols	= OPTICAL_FRONTEND_PROTO_EPON |
-			  OPTICAL_FRONTEND_PROTO_GPON |
-			  OPTICAL_FRONTEND_PROTO_XGPON |
-			  OPTICAL_FRONTEND_PROTO_XGSPON |
-			  OPTICAL_FRONTEND_PROTO_NGPON2,
+	.modes		= en7572_modes,
+	.num_modes	= ARRAY_SIZE(en7572_modes),
 	.thresholds	= &en7572_thresholds,
 	.bob_format	= AIROHA_LDDLA_BOB_FORMAT_A0A2,
 	.bob_size_min	= EN7572_BOB_SIZE,
@@ -499,10 +514,8 @@ static const struct airoha_lddla_ops en7573_ops = {
 	.part_number	= "EN7573",
 	.serial		= "0000000000000000",
 	.date_code	= "000000",
-	.protocols	= OPTICAL_FRONTEND_PROTO_XEPON |
-			  OPTICAL_FRONTEND_PROTO_XGPON |
-			  OPTICAL_FRONTEND_PROTO_XGSPON |
-			  OPTICAL_FRONTEND_PROTO_NGPON2,
+	.modes		= en7573_modes,
+	.num_modes	= ARRAY_SIZE(en7573_modes),
 	.thresholds	= &en7572_thresholds,
 	.bob_format	= AIROHA_LDDLA_BOB_FORMAT_A0A2,
 	.bob_size_min	= EN7572_BOB_SIZE,

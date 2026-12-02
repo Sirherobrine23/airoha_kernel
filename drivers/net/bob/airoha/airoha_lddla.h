@@ -22,10 +22,10 @@
 #define _AIROHA_LDDLA_H
 
 #include <linux/bits.h>
+#include <linux/bob.h>
 #include <linux/i2c.h>
 #include <linux/minmax.h>
 #include <linux/mutex.h>
-#include <linux/optical_frontend.h>
 #include <linux/types.h>
 
 struct dentry;
@@ -106,17 +106,17 @@ enum airoha_lddla_bob_source {
 	AIROHA_LDDLA_BOB_SOURCE_FIRMWARE,
 };
 
-/* Keep the vendor driver names while using the generic alarm ABI. */
-#define AIROHA_ALARM_TX_LOW_POWER	OPTICAL_FRONTEND_ALARM_TX_LOW_POWER
-#define AIROHA_ALARM_TX_HIGH_POWER	OPTICAL_FRONTEND_ALARM_TX_HIGH_POWER
-#define AIROHA_ALARM_TX_LOW_BIAS	OPTICAL_FRONTEND_ALARM_TX_LOW_BIAS
-#define AIROHA_ALARM_TX_HIGH_BIAS	OPTICAL_FRONTEND_ALARM_TX_HIGH_BIAS
-#define AIROHA_ALARM_RX_LOW_POWER	OPTICAL_FRONTEND_ALARM_RX_LOW_POWER
-#define AIROHA_ALARM_RX_HIGH_POWER	OPTICAL_FRONTEND_ALARM_RX_HIGH_POWER
-#define AIROHA_ALARM_LOW_VOLT		OPTICAL_FRONTEND_ALARM_LOW_VOLTAGE
-#define AIROHA_ALARM_HIGH_VOLT		OPTICAL_FRONTEND_ALARM_HIGH_VOLTAGE
-#define AIROHA_ALARM_LOW_TEMP		OPTICAL_FRONTEND_ALARM_LOW_TEMP
-#define AIROHA_ALARM_HIGH_TEMP		OPTICAL_FRONTEND_ALARM_HIGH_TEMP
+/* Keep the vendor driver names while using the generic BoB alarm ABI. */
+#define AIROHA_ALARM_TX_LOW_POWER	BOB_ALARM_TX_POWER_LOW
+#define AIROHA_ALARM_TX_HIGH_POWER	BOB_ALARM_TX_POWER_HIGH
+#define AIROHA_ALARM_TX_LOW_BIAS	BOB_ALARM_TX_BIAS_LOW
+#define AIROHA_ALARM_TX_HIGH_BIAS	BOB_ALARM_TX_BIAS_HIGH
+#define AIROHA_ALARM_RX_LOW_POWER	BOB_ALARM_RX_POWER_LOW
+#define AIROHA_ALARM_RX_HIGH_POWER	BOB_ALARM_RX_POWER_HIGH
+#define AIROHA_ALARM_LOW_VOLT		BOB_ALARM_VOLTAGE_LOW
+#define AIROHA_ALARM_HIGH_VOLT		BOB_ALARM_VOLTAGE_HIGH
+#define AIROHA_ALARM_LOW_TEMP		BOB_ALARM_TEMP_LOW
+#define AIROHA_ALARM_HIGH_TEMP		BOB_ALARM_TEMP_HIGH
 
 /* Legacy SFF-8472 alarm/warning thresholds used by EN7572 DDMI. */
 #define AIROHA_TX_PWR_LOW_THLD		0x2710	/* 0.0 dBm   (0.1 uW units) */
@@ -130,8 +130,7 @@ enum airoha_lddla_bob_source {
 #define AIROHA_TEMP_LOW_THLD		0xfb00	/* -5 degC   (1/256 degC) */
 #define AIROHA_TEMP_HIGH_THLD		0x5500	/* +85 degC */
 
-extern const struct optical_frontend_thresholds
-airoha_lddla_default_thresholds;
+extern const struct bob_thresholds airoha_lddla_default_thresholds;
 
 /**
  * struct airoha_lddla_ops - per-chip callbacks invoked by the shared core.
@@ -167,8 +166,9 @@ struct airoha_lddla_ops {
 	const char *part_number;
 	const char *serial;
 	const char *date_code;
-	u32 protocols;
-	const struct optical_frontend_thresholds *thresholds;
+	const struct bob_mode *modes;
+	size_t num_modes;
+	const struct bob_thresholds *thresholds;
 	enum airoha_lddla_bob_format bob_format;
 	size_t bob_size_min;
 	size_t bob_size_max;
@@ -218,8 +218,8 @@ struct airoha_lddla {
 
 	struct mutex lock;
 
-	struct optical_frontend *frontend;
-	struct optical_frontend_desc frontend_desc;
+	struct bob_device *bob_dev;
+	struct bob_desc bob_desc;
 	struct dentry *debugfs;
 
 	const char *bob_fw_name;

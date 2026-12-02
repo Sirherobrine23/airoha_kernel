@@ -7,6 +7,7 @@
  * of the AOT4221NK stock bosa_ux3320 driver, not its cfg/modlut/biaslut
  * manufacturing records. The chip runs the calibrated loops itself.
  */
+#include <linux/bob.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/i2c.h>
@@ -14,7 +15,6 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
-#include <linux/optical_frontend.h>
 #include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
@@ -47,7 +47,7 @@
 
 struct ux3320 {
 	struct i2c_client *client;
-	struct optical_frontend *frontend;
+	struct bob_device *bob;
 	/* Also protects the bank selector shared by all register accesses. */
 	struct mutex lock;
 	bool calibrated;
@@ -325,8 +325,8 @@ static void ux3320_fw_cb(const struct firmware *fw, void *context)
 		}
 	}
 	mutex_unlock(&priv->lock);
-	if (notify && priv->frontend)
-		optical_frontend_notify_ready(priv->frontend);
+	if (notify && priv->bob)
+		bob_notify_ready(priv->bob);
 	release_firmware(fw);
 }
 
@@ -344,16 +344,16 @@ static int ux3320_request_calibration_nowait(struct ux3320 *priv)
 				       GFP_KERNEL, priv, ux3320_fw_cb);
 }
 
-static int ux3320_set_mode(struct optical_frontend *frontend,
-			   const struct optical_frontend_mode *mode)
+static int ux3320_set_mode(struct bob_device *bob, const struct bob_mode *mode)
 {
-	struct ux3320 *priv = optical_frontend_get_drvdata(frontend);
+	struct ux3320 *priv = bob_get_drvdata(bob);
 	int ret;
 
 	/* Only the GPON configuration is established by the B1 reference. */
-	if (mode->protocol != OPTICAL_FRONTEND_PROTO_GPON ||
-	    mode->tx_rate != 1244160000ULL || mode->rx_rate != 2488320000ULL ||
-	    mode->flags != OPTICAL_FRONTEND_MODE_BURST_TX)
+	if (mode->protocol != BOB_PROTO_GPON ||
+	    (mode->tx_rate_mbps && mode->tx_rate_mbps != 1244) ||
+	    (mode->rx_rate_mbps && mode->rx_rate_mbps != 2488) ||
+	    !(mode->flags & BOB_MODE_F_BURST_TX))
 		return -EOPNOTSUPP;
 	mutex_lock(&priv->lock);
 	priv->mode_set = false;
@@ -399,9 +399,9 @@ static int ux3320_enable_tx(struct ux3320 *priv)
 	return ret;
 }
 
-static int ux3320_tx_enable(struct optical_frontend *frontend, bool enable)
+static int ux3320_tx_enable(struct bob_device *bob, bool enable)
 {
-	struct ux3320 *priv = optical_frontend_get_drvdata(frontend);
+	struct ux3320 *priv = bob_get_drvdata(bob);
 	int ret;
 
 	mutex_lock(&priv->lock);
@@ -413,9 +413,9 @@ static int ux3320_tx_enable(struct optical_frontend *frontend, bool enable)
 	return ret;
 }
 
-static int ux3320_tx_rearm(struct optical_frontend *frontend)
+static int ux3320_tx_rearm(struct bob_device *bob)
 {
-	struct ux3320 *priv = optical_frontend_get_drvdata(frontend);
+	struct ux3320 *priv = bob_get_drvdata(bob);
 	int ret;
 
 	mutex_lock(&priv->lock);
@@ -432,22 +432,23 @@ static int ux3320_tx_rearm(struct optical_frontend *frontend)
 	return ret;
 }
 
-static int ux3320_get_state(struct optical_frontend *frontend,
-			    struct optical_frontend_state *state)
+static int ux3320_get_state(struct bob_device *bob, struct bob_state *state)
 {
-	struct ux3320 *priv = optical_frontend_get_drvdata(frontend);
+	struct ux3320 *priv = bob_get_drvdata(bob);
 	u8 status;
 	int ret;
 
 	mutex_lock(&priv->lock);
 	ret = ux3320_read(priv, UX3320_STATUS, &status, 1);
 	if (!ret) {
-		state->valid = OPTICAL_FRONTEND_STATE_F_PRESENT |
-			       OPTICAL_FRONTEND_STATE_F_READY |
-			       OPTICAL_FRONTEND_STATE_F_RX_LOS |
-			       OPTICAL_FRONTEND_STATE_F_TX_FAULT |
-			       OPTICAL_FRONTEND_STATE_F_TX_ENABLED;
+		state->valid = BOB_STATE_F_PRESENT |
+			       BOB_STATE_F_READY |
+			       BOB_STATE_F_CALIBRATED |
+			       BOB_STATE_F_RX_LOS |
+			       BOB_STATE_F_TX_FAULT |
+			       BOB_STATE_F_TX_ENABLED;
 		state->present = true;
+		state->calibrated = priv->calibrated;
 		state->ready = priv->calibrated && !(status & UX3320_DATA_NOT_READY);
 		state->rx_los = !!(status & UX3320_RX_LOS);
 		state->tx_fault = !!(status & UX3320_TX_FAULT);
@@ -457,10 +458,10 @@ static int ux3320_get_state(struct optical_frontend *frontend,
 	return ret;
 }
 
-static int ux3320_get_telemetry(struct optical_frontend *frontend,
-				struct optical_frontend_telemetry *telemetry)
+static int ux3320_get_telemetry(struct bob_device *bob,
+				struct bob_telemetry *telemetry)
 {
-	struct ux3320 *priv = optical_frontend_get_drvdata(frontend);
+	struct ux3320 *priv = bob_get_drvdata(bob);
 	u8 ddm[16];
 	int ret;
 
@@ -471,12 +472,12 @@ static int ux3320_get_telemetry(struct optical_frontend *frontend,
 	if (!ret && (ddm[UX3320_STATUS - 0x60] & UX3320_DATA_NOT_READY))
 		ret = -EAGAIN;
 	if (!ret) {
-		telemetry->valid = OPTICAL_FRONTEND_TELEMETRY_F_TEMPERATURE |
-			OPTICAL_FRONTEND_TELEMETRY_F_VOLTAGE |
-			OPTICAL_FRONTEND_TELEMETRY_F_BIAS |
-			OPTICAL_FRONTEND_TELEMETRY_F_TX_POWER |
-			OPTICAL_FRONTEND_TELEMETRY_F_RX_POWER;
-		telemetry->temperature_mc = (s16)get_unaligned_be16(ddm) * 1000 / 256;
+		telemetry->valid = BOB_TELEM_F_TEMP |
+			BOB_TELEM_F_VOLTAGE |
+			BOB_TELEM_F_BIAS |
+			BOB_TELEM_F_TX_POWER |
+			BOB_TELEM_F_RX_POWER;
+		telemetry->temp_mc = (s16)get_unaligned_be16(ddm) * 1000 / 256;
 		telemetry->voltage_uv = get_unaligned_be16(ddm + 2) * 100;
 		telemetry->bias_ua = get_unaligned_be16(ddm + 4) * 2;
 		telemetry->tx_power_nw = get_unaligned_be16(ddm + 6) * 100;
@@ -486,22 +487,26 @@ static int ux3320_get_telemetry(struct optical_frontend *frontend,
 	return ret;
 }
 
-static const struct optical_frontend_desc ux3320_desc = {
+static const struct bob_mode ux3320_modes[] = {
+	{ .protocol = BOB_PROTO_GPON, .rx_rate_mbps = 2488, .tx_rate_mbps = 1244, .flags = BOB_MODE_F_BURST_TX },
+};
+
+static const struct bob_desc ux3320_desc = {
 	.name = "ux3320b1",
 	.type = "lddla",
 	.vendor_name = "Xiamen UX",
 	.part_number = "UX3320B1",
-	.protocols = OPTICAL_FRONTEND_PROTO_GPON,
-	.capabilities = OPTICAL_FRONTEND_CAP_TEMPERATURE |
-		OPTICAL_FRONTEND_CAP_VOLTAGE | OPTICAL_FRONTEND_CAP_BIAS |
-		OPTICAL_FRONTEND_CAP_TX_POWER | OPTICAL_FRONTEND_CAP_RX_POWER |
-		OPTICAL_FRONTEND_CAP_TX_DISABLE | OPTICAL_FRONTEND_CAP_TX_REARM |
-		OPTICAL_FRONTEND_CAP_TX_FAULT | OPTICAL_FRONTEND_CAP_RX_LOS |
-		OPTICAL_FRONTEND_CAP_BURST_TX,
+	.modes = ux3320_modes,
+	.num_modes = ARRAY_SIZE(ux3320_modes),
+	.flags = BOB_DESC_F_ASYNC_CALIB | BOB_DESC_F_REGISTER_HWMON,
+	.capabilities = BOB_CAP_TEMP | BOB_CAP_VOLTAGE | BOB_CAP_BIAS |
+		BOB_CAP_TX_POWER | BOB_CAP_RX_POWER |
+		BOB_CAP_TX_DISABLE | BOB_CAP_TX_REARM |
+		BOB_CAP_TX_FAULT | BOB_CAP_RX_LOS,
 	.telemetry_cache_ms = 1000,
 };
 
-static const struct optical_frontend_ops ux3320_ops = {
+static const struct bob_ops ux3320_ops = {
 	.set_mode = ux3320_set_mode,
 	.tx_enable = ux3320_tx_enable,
 	.tx_rearm = ux3320_tx_rearm,
@@ -559,14 +564,14 @@ static int ux3320_probe(struct i2c_client *client)
 	ret = ux3320_load_calibration(priv, false);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to load calibrated register image\n");
-	priv->frontend = devm_optical_frontend_register(dev, &ux3320_desc,
-							&ux3320_ops, priv);
-	if (IS_ERR(priv->frontend))
-		return PTR_ERR(priv->frontend);
-	ret = devm_optical_frontend_hwmon_register(priv->frontend);
-	if (!ret && !priv->calibrated)
-		ret = ux3320_request_calibration_nowait(priv);
-	return ret;
+	priv->bob = devm_bob_register(dev, &ux3320_desc, &ux3320_ops, priv);
+	if (IS_ERR(priv->bob))
+		return PTR_ERR(priv->bob);
+	if (priv->calibrated) {
+		bob_notify_ready(priv->bob);
+		return 0;
+	}
+	return ux3320_request_calibration_nowait(priv);
 }
 
 static void ux3320_shutdown(struct i2c_client *client)

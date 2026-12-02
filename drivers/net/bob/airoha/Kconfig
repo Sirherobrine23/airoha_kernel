@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config BOB_AIROHA_LDDLA
+	tristate "Airoha EN757x xPON BOSA-on-Board drivers"
+	depends on BOB && I2C
+	select FW_LOADER
+	select BOB_CALIB
+	help
+	  Support Airoha EN757x laser-driver / limiting-amplifier BoB devices.
+
+if BOB_AIROHA_LDDLA
+
+config BOB_AIROHA_EN7570
+	bool "Airoha EN7570 BoB"
+	default y
+
+config BOB_AIROHA_EN7571
+	bool "Airoha EN7571 BoB"
+	default y
+
+config BOB_AIROHA_EN7572
+	bool "Airoha EN7572 / EN7573 / AN8901 BoB"
+	default y
+
+endif

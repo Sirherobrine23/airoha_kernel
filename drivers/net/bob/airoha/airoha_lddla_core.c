@@ -22,7 +22,6 @@
  */
 #include <linux/debugfs.h>
 #include <linux/export.h>
-#include <linux/phy/phy-airoha-xpon.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/i2c.h>
@@ -489,14 +488,14 @@ void lddla_flash_defaults(struct airoha_lddla *lddla)
 	lddla->bob_source_endian = AIROHA_LDDLA_BOB_ENDIAN_UNKNOWN;
 }
 
-const struct optical_frontend_thresholds airoha_lddla_default_thresholds = {
-	.valid = OPTICAL_FRONTEND_THRESHOLD_F_TEMPERATURE |
-		 OPTICAL_FRONTEND_THRESHOLD_F_VOLTAGE |
-		 OPTICAL_FRONTEND_THRESHOLD_F_BIAS |
-		 OPTICAL_FRONTEND_THRESHOLD_F_TX_POWER |
-		 OPTICAL_FRONTEND_THRESHOLD_F_RX_POWER,
-	.temperature_low_mc = -5000,
-	.temperature_high_mc = 85000,
+const struct bob_thresholds airoha_lddla_default_thresholds = {
+	.valid = BOB_TELEM_F_TEMP |
+		 BOB_TELEM_F_VOLTAGE |
+		 BOB_TELEM_F_BIAS |
+		 BOB_TELEM_F_TX_POWER |
+		 BOB_TELEM_F_RX_POWER,
+	.temp_low_mc = -5000,
+	.temp_high_mc = 85000,
 	.voltage_low_uv = 2900000,
 	.voltage_high_uv = 3700000,
 	.bias_low_ua = 1000,
@@ -508,22 +507,25 @@ const struct optical_frontend_thresholds airoha_lddla_default_thresholds = {
 };
 
 /* ------------------------------------------------------------------ */
-/* Generic optical frontend bridge                                     */
+/* Generic BoB bridge                                                 */
 /* ------------------------------------------------------------------ */
 
-static int
-airoha_lddla_frontend_set_mode(struct optical_frontend *frontend,
-			       const struct optical_frontend_mode *mode)
+static int airoha_lddla_bob_set_mode(struct bob_device *bob,
+				     const struct bob_mode *mode)
 {
-	struct airoha_lddla *lddla = optical_frontend_get_drvdata(frontend);
+	struct airoha_lddla *lddla = bob_get_drvdata(bob);
 	int pon_mode;
 	int ret;
 
 	switch (mode->protocol) {
-	case OPTICAL_FRONTEND_PROTO_GPON:
+	case BOB_PROTO_GPON:
+	case BOB_PROTO_XGPON:
+	case BOB_PROTO_XGSPON:
+	case BOB_PROTO_NGPON2:
 		pon_mode = AIROHA_PON_GPON;
 		break;
-	case OPTICAL_FRONTEND_PROTO_EPON:
+	case BOB_PROTO_EPON:
+	case BOB_PROTO_XEPON:
 		pon_mode = AIROHA_PON_EPON;
 		break;
 	default:
@@ -535,25 +537,27 @@ airoha_lddla_frontend_set_mode(struct optical_frontend *frontend,
 		return ret;
 
 	/*
-	 * EN757x calibration/bring-up is mode-specific. Do not silently
-	 * reinterpret a frontend which was initialized for another PON mode.
+	 * EN757x calibration/bring-up is mode-specific for 1G word-table chips.
+	 * A0/A2 MD32 chips (EN7572/EN7573) support their declared mode table.
 	 */
-	ret = lddla->pon_mode == pon_mode ? 0 : -EINVAL;
+	if (lddla->ops->bob_format == AIROHA_LDDLA_BOB_FORMAT_WORDS &&
+	    lddla->pon_mode != AIROHA_PON_UNKNOWN)
+		ret = lddla->pon_mode == pon_mode ? 0 : -EINVAL;
+	else
+		ret = 0;
 	mutex_unlock(&lddla->lock);
 
 	return ret;
 }
 
-static int
-airoha_lddla_frontend_get_telemetry(
-	struct optical_frontend *frontend,
-	struct optical_frontend_telemetry *telemetry)
+static int airoha_lddla_bob_get_telemetry(struct bob_device *bob,
+					  struct bob_telemetry *telem)
 {
-	struct airoha_lddla *lddla = optical_frontend_get_drvdata(frontend);
+	struct airoha_lddla *lddla = bob_get_drvdata(bob);
 	const struct airoha_lddla_ops *ops;
 	int ret;
 
-	if (!lddla || !telemetry)
+	if (!lddla || !telem)
 		return -EINVAL;
 
 	ops = lddla->ops;
@@ -561,42 +565,46 @@ airoha_lddla_frontend_get_telemetry(
 	if (ret)
 		return ret;
 
-	memset(telemetry, 0, sizeof(*telemetry));
+	memset(telem, 0, sizeof(*telem));
+	if (ops->temp_refresh) {
+		telem->temp_mc = ops->temp_refresh(lddla);
+		telem->valid |= BOB_TELEM_F_TEMP;
+	}
 	if (ops->bosa_temp_refresh) {
-		telemetry->temperature_mc = ops->bosa_temp_refresh(lddla);
-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_TEMPERATURE;
-	} else if (ops->temp_refresh) {
-		telemetry->temperature_mc = ops->temp_refresh(lddla);
-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_TEMPERATURE;
+		telem->bosa_temp_mc = ops->bosa_temp_refresh(lddla);
+		telem->valid |= BOB_TELEM_F_BOSA_TEMP;
+		if (!(telem->valid & BOB_TELEM_F_TEMP)) {
+			telem->temp_mc = telem->bosa_temp_mc;
+			telem->valid |= BOB_TELEM_F_TEMP;
+		}
 	}
 	if (ops->vcc_refresh) {
-		telemetry->voltage_uv = ops->vcc_refresh(lddla) * 100U;
-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_VOLTAGE;
+		telem->voltage_uv = ops->vcc_refresh(lddla) * 100U;
+		telem->valid |= BOB_TELEM_F_VOLTAGE;
 	}
 	if (ops->bias_refresh) {
-		telemetry->bias_ua = ops->bias_refresh(lddla) * 2U;
-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_BIAS;
+		telem->bias_ua = ops->bias_refresh(lddla) * 2U;
+		telem->valid |= BOB_TELEM_F_BIAS;
 	}
 	if (ops->tx_power_refresh) {
-		telemetry->tx_power_nw = ops->tx_power_refresh(lddla) * 100U;
-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_TX_POWER;
+		telem->tx_power_nw = ops->tx_power_refresh(lddla) * 100U;
+		telem->valid |= BOB_TELEM_F_TX_POWER;
 	}
 	if (ops->rx_power_refresh) {
-		telemetry->rx_power_nw = ops->rx_power_refresh(lddla) * 100U;
-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_RX_POWER;
+		telem->rx_power_nw = ops->rx_power_refresh(lddla) * 100U;
+		telem->valid |= BOB_TELEM_F_RX_POWER;
 	}
-	telemetry->alarms = lddla->alarm;
-	telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_ALARMS;
+	telem->alarms = lddla->alarm;
+	telem->valid |= BOB_TELEM_F_ALARMS;
 
 	mutex_unlock(&lddla->lock);
-	return telemetry->valid ? 0 : -ENODATA;
+	return telem->valid ? 0 : -ENODATA;
 }
 
-static int
-airoha_lddla_frontend_get_state(struct optical_frontend *frontend,
-				struct optical_frontend_state *state)
+static int airoha_lddla_bob_get_state(struct bob_device *bob,
+				      struct bob_state *state)
 {
-	struct airoha_lddla *lddla = optical_frontend_get_drvdata(frontend);
+	struct airoha_lddla *lddla = bob_get_drvdata(bob);
 
 	if (!lddla || !state)
 		return -EINVAL;
@@ -604,15 +612,16 @@ airoha_lddla_frontend_get_state(struct optical_frontend *frontend,
 	memset(state, 0, sizeof(*state));
 	state->present = true;
 	state->ready = true;
-	state->valid = OPTICAL_FRONTEND_STATE_F_PRESENT |
-		       OPTICAL_FRONTEND_STATE_F_READY;
+	state->calibrated = lddla->bob_valid;
+	state->valid = BOB_STATE_F_PRESENT | BOB_STATE_F_READY |
+		       BOB_STATE_F_CALIBRATED;
 
 	return 0;
 }
 
-static int airoha_lddla_frontend_tx_rearm(struct optical_frontend *frontend)
+static int airoha_lddla_bob_tx_rearm(struct bob_device *bob)
 {
-	struct airoha_lddla *lddla = optical_frontend_get_drvdata(frontend);
+	struct airoha_lddla *lddla = bob_get_drvdata(bob);
 	int ret;
 
 	if (!lddla || !lddla->ops->tx_rearm)
@@ -628,10 +637,9 @@ static int airoha_lddla_frontend_tx_rearm(struct optical_frontend *frontend)
 	return ret;
 }
 
-static int
-airoha_lddla_frontend_tx_timing_calibrate(struct optical_frontend *frontend)
+static int airoha_lddla_bob_tx_timing_calibrate(struct bob_device *bob)
 {
-	struct airoha_lddla *lddla = optical_frontend_get_drvdata(frontend);
+	struct airoha_lddla *lddla = bob_get_drvdata(bob);
 	int ret;
 
 	if (!lddla || !lddla->ops->tx_timing_calibrate)
@@ -647,19 +655,19 @@ airoha_lddla_frontend_tx_timing_calibrate(struct optical_frontend *frontend)
 	return ret;
 }
 
-static const struct optical_frontend_ops airoha_lddla_frontend_ops = {
-	.set_mode = airoha_lddla_frontend_set_mode,
-	.get_telemetry = airoha_lddla_frontend_get_telemetry,
-	.get_state = airoha_lddla_frontend_get_state,
-	.tx_rearm = airoha_lddla_frontend_tx_rearm,
-	.tx_timing_calibrate = airoha_lddla_frontend_tx_timing_calibrate,
+static const struct bob_ops airoha_lddla_bob_ops = {
+	.set_mode = airoha_lddla_bob_set_mode,
+	.get_telemetry = airoha_lddla_bob_get_telemetry,
+	.get_state = airoha_lddla_bob_get_state,
+	.tx_rearm = airoha_lddla_bob_tx_rearm,
+	.tx_timing_calibrate = airoha_lddla_bob_tx_timing_calibrate,
 };
 
 static struct airoha_lddla *airoha_lddla_from_frontend_dev(struct device *dev)
 {
-	struct optical_frontend *frontend = optical_frontend_from_dev(dev);
+	struct bob_device *bob = bob_from_dev(dev);
 
-	return frontend ? optical_frontend_get_drvdata(frontend) : NULL;
+	return bob ? bob_get_drvdata(bob) : NULL;
 }
 
 static ssize_t valid_show(struct device *dev,
@@ -801,7 +809,7 @@ static const struct attribute_group *airoha_lddla_frontend_groups[] = {
 int lddla_frontend_register(struct airoha_lddla *lddla)
 {
 	const struct airoha_lddla_ops *ops = lddla->ops;
-	struct optical_frontend_desc *desc = &lddla->frontend_desc;
+	struct bob_desc *desc = &lddla->bob_desc;
 
 	memset(desc, 0, sizeof(*desc));
 	desc->name = ops->name;
@@ -818,32 +826,34 @@ int lddla_frontend_register(struct airoha_lddla *lddla)
 	desc->part_number = ops->part_number;
 	desc->serial = ops->serial;
 	desc->date_code = ops->date_code;
-	desc->protocols = ops->protocols;
+	desc->modes = ops->modes;
+	desc->num_modes = ops->num_modes;
 	desc->thresholds = ops->thresholds;
 	desc->telemetry_cache_ms = 100;
+	desc->flags = BOB_DESC_F_REGISTER_HWMON;
 	desc->groups = airoha_lddla_frontend_groups;
 
 	if (ops->temp_refresh || ops->bosa_temp_refresh)
-		desc->capabilities |= OPTICAL_FRONTEND_CAP_TEMPERATURE;
+		desc->capabilities |= BOB_CAP_TEMP;
+	if (ops->bosa_temp_refresh)
+		desc->capabilities |= BOB_CAP_BOSA_TEMP;
 	if (ops->vcc_refresh)
-		desc->capabilities |= OPTICAL_FRONTEND_CAP_VOLTAGE;
+		desc->capabilities |= BOB_CAP_VOLTAGE;
 	if (ops->bias_refresh)
-		desc->capabilities |= OPTICAL_FRONTEND_CAP_BIAS;
+		desc->capabilities |= BOB_CAP_BIAS;
 	if (ops->tx_power_refresh)
-		desc->capabilities |= OPTICAL_FRONTEND_CAP_TX_POWER;
+		desc->capabilities |= BOB_CAP_TX_POWER;
 	if (ops->rx_power_refresh)
-		desc->capabilities |= OPTICAL_FRONTEND_CAP_RX_POWER;
-	desc->capabilities |= OPTICAL_FRONTEND_CAP_ALARMS |
-			      OPTICAL_FRONTEND_CAP_BURST_TX;
+		desc->capabilities |= BOB_CAP_RX_POWER;
+	desc->capabilities |= BOB_CAP_ALARMS;
 	if (ops->tx_rearm)
-		desc->capabilities |= OPTICAL_FRONTEND_CAP_TX_REARM;
+		desc->capabilities |= BOB_CAP_TX_REARM;
+	if (ops->tx_timing_calibrate)
+		desc->capabilities |= BOB_CAP_TX_TIMING_CAL;
 
-	lddla->frontend = devm_optical_frontend_register(
-		lddla->dev, desc, &airoha_lddla_frontend_ops, lddla);
-	if (IS_ERR(lddla->frontend))
-		return PTR_ERR(lddla->frontend);
-
-	return devm_optical_frontend_hwmon_register(lddla->frontend);
+	lddla->bob_dev = devm_bob_register(lddla->dev, desc,
+					   &airoha_lddla_bob_ops, lddla);
+	return PTR_ERR_OR_ZERO(lddla->bob_dev);
 }
 
 /* ------------------------------------------------------------------ */
@@ -910,7 +920,7 @@ static ssize_t airoha_lddla_tx_rearm_write(struct file *file,
 	if (!rearm)
 		return -EINVAL;
 
-	ret = optical_frontend_tx_rearm(lddla->frontend);
+	ret = bob_tx_rearm(lddla->bob_dev);
 	if (ret)
 		return ret;
 
@@ -954,13 +964,13 @@ void lddla_debugfs_remove(struct airoha_lddla *lddla)
 /* Module: register the configured chip drivers			      */
 /* ------------------------------------------------------------------ */
 
-#if IS_ENABLED(CONFIG_EN7570_PHY)
+#if IS_ENABLED(CONFIG_BOB_AIROHA_EN7570)
 extern struct i2c_driver en7570_i2c_driver;
 #endif
-#if IS_ENABLED(CONFIG_EN7571_PHY)
+#if IS_ENABLED(CONFIG_BOB_AIROHA_EN7571)
 extern struct i2c_driver en7571_i2c_driver;
 #endif
-#if IS_ENABLED(CONFIG_EN7572_PHY)
+#if IS_ENABLED(CONFIG_BOB_AIROHA_EN7572)
 extern struct i2c_driver en7572_i2c_driver;
 #endif
 
@@ -968,32 +978,32 @@ static int __init airoha_lddla_init(void)
 {
 	int ret = 0;
 
-#if IS_ENABLED(CONFIG_EN7570_PHY)
+#if IS_ENABLED(CONFIG_BOB_AIROHA_EN7570)
 	ret = i2c_add_driver(&en7570_i2c_driver);
 	if (ret)
 		return ret;
 #endif
-#if IS_ENABLED(CONFIG_EN7571_PHY)
+#if IS_ENABLED(CONFIG_BOB_AIROHA_EN7571)
 	ret = i2c_add_driver(&en7571_i2c_driver);
 	if (ret)
 		goto err_7571;
 #endif
-#if IS_ENABLED(CONFIG_EN7572_PHY)
+#if IS_ENABLED(CONFIG_BOB_AIROHA_EN7572)
 	ret = i2c_add_driver(&en7572_i2c_driver);
 	if (ret)
 		goto err_7572;
 #endif
 	return ret;
 
-#if IS_ENABLED(CONFIG_EN7572_PHY)
+#if IS_ENABLED(CONFIG_BOB_AIROHA_EN7572)
 err_7572:
-#if IS_ENABLED(CONFIG_EN7571_PHY)
+#if IS_ENABLED(CONFIG_BOB_AIROHA_EN7571)
 	i2c_del_driver(&en7571_i2c_driver);
 #endif
 #endif
-#if IS_ENABLED(CONFIG_EN7571_PHY)
+#if IS_ENABLED(CONFIG_BOB_AIROHA_EN7571)
 err_7571:
-#if IS_ENABLED(CONFIG_EN7570_PHY)
+#if IS_ENABLED(CONFIG_BOB_AIROHA_EN7570)
 	i2c_del_driver(&en7570_i2c_driver);
 #endif
 #endif
@@ -1003,13 +1013,13 @@ module_init(airoha_lddla_init);
 
 static void __exit airoha_lddla_exit(void)
 {
-#if IS_ENABLED(CONFIG_EN7572_PHY)
+#if IS_ENABLED(CONFIG_BOB_AIROHA_EN7572)
 	i2c_del_driver(&en7572_i2c_driver);
 #endif
-#if IS_ENABLED(CONFIG_EN7571_PHY)
+#if IS_ENABLED(CONFIG_BOB_AIROHA_EN7571)
 	i2c_del_driver(&en7571_i2c_driver);
 #endif
-#if IS_ENABLED(CONFIG_EN7570_PHY)
+#if IS_ENABLED(CONFIG_BOB_AIROHA_EN7570)
 	i2c_del_driver(&en7570_i2c_driver);
 #endif
 }
