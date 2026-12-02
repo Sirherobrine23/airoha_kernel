@@ -227,6 +227,7 @@ struct xpon_device {
 	u32 active_rules;
 	u32 pending_events;
 	struct work_struct notify_work;
+	struct work_struct dying_gasp_work;
 	struct blocking_notifier_head notifier;
 
 	/* LEDs */

@@ -56,6 +56,7 @@ struct xpon_omci_ctx;
 #define OMCI_ME_VLAN_TAG_FILTER		84
 #define OMCI_ME_IEEE_8021P_MAPPER	130
 #define OMCI_ME_OLT_G			131
+#define OMCI_ME_IP_HOST_CFG		134
 #define OMCI_ME_EXT_VLAN_TAG_OP		171
 #define OMCI_ME_ONU_G			256
 #define OMCI_ME_ONU2_G			257
@@ -63,8 +64,10 @@ struct xpon_omci_ctx;
 #define OMCI_ME_ANI_G			263
 #define OMCI_ME_GEM_IWTP		266
 #define OMCI_ME_GEM_PORT_CTP		268
+#define OMCI_ME_GAL_ETH_PROFILE		272
 #define OMCI_ME_PRIORITY_QUEUE		277
 #define OMCI_ME_TRAFFIC_SCHEDULER	278
+#define OMCI_ME_TRAFFIC_DESCRIPTOR	280
 #define OMCI_ME_MCAST_GEM_IWTP		281
 #define OMCI_ME_OMCI			287
 #define OMCI_ME_VEIP			329

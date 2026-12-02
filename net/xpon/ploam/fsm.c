@@ -103,7 +103,7 @@ static void ploam_gpon_set_state_locked(struct xpon_device *xpon,
 	if (p->state == st)
 		return;
 
-	p->state = st;
+	WRITE_ONCE(p->state, st);
 
 	/* Gate TX in O1/O2/O7; release and re-arm TX when entering O3 */
 	if (st == GPON_O1_INITIAL || st == GPON_O2_STANDBY ||
@@ -170,7 +170,7 @@ static void ploam_gpon_deactivate_locked(struct xpon_device *xpon,
 		p->omcc_gem_port = 0;
 	}
 
-	p->onu_id = GPON_PLOAM_ONU_UNASSIGNED;
+	WRITE_ONCE(p->onu_id, GPON_PLOAM_ONU_UNASSIGNED);
 	p->eqd = 0;
 	p->byte_delay = 0;
 	p->bit_delay = 0;
@@ -219,7 +219,7 @@ static void ploam_xgs_set_state_locked(struct xpon_device *xpon,
 	if (p->state == st)
 		return;
 
-	p->state = st;
+	WRITE_ONCE(p->state, st);
 	if (st == XGSPON_O1 || st == XGSPON_O7)
 		ploam_set_tx_gate(xpon, false);
 	else if (st == XGSPON_O2_3 && (prev == XGSPON_O1 || prev == XGSPON_O7))
@@ -354,8 +354,8 @@ void xpon_ploam_start(struct xpon_device *xpon, bool is_xgs)
 	struct xpon_ploam_state *p = &xpon->ploam;
 
 	mutex_lock(&p->lock);
-	p->active = true;
-	p->is_xgs = is_xgs;
+	WRITE_ONCE(p->active, true);
+	WRITE_ONCE(p->is_xgs, is_xgs);
 	p->omcc_valid = false;
 	p->omcc_gem_port = 0;
 	p->eqd = 0;
@@ -368,14 +368,14 @@ void xpon_ploam_start(struct xpon_device *xpon, bool is_xgs)
 	p->dedup_same_cnt = 0;
 
 	if (is_xgs) {
-		p->onu_id = XGSPON_PLOAM_ONU_ID_UNASSIGNED;
-		p->state = XGSPON_O1;
+		WRITE_ONCE(p->onu_id, XGSPON_PLOAM_ONU_ID_UNASSIGNED);
+		WRITE_ONCE(p->state, XGSPON_O1);
 		if (xpon->ops->ploam_ops && xpon->ops->ploam_ops->xgs_reset)
 			xpon->ops->ploam_ops->xgs_reset(xpon);
 		ploam_xgs_set_state_locked(xpon, XGSPON_O2_3);
 	} else {
-		p->onu_id = GPON_PLOAM_ONU_UNASSIGNED;
-		p->state = GPON_O1_INITIAL;
+		WRITE_ONCE(p->onu_id, GPON_PLOAM_ONU_UNASSIGNED);
+		WRITE_ONCE(p->state, GPON_O1_INITIAL);
 		ploam_gpon_set_state_locked(xpon, GPON_O2_STANDBY);
 	}
 	mutex_unlock(&p->lock);
@@ -390,14 +390,14 @@ void xpon_ploam_stop(struct xpon_device *xpon)
 		mutex_unlock(&p->lock);
 		return;
 	}
-	p->active = false;
+	WRITE_ONCE(p->active, false);
 	if (p->omcc_valid) {
 		p->omcc_valid = false;
 		xpon_report_omcc(xpon, p->onu_id, p->omcc_gem_port, false);
 	}
-	p->state = p->is_xgs ? XGSPON_O1 : GPON_O1_INITIAL;
-	p->onu_id = p->is_xgs ? XGSPON_PLOAM_ONU_ID_UNASSIGNED :
-				GPON_PLOAM_ONU_UNASSIGNED;
+	WRITE_ONCE(p->state, p->is_xgs ? XGSPON_O1 : GPON_O1_INITIAL);
+	WRITE_ONCE(p->onu_id, p->is_xgs ? XGSPON_PLOAM_ONU_ID_UNASSIGNED :
+					  GPON_PLOAM_ONU_UNASSIGNED);
 	mutex_unlock(&p->lock);
 
 	cancel_delayed_work_sync(&p->to1_work);
@@ -582,7 +582,7 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 			dev_info(xpon->parent,
 				 "xpon%u: GPON Assign_ONU-ID=%u (SN %8phN)\n",
 				 xpon->id, assigned, &msg->content[1]);
-			p->onu_id = assigned;
+			WRITE_ONCE(p->onu_id, assigned);
 			ploam_gpon_set_state_locked(xpon, GPON_O4_RANGING);
 			if (hops && hops->gpon_set_onu_id)
 				hops->gpon_set_onu_id(xpon, assigned);
@@ -977,21 +977,31 @@ void xpon_ploam_gpon_notify_dying_gasp(struct xpon_device *xpon)
 	struct xpon_ploam_state *p;
 	const struct xpon_ploam_hw_ops *hops;
 	struct gpon_ploam_msg dg = {};
+	u16 onu_id;
 
 	if (!xpon)
 		return;
 	p = &xpon->ploam;
 	hops = xpon->ops->ploam_ops;
 
-	mutex_lock(&p->lock);
-	if (p->active && !p->is_xgs && p->state == GPON_O5_OPERATION &&
-	    hops && hops->gpon_send_upstream) {
-		dg.onu_id = p->onu_id;
-		dg.msg_id = GPON_PLOAM_UP_DYING_GASP;
-		if (!hops->gpon_send_upstream(xpon, &dg, 3))
-			p->tx_messages += 3;
-	}
-	mutex_unlock(&p->lock);
+	/*
+	 * Invoked directly from hardirq context when power fails so the
+	 * 3x PLOAMu Dying Gasp burst goes out before bulk capacitors drain.
+	 * Avoid sleeping locks here; hops->gpon_send_upstream() is atomic.
+	 */
+	if (!READ_ONCE(p->active) || READ_ONCE(p->is_xgs) ||
+	    READ_ONCE(p->state) != GPON_O5_OPERATION ||
+	    !hops || !hops->gpon_send_upstream)
+		return;
+
+	onu_id = READ_ONCE(p->onu_id);
+	if (onu_id == GPON_PLOAM_ONU_UNASSIGNED)
+		return;
+
+	dg.onu_id = onu_id;
+	dg.msg_id = GPON_PLOAM_UP_DYING_GASP;
+	if (!hops->gpon_send_upstream(xpon, &dg, 3))
+		WRITE_ONCE(p->tx_messages, READ_ONCE(p->tx_messages) + 3);
 }
 EXPORT_SYMBOL_GPL(xpon_ploam_gpon_notify_dying_gasp);
 

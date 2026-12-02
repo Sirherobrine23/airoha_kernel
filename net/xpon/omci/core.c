@@ -563,8 +563,18 @@ int xpon_omci_send_dying_gasp(struct xpon_device *xpon)
 {
 	struct xpon_omci_ctx *ctx = xpon->omci;
 	u8 pdu[XPON_OMCI_BASELINE_NO_MIC_LEN] = {};
+	u16 omcc_gem_port;
+	bool up;
 
-	if (!ctx || !ctx->channel_up)
+	if (!ctx)
+		return -ENETDOWN;
+
+	mutex_lock(&ctx->lock);
+	up = ctx->channel_up;
+	omcc_gem_port = ctx->omcc_gem_port;
+	mutex_unlock(&ctx->lock);
+
+	if (!up)
 		return -ENETDOWN;
 
 	/* Autonomous ONU-G Alarm notification (TID=0, MT=16, ME=256/0, bit 0 = power) */
@@ -576,7 +586,7 @@ int xpon_omci_send_dying_gasp(struct xpon_device *xpon)
 	pdu[8] = BIT(7); /* Alarm 0: Equipment/Powering alarm */
 	pdu[43] = 0x28;
 
-	omci_send_pdu(ctx, pdu, sizeof(pdu), ctx->omcc_gem_port, false);
+	omci_send_pdu(ctx, pdu, sizeof(pdu), omcc_gem_port, false);
 	return 0;
 }
 

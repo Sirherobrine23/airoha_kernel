@@ -51,7 +51,7 @@ static void xpon_default_identity(struct xpon_config *cfg)
 	cfg->olt_profile_src = XPON_CFG_SRC_DEFAULT;
 	cfg->olt_profile_force = XPON_OLT_PROFILE_UNSPEC;
 	cfg->olt_profile_force_src = XPON_CFG_SRC_DEFAULT;
-	cfg->dying_gasp = true;
+	WRITE_ONCE(cfg->dying_gasp, true);
 }
 
 static bool xpon_parse_sn_ascii(const char *s, size_t len, u8 out[XPON_SN_LEN])
@@ -535,7 +535,7 @@ int xpon_config_set(struct xpon_device *xpon, u16 key, const void *val,
 			ret = -EINVAL;
 			break;
 		}
-		c->dying_gasp = !!b[0];
+		WRITE_ONCE(c->dying_gasp, !!b[0]);
 		break;
 	case XPON_CFG_OLT_REBOOT:
 		if (len != 1) {

@@ -7,6 +7,7 @@
 
 #include <linux/kernel.h>
 #include <linux/math64.h>
+#include <linux/netdevice.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
@@ -169,6 +170,25 @@ static const struct omci_me_attr_desc attrs_olt_g[] = {
 	{ 4, 14, true, true, false },	/* Time of day info */
 };
 
+static const struct omci_me_attr_desc attrs_ip_host_cfg[] = {
+	{ 1, 1, true, true, false },	/* IP options */
+	{ 2, 6, true, false, false },	/* MAC address */
+	{ 3, 25, true, true, false },	/* ONU identifier */
+	{ 4, 4, true, true, false },	/* IP address */
+	{ 5, 4, true, true, false },	/* Mask */
+	{ 6, 4, true, true, false },	/* Gateway */
+	{ 7, 4, true, true, false },	/* Primary DNS */
+	{ 8, 4, true, true, false },	/* Secondary DNS */
+	{ 9, 4, true, false, false },	/* Current address */
+	{ 10, 4, true, false, false },	/* Current mask */
+	{ 11, 4, true, false, false },	/* Current gateway */
+	{ 12, 4, true, false, false },	/* Current primary DNS */
+	{ 13, 4, true, false, false },	/* Current secondary DNS */
+	{ 14, 25, true, false, false },	/* Domain name */
+	{ 15, 25, true, false, false },	/* Host name */
+	{ 16, 2, true, true, false },	/* Relay agent options */
+};
+
 static const struct omci_me_attr_desc attrs_ext_vlan[] = {
 	{ 1, 1, true, true, true },	/* Association type */
 	{ 2, 2, true, false, false },	/* Received frame VLAN tagging op table max size */
@@ -260,6 +280,21 @@ static const struct omci_me_attr_desc attrs_gem_ctp[] = {
 	{ 8, 1, true, false, false },	/* Encryption state */
 	{ 9, 2, true, true, true },	/* Traffic descriptor profile ptr DS */
 	{ 10, 1, true, true, false },	/* Encryption key ring */
+};
+
+static const struct omci_me_attr_desc attrs_gal_eth_profile[] = {
+	{ 1, 2, true, true, true },	/* Maximum GEM payload size */
+};
+
+static const struct omci_me_attr_desc attrs_traffic_desc[] = {
+	{ 1, 4, true, true, true },	/* CIR (bytes/s) */
+	{ 2, 4, true, true, true },	/* PIR (bytes/s) */
+	{ 3, 4, true, true, true },	/* CBS (bytes) */
+	{ 4, 4, true, true, true },	/* PBS (bytes) */
+	{ 5, 1, true, true, true },	/* Colour mode */
+	{ 6, 1, true, true, true },	/* Ingress colour marking */
+	{ 7, 1, true, true, true },	/* Egress colour marking */
+	{ 8, 1, true, true, true },	/* Meter type */
 };
 
 static const struct omci_me_attr_desc attrs_mcast_gem_iwtp[] = {
@@ -447,6 +482,8 @@ static const struct omci_me_class_desc omci_classes[] = {
 	  ARRAY_SIZE(attrs_8021p_mapper), attrs_8021p_mapper },
 	{ OMCI_ME_OLT_G, "OLT-G", 0, OMCI_ME_F_NO_FAKE,
 	  ARRAY_SIZE(attrs_olt_g), attrs_olt_g },
+	{ OMCI_ME_IP_HOST_CFG, "IP-Host-Config", 0, 0,
+	  ARRAY_SIZE(attrs_ip_host_cfg), attrs_ip_host_cfg },
 	{ OMCI_ME_EXT_VLAN_TAG_OP, "Ext-VLAN-Tag-Op", 0, OMCI_ME_F_DATAPATH,
 	  ARRAY_SIZE(attrs_ext_vlan), attrs_ext_vlan },
 	{ OMCI_ME_ONU_G, "ONU-G", 0, OMCI_ME_F_NO_FAKE,
@@ -461,10 +498,14 @@ static const struct omci_me_class_desc omci_classes[] = {
 	  ARRAY_SIZE(attrs_gem_iwtp), attrs_gem_iwtp },
 	{ OMCI_ME_GEM_PORT_CTP, "GEM-Port-CTP", 0, OMCI_ME_F_DATAPATH,
 	  ARRAY_SIZE(attrs_gem_ctp), attrs_gem_ctp },
+	{ OMCI_ME_GAL_ETH_PROFILE, "GAL-Eth-Profile", 0, 0,
+	  ARRAY_SIZE(attrs_gal_eth_profile), attrs_gal_eth_profile },
 	{ OMCI_ME_PRIORITY_QUEUE, "Priority-Queue", 0, 0,
 	  ARRAY_SIZE(attrs_pq), attrs_pq },
 	{ OMCI_ME_TRAFFIC_SCHEDULER, "Traffic-Scheduler", 0, 0,
 	  ARRAY_SIZE(attrs_sched), attrs_sched },
+	{ OMCI_ME_TRAFFIC_DESCRIPTOR, "Traffic-Descriptor", 0, 0,
+	  ARRAY_SIZE(attrs_traffic_desc), attrs_traffic_desc },
 	{ OMCI_ME_MCAST_GEM_IWTP, "MCast-GEM-IWTP", 0, OMCI_ME_F_DATAPATH,
 	  ARRAY_SIZE(attrs_mcast_gem_iwtp), attrs_mcast_gem_iwtp },
 	{ OMCI_ME_VEIP, "VEIP", 0, OMCI_ME_F_DATAPATH,
@@ -649,6 +690,11 @@ static void omci_mib_refresh_dynamic(struct xpon_omci_ctx *ctx,
 		u8 sync = ctx->mib_sync & 0xff;
 
 		omci_mib_write_attr(obj, 0, &sync, 1);
+	} else if (obj->class_id == OMCI_ME_IP_HOST_CFG) {
+		struct net_device *ndev = xpon_device_netdev(xpon);
+
+		if (ndev)
+			omci_mib_write_attr(obj, 1, ndev->dev_addr, ETH_ALEN);
 	}
 }
 
@@ -1242,6 +1288,51 @@ void omci_mib_apply_provisioning(struct xpon_omci_ctx *ctx,
 		omci_mib_reconcile_services(ctx);
 		break;
 
+	case OMCI_ME_GAL_ETH_PROFILE: {
+		u16 max_payload = 0;
+
+		if (!removed && omci_read_be16(obj, 0, &max_payload))
+			dev_dbg(xpon->parent,
+				"xpon%u: OMCI GAL Ethernet profile 0x%04x max_payload=%u\n",
+				xpon->id, obj->entity_id, max_payload);
+		break;
+	}
+
+	case OMCI_ME_TRAFFIC_DESCRIPTOR: {
+		__be32 cir = 0, pir = 0, cbs = 0, pbs = 0;
+		u8 cmode = 0, mtype = 0;
+
+		if (!removed) {
+			omci_mib_read_attr(obj, 0, &cir, 4);
+			omci_mib_read_attr(obj, 1, &pir, 4);
+			omci_mib_read_attr(obj, 2, &cbs, 4);
+			omci_mib_read_attr(obj, 3, &pbs, 4);
+			omci_mib_read_attr(obj, 4, &cmode, 1);
+			omci_mib_read_attr(obj, 7, &mtype, 1);
+			dev_dbg(xpon->parent,
+				"xpon%u: OMCI Traffic Descriptor 0x%04x cir=%u pir=%u cbs=%u pbs=%u colour=%u meter=%u\n",
+				xpon->id, obj->entity_id, be32_to_cpu(cir),
+				be32_to_cpu(pir), be32_to_cpu(cbs),
+				be32_to_cpu(pbs), cmode, mtype);
+		}
+		break;
+	}
+
+	case OMCI_ME_IP_HOST_CFG: {
+		u8 opts = 0, ip[4] = {}, mask[4] = {}, gw[4] = {};
+
+		if (!removed) {
+			omci_mib_read_attr(obj, 0, &opts, 1);
+			omci_mib_read_attr(obj, 3, ip, 4);
+			omci_mib_read_attr(obj, 4, mask, 4);
+			omci_mib_read_attr(obj, 5, gw, 4);
+			dev_dbg(xpon->parent,
+				"xpon%u: OMCI IP Host Config 0x%04x opts=%#x ip=%pI4 mask=%pI4 gw=%pI4\n",
+				xpon->id, obj->entity_id, opts, ip, mask, gw);
+		}
+		break;
+	}
+
 	default:
 		break;
 	}
@@ -1453,6 +1544,24 @@ void omci_mib_init_baseline(struct xpon_omci_ctx *ctx)
 				omci_mib_write_attr(obj, 7, &u16v, 2);
 			}
 		}
+	}
+
+	/* ME 134: IP Host Config Data (baseline instance 0 for OLT management queries) */
+	obj = omci_mib_create_obj(ctx, OMCI_ME_IP_HOST_CFG, 0);
+	if (obj) {
+		struct net_device *ndev = xpon_device_netdev(xpon);
+		u8 zero4[4] = {};
+
+		u8v = 0;
+		omci_mib_write_attr(obj, 0, &u8v, 1);
+		if (ndev)
+			omci_mib_write_attr(obj, 1, ndev->dev_addr, ETH_ALEN);
+		omci_mib_write_attr(obj, 3, zero4, 4);
+		omci_mib_write_attr(obj, 4, zero4, 4);
+		omci_mib_write_attr(obj, 5, zero4, 4);
+		omci_mib_write_attr(obj, 8, zero4, 4);
+		omci_mib_write_attr(obj, 9, zero4, 4);
+		omci_mib_write_attr(obj, 10, zero4, 4);
 	}
 
 	{

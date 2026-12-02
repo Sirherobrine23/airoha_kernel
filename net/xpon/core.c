@@ -952,20 +952,38 @@ void xpon_report_omcc(struct xpon_device *xpon, u16 onu_id,
 }
 EXPORT_SYMBOL_GPL(xpon_report_omcc);
 
-void xpon_report_dying_gasp(struct xpon_device *xpon)
+static void xpon_dying_gasp_work(struct work_struct *work)
 {
-	if (!xpon)
+	struct xpon_device *xpon =
+		container_of(work, struct xpon_device, dying_gasp_work);
+
+	if (READ_ONCE(xpon->unregistering) || !READ_ONCE(xpon->cfg.dying_gasp))
 		return;
 
-	if (xpon_mode_is_itu(xpon)) {
-		xpon_ploam_gpon_notify_dying_gasp(xpon);
+	if (xpon_mode_is_itu(xpon))
 		xpon_omci_send_dying_gasp(xpon);
-	} else if (xpon_mode_is_ieee(xpon)) {
+	else if (xpon_mode_is_ieee(xpon))
 		xpon_oam_send_dying_gasp(xpon);
-	}
 
 	if (xpon->ops->send_dying_gasp)
 		xpon->ops->send_dying_gasp(xpon);
+}
+
+void xpon_report_dying_gasp(struct xpon_device *xpon)
+{
+	if (!xpon || READ_ONCE(xpon->unregistering) ||
+	    !READ_ONCE(xpon->cfg.dying_gasp))
+		return;
+
+	/*
+	 * Send GPON PLOAM Dying Gasp immediately from hardirq context while
+	 * bulk capacitors still hold power; defer OMCI/OAM frames (which
+	 * allocate skbs and take mutex/BH locks) to the high-priority WQ.
+	 */
+	if (xpon_mode_is_itu(xpon))
+		xpon_ploam_gpon_notify_dying_gasp(xpon);
+
+	queue_work(system_highpri_wq, &xpon->dying_gasp_work);
 }
 EXPORT_SYMBOL_GPL(xpon_report_dying_gasp);
 
@@ -1018,6 +1036,7 @@ struct xpon_device *xpon_device_alloc(struct device *parent,
 
 	INIT_WORK(&xpon->reconcile_work, xpon_reconcile_work);
 	INIT_WORK(&xpon->notify_work, xpon_notify_work);
+	INIT_WORK(&xpon->dying_gasp_work, xpon_dying_gasp_work);
 
 	xpon->state.mode = desc->modes[0];
 	xpon->mode_selected = true;
@@ -1103,6 +1122,7 @@ void xpon_device_unregister(struct xpon_device *xpon)
 	mutex_unlock(&xpon_list_lock);
 
 	cancel_work_sync(&xpon->reconcile_work);
+	cancel_work_sync(&xpon->dying_gasp_work);
 
 	if (xpon->phy_sub) {
 		xpon_phy_unsubscribe(xpon->phy_sub);
