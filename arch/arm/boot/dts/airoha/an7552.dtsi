@@ -10,7 +10,6 @@
 #include <dt-bindings/soc/airoha,scu-ssr.h>
 #include <dt-bindings/thermal/thermal.h>
 #include <dt-bindings/phy/phy.h>
-#include <dt-bindings/phy/airoha,an7581-usb-phy.h>
 #include <dt-bindings/soc/airoha,soc-variant.h>
 
 / {
@@ -59,6 +58,65 @@
 		};
 	};
 
+	cpu_opp_table: opp-table {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-500000000 {
+			opp-hz = /bits/ 64 <500000000>;
+			opp-supported-hw = <AIROHA_CPU_HW_1G>;
+		};
+
+		opp-550000000 {
+			opp-hz = /bits/ 64 <550000000>;
+			opp-supported-hw = <AIROHA_CPU_HW_1G>;
+		};
+
+		opp-600000000 {
+			opp-hz = /bits/ 64 <600000000>;
+			opp-supported-hw = <AIROHA_CPU_HW_1G>;
+		};
+
+		opp-650000000 {
+			opp-hz = /bits/ 64 <650000000>;
+			opp-supported-hw = <AIROHA_CPU_HW_1G>;
+		};
+
+		opp-7000000000 {
+			opp-hz = /bits/ 64 <700000000>;
+			opp-supported-hw = <AIROHA_CPU_HW_1G>;
+		};
+
+		opp-7500000000 {
+			opp-hz = /bits/ 64 <750000000>;
+			opp-supported-hw = <AIROHA_CPU_HW_1G>;
+		};
+
+		opp-8000000000 {
+			opp-hz = /bits/ 64 <800000000>;
+			opp-supported-hw = <AIROHA_CPU_HW_1G>;
+		};
+
+		opp-8500000000 {
+			opp-hz = /bits/ 64 <850000000>;
+			opp-supported-hw = <AIROHA_CPU_HW_1G>;
+		};
+
+		opp-9000000000 {
+			opp-hz = /bits/ 64 <900000000>;
+			opp-supported-hw = <AIROHA_CPU_HW_1G>;
+		};
+
+		opp-9500000000 {
+			opp-hz = /bits/ 64 <950000000>;
+			opp-supported-hw = <AIROHA_CPU_HW_1G>;
+		};
+
+		opp-1000000000 {
+			opp-hz = /bits/ 64 <1000000000>;
+			opp-supported-hw = <AIROHA_CPU_HW_1G>;
+		};
+	};
 
 	cpus {
 		#address-cells = <1>;
@@ -79,9 +137,10 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			reg = <0x0>;
-			// operating-points-v2 = <&cpu_opp_table>;
+			operating-points-v2 = <&cpu_opp_table>;
 			enable-method = "psci";
-			clock-frequency = <80000000>;
+			clocks = <&scuclk EN7523_CLK_CPU>;
+			clock-names = "cpu";
 			next-level-cache = <&L2_0>;
 			#cooling-cells = <2>;
 		};
@@ -90,9 +149,10 @@
 			device_type = "cpu";
 			compatible = "arm,cortex-a53";
 			reg = <0x1>;
-			// operating-points-v2 = <&cpu_opp_table>;
+			operating-points-v2 = <&cpu_opp_table>;
 			enable-method = "psci";
-			clock-frequency = <80000000>;
+			clocks = <&scuclk EN7523_CLK_CPU>;
+			clock-names = "cpu";
 			next-level-cache = <&L2_0>;
 			#cooling-cells = <2>;
 		};
@@ -105,6 +165,11 @@
 	psci {
 		compatible = "arm,psci-0.2";
 		method = "smc";
+	};
+
+	pmu {
+		compatible = "arm,cortex-a15-pmu";
+		interrupts = <GIC_PPI 7 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
 	timer {
@@ -131,6 +196,13 @@
 		#interrupt-cells = <3>;
 		#address-cells = <0>;
 		interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_LOW>;
+
+		its: gic-its@09020000 {
+			compatible = "arm,gic-v3-its";
+			msi-controller;
+			#msi-cell = <1>;
+			reg = <0x090200000 0x20000>;
+		};
 	};
 
 	chip_scu: syscon@1fa20000 {
@@ -226,6 +298,20 @@
 					groups = "gpio11";
 				};
 			};
+
+			pcm1_pins: pcm1-pins {
+				mux {
+					function = "pcm";
+					groups = "pcm1";
+				};
+			};
+
+			pcm2_pins: pcm2-pins {
+				mux {
+					function = "pcm";
+					groups = "pcm2";
+				};
+			};
 		};
 
 		pwm: pwm {
@@ -260,6 +346,60 @@
 		compatible = "inside-secure,safexcel-eip93ies";
 		reg = <0x1fb70000 0x1000>;
 		interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	pcm0: pcm@1fbd0000 {
+		compatible = "airoha,en7523-pcm";
+		reg = <0x1fbd0000 0x1000>;
+		reg-names = "pcm";
+
+		interrupts = <GIC_SPI 27 IRQ_TYPE_LEVEL_HIGH>;
+
+		resets = <&scuclk EN7523_PCM1_RST>;
+		reset-names = "pcm";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&pcm1_pins>;
+
+		airoha,pcm-interface-control = <0xf5071306>;
+		airoha,tx-slot-config = <0x10301020 0x10501040
+					 0x10701060 0x10901080>;
+		airoha,rx-slot-config = <0x10301020 0x10501040
+					 0x10701060 0x10901080>;
+		airoha,dma-channel-mask = <0x0f>;
+
+		status = "disabled";
+	};
+
+	zsi0: zsi@1fbd1000 {
+		compatible = "airoha,en7523-zsi";
+		reg = <0x1fbd1000 0x1000>;
+		reg-names = "zsi";
+		resets = <&scuclk EN7523_PCM1_ZSI_ISI_RST>;
+		reset-names = "zsi";
+		clocks = <&scuclk EN7523_CLK_SLIC>;
+		clock-names = "slic";
+
+		#address-cells = <1>;
+		#size-cells = <0>;
+		airoha,zsi-gap-us = <5000>;
+		status = "disabled";
+	};
+
+	isi0: spi@1fbd1000 {
+		compatible = "airoha,en7523-isi-spi";
+		reg = <0x1fbd1000 0x1000>;
+		reg-names = "isi";
+		resets = <&scuclk EN7523_PCM1_ZSI_ISI_RST>;
+		reset-names = "isi";
+		clocks = <&scuclk EN7523_CLK_SLIC>;
+		clock-names = "slic";
+		airoha,scu = <&scuclk>;
+		airoha,chip-scu = <&chip_scu>;
+
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
 	};
 
 	uart1: serial@1fbf0000 {
@@ -397,7 +537,7 @@
 		reg = <0x1fad0000 0x1fff>;
 
 		airoha,scu = <&scuclk>;
-		airoha,usb2-monitor-clk-sel = <AIROHA_USB2_MONCLK_SEL1>;
+		airoha,usb2-monitor-clk-sel = <1>;
 		airoha,serdes-port = <AIROHA_SCU_SERDES_USB1>;
 
 		#phy-cells = <1>;
@@ -668,9 +808,13 @@
 			 <&scuclk EN7523_FE_PDMA_RST>,
 			 <&scuclk EN7523_FE_QDMA_RST>,
 			 <&scuclk EN7523_GDMP_RST>,
-			 <&scuclk EN7523_TDMA_RST>;
+			 <&scuclk EN7523_TDMA_RST>,
+			 <&scuclk EN7523_DUAL_HSI0_MAC_RST>,
+			 <&scuclk EN7523_DUAL_HSI1_MAC_RST>,
+			 <&scuclk EN7523_HSI_MAC_RST>;
 		reset-names = "fe", "pdma", "qdma",
-			      "gdmp", "tdma";
+			      "gdmp", "tdma",
+			      "hsi0-mac", "hsi1-mac", "hsi-mac";
 
 		interrupts = <GIC_SPI 37 IRQ_TYPE_LEVEL_HIGH>,
 			     <GIC_SPI 55 IRQ_TYPE_LEVEL_HIGH>,
