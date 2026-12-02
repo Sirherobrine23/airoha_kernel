@@ -591,7 +591,8 @@ static void omci_mib_reconcile_services(struct xpon_omci_ctx *ctx)
 		    omci_mib_read_attr(lan_port, 2, &lan_type, 1) != 1 ||
 		    !omci_read_be16(lan_port, 3, &uni_id))
 			continue;
-		if (lan_type != 1 && lan_type != 11) /* PPTP Eth UNI or VEIP */
+		/* PPTP Eth UNI (1), IP Host (2), or VEIP (11) */
+		if (lan_type != 1 && lan_type != 2 && lan_type != 11)
 			continue;
 
 		xa_for_each(&ctx->mib, idx2, wan_port) {
@@ -677,6 +678,45 @@ static void omci_mib_reconcile_services(struct xpon_omci_ctx *ctx)
 					  0xffff, 0xff, false, 0xffff, 0xff,
 					  false);
 		}
+	}
+
+	/* Pass 4: Downstream Multicast GEM IWTP (ME 281) + MCast Ops Profile (ME 309) */
+	xa_for_each(&ctx->mib, idx1, obj) {
+		struct omci_me_obj *mprof;
+		struct xpon_rule rule = {};
+		u16 gem = 0, alloc = 0, mc_vid = 0xffff;
+		u8 ds_tci[3] = {};
+
+		if (obj->class_id != OMCI_ME_MCAST_GEM_IWTP)
+			continue;
+		if (!omci_resolve_iwtp(ctx, obj->entity_id, true, &gem, &alloc))
+			continue;
+
+		xa_for_each(&ctx->mib, idx2, mprof) {
+			if (mprof->class_id != OMCI_ME_MCAST_OPS_PROFILE)
+				continue;
+			if (omci_mib_read_attr(mprof, 15, ds_tci, 3) == 3 &&
+			    ds_tci[0] != 0) {
+				u16 v = get_unaligned_be16(&ds_tci[1]) & 0x0fff;
+
+				if (v && v < 4095) {
+					mc_vid = v;
+					break;
+				}
+			}
+		}
+
+		rule.id = 0x10000000U | (++rule_seq & 0x0fffffffU);
+		rule.origin = XPON_UAPI_RULE_OMCI;
+		rule.dir = XPON_UAPI_RULE_DOWNSTREAM;
+		rule.priority = (mc_vid < 4096) ? 120 : 220;
+		rule.wire_id = gem;
+		rule.match.tag_count = (mc_vid < 4096) ? 1 : 0;
+		rule.match.outer_vid = mc_vid;
+		rule.match.outer_pcp = 0xff;
+		rule.match.inner_vid = 0xffff;
+		rule.match.inner_pcp = 0xff;
+		xpon_rule_apply(ctx->xpon, &rule);
 	}
 }
 
@@ -824,6 +864,7 @@ void omci_mib_apply_provisioning(struct xpon_omci_ctx *ctx,
 				"xpon%u: OMCI MCast Ops Profile 0x%04x igmp_ver=%u func=%u fast_leave=%u\n",
 				xpon->id, obj->entity_id, ver, func, fast_leave);
 		}
+		omci_mib_reconcile_services(ctx);
 		break;
 	}
 
@@ -838,6 +879,7 @@ void omci_mib_apply_provisioning(struct xpon_omci_ctx *ctx,
 				"xpon%u: OMCI MCast Sub Cfg 0x%04x me_type=%u profile=0x%04x\n",
 				xpon->id, obj->entity_id, me_type, prof_ptr);
 		}
+		omci_mib_reconcile_services(ctx);
 		break;
 	}
 
