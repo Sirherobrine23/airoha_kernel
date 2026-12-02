@@ -20,6 +20,7 @@ xpon-y := \
 
 xpon-$(CONFIG_XPON_OMCI) += \
 	omci/core.o \
+	omci/classes.o \
 	omci/mib.o \
 	omci/profiles.o
 

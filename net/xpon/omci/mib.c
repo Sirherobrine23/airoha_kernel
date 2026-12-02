@@ -6,6 +6,7 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/netdevice.h>
 #include <linux/slab.h>
@@ -43,549 +44,6 @@ static s16 nw_to_omci_dbm_2e3(u32 power_nw)
 	dbm_milli = shifts * 3010 +
 		    (s32)div_u64((p - 1000000ULL) * 3010ULL, 1000000U);
 	return clamp_t(s32, dbm_milli / 2, -32768, 32767);
-}
-
-/* ---------------- Table-Driven ME Descriptors ---------------- */
-
-static const struct omci_me_attr_desc attrs_onu_data[] = {
-	{ 1, 1, true, true, false },	/* MIB data sync */
-};
-
-static const struct omci_me_attr_desc attrs_cardholder[] = {
-	{ 1, 1, true, false, false },	/* Actual plug-in unit type */
-	{ 2, 1, true, true, false },	/* Expected plug-in unit type */
-	{ 3, 1, true, true, false },	/* Expected port count */
-	{ 4, 20, true, true, false },	/* Expected equipment ID */
-	{ 5, 20, true, false, false },	/* Actual equipment ID */
-	{ 6, 1, true, false, false },	/* Protection profile pointer */
-	{ 7, 1, true, true, false },	/* Invoke protection switch */
-	{ 8, 1, true, true, false },	/* ARC */
-	{ 9, 1, true, true, false },	/* ARC interval */
-};
-
-static const struct omci_me_attr_desc attrs_circuit_pack[] = {
-	{ 1, 1, true, true, true },	/* Type */
-	{ 2, 1, true, false, false },	/* Number of ports */
-	{ 3, 8, true, false, false },	/* Serial number */
-	{ 4, 14, true, false, false },	/* Version */
-	{ 5, 4, true, false, false },	/* Vendor ID */
-	{ 6, 1, true, true, false },	/* Administrative state */
-	{ 7, 1, true, false, false },	/* Operational state */
-	{ 8, 1, true, true, false },	/* Bridged or IP ind */
-	{ 9, 20, true, false, false },	/* Equipment ID */
-	{ 10, 1, true, true, false },	/* Card configuration */
-	{ 11, 1, true, false, false },	/* Total T-CONT buffer number */
-	{ 12, 1, true, false, false },	/* Total priority queue number */
-	{ 13, 1, true, false, false },	/* Total traffic scheduler number */
-};
-
-static const struct omci_me_attr_desc attrs_sw_image[] = {
-	{ 1, 14, true, false, false },	/* Version */
-	{ 2, 1, true, false, false },	/* Is committed */
-	{ 3, 1, true, false, false },	/* Is active */
-	{ 4, 1, true, false, false },	/* Is valid */
-};
-
-static const struct omci_me_attr_desc attrs_pptp_eth_uni[] = {
-	{ 1, 1, true, true, false },	/* Expected type */
-	{ 2, 1, true, false, false },	/* Sensed type */
-	{ 3, 1, true, true, false },	/* Auto detection config */
-	{ 4, 1, true, true, false },	/* Ethernet loopback config */
-	{ 5, 1, true, true, false },	/* Administrative state */
-	{ 6, 1, true, false, false },	/* Operational state */
-	{ 7, 1, true, false, false },	/* Configuration ind */
-	{ 8, 2, true, true, false },	/* Max frame size */
-	{ 9, 1, true, true, false },	/* DTE or DCE ind */
-	{ 10, 2, true, true, false },	/* Pause time */
-	{ 11, 1, true, true, false },	/* Bridged or IP ind */
-	{ 12, 1, true, true, false },	/* ARC */
-	{ 13, 1, true, true, false },	/* ARC interval */
-	{ 14, 1, true, true, false },	/* PPPoE filter */
-	{ 15, 1, true, true, false },	/* Power control */
-};
-
-static const struct omci_me_attr_desc attrs_mac_bridge_svc[] = {
-	{ 1, 1, true, true, true },	/* Spanning tree ind */
-	{ 2, 1, true, true, true },	/* Learning ind */
-	{ 3, 1, true, true, true },	/* Port bridging ind */
-	{ 4, 2, true, true, true },	/* Priority */
-	{ 5, 2, true, true, true },	/* Max age */
-	{ 6, 2, true, true, true },	/* Hello time */
-	{ 7, 2, true, true, true },	/* Forward delay */
-	{ 8, 1, true, true, true },	/* Unknown MAC discard */
-	{ 9, 1, true, true, true },	/* MAC learning depth */
-	{ 10, 4, true, true, true },	/* Dynamic filtering ageing time */
-};
-
-static const struct omci_me_attr_desc attrs_mac_bridge_port[] = {
-	{ 1, 2, true, true, true },	/* Bridge ID pointer */
-	{ 2, 1, true, true, true },	/* Port num */
-	{ 3, 1, true, true, true },	/* TP type */
-	{ 4, 2, true, true, true },	/* TP pointer */
-	{ 5, 2, true, true, true },	/* Port priority */
-	{ 6, 2, true, true, true },	/* Port path cost */
-	{ 7, 1, true, true, true },	/* Port spanning tree ind */
-	{ 8, 1, true, true, true },	/* Deprecated 1 */
-	{ 9, 1, true, true, true },	/* Deprecated 2 */
-	{ 10, 6, true, false, false },	/* Port MAC address */
-	{ 11, 2, true, true, false },	/* Outbound TD pointer */
-	{ 12, 2, true, true, false },	/* Inbound TD pointer */
-	{ 13, 1, true, true, true },	/* MAC learning depth */
-};
-
-static const struct omci_me_attr_desc attrs_vlan_tag_op[] = {
-	{ 1, 1, true, true, true },	/* Upstream VLAN tagging op mode */
-	{ 2, 2, true, true, true },	/* Upstream VLAN tagging TCI */
-	{ 3, 1, true, true, true },	/* Downstream VLAN tagging op mode */
-	{ 4, 1, true, true, true },	/* Association type */
-	{ 5, 2, true, true, true },	/* Associated ME pointer */
-};
-
-static const struct omci_me_attr_desc attrs_vlan_filter[] = {
-	{ 1, 24, true, true, true },	/* VLAN filter list (12 * u16) */
-	{ 2, 1, true, true, true },	/* Forward operation */
-	{ 3, 1, true, true, true },	/* Number of entries */
-};
-
-static const struct omci_me_attr_desc attrs_8021p_mapper[] = {
-	{ 1, 2, true, true, true },	/* TP pointer */
-	{ 2, 2, true, true, true },	/* IWTP pointer P-bit 0 */
-	{ 3, 2, true, true, true },	/* IWTP pointer P-bit 1 */
-	{ 4, 2, true, true, true },	/* IWTP pointer P-bit 2 */
-	{ 5, 2, true, true, true },	/* IWTP pointer P-bit 3 */
-	{ 6, 2, true, true, true },	/* IWTP pointer P-bit 4 */
-	{ 7, 2, true, true, true },	/* IWTP pointer P-bit 5 */
-	{ 8, 2, true, true, true },	/* IWTP pointer P-bit 6 */
-	{ 9, 2, true, true, true },	/* IWTP pointer P-bit 7 */
-	{ 10, 1, true, true, true },	/* Unmarked frame option */
-	{ 11, 24, true, true, false },	/* DSCP to P-bit mapping */
-	{ 12, 1, true, true, true },	/* Default P-bit marking */
-	{ 13, 1, true, true, true },	/* TP type */
-};
-
-static const struct omci_me_attr_desc attrs_olt_g[] = {
-	{ 1, 4, true, true, false },	/* OLT vendor ID */
-	{ 2, 20, true, true, false },	/* Equipment ID */
-	{ 3, 14, true, true, false },	/* Version */
-	{ 4, 14, true, true, false },	/* Time of day info */
-};
-
-static const struct omci_me_attr_desc attrs_ip_host_cfg[] = {
-	{ 1, 1, true, true, false },	/* IP options */
-	{ 2, 6, true, false, false },	/* MAC address */
-	{ 3, 25, true, true, false },	/* ONU identifier */
-	{ 4, 4, true, true, false },	/* IP address */
-	{ 5, 4, true, true, false },	/* Mask */
-	{ 6, 4, true, true, false },	/* Gateway */
-	{ 7, 4, true, true, false },	/* Primary DNS */
-	{ 8, 4, true, true, false },	/* Secondary DNS */
-	{ 9, 4, true, false, false },	/* Current address */
-	{ 10, 4, true, false, false },	/* Current mask */
-	{ 11, 4, true, false, false },	/* Current gateway */
-	{ 12, 4, true, false, false },	/* Current primary DNS */
-	{ 13, 4, true, false, false },	/* Current secondary DNS */
-	{ 14, 25, true, false, false },	/* Domain name */
-	{ 15, 25, true, false, false },	/* Host name */
-	{ 16, 2, true, true, false },	/* Relay agent options */
-};
-
-static const struct omci_me_attr_desc attrs_ext_vlan[] = {
-	{ 1, 1, true, true, true },	/* Association type */
-	{ 2, 2, true, false, false },	/* Received frame VLAN tagging op table max size */
-	{ 3, 2, true, true, false },	/* Input TPID */
-	{ 4, 2, true, true, false },	/* Output TPID */
-	{ 5, 1, true, true, false },	/* Downstream mode */
-	{ 6, 16, true, true, false },	/* Received frame VLAN tagging op table entry */
-	{ 7, 2, true, true, true },	/* Associated ME pointer */
-	{ 8, 24, true, true, false },	/* DSCP to P-bit mapping */
-};
-
-static const struct omci_me_attr_desc attrs_onu_g[] = {
-	{ 1, 4, true, false, false },	/* Vendor ID */
-	{ 2, 14, true, false, false },	/* Version */
-	{ 3, 8, true, false, false },	/* Serial number */
-	{ 4, 1, true, false, false },	/* Traffic management option */
-	{ 5, 1, true, false, false },	/* Deprecated */
-	{ 6, 1, true, true, false },	/* Battery backup */
-	{ 7, 1, true, true, false },	/* Administrative state */
-	{ 8, 1, true, false, false },	/* Operational state */
-	{ 9, 1, true, true, false },	/* ONU survival time */
-	{ 10, 24, true, false, false },	/* Logical ONU ID */
-	{ 11, 12, true, false, false },	/* Logical password */
-	{ 12, 1, true, true, false },	/* Credentials status */
-	{ 13, 2, true, false, false },	/* Extended TC-layer options */
-};
-
-static const struct omci_me_attr_desc attrs_onu2_g[] = {
-	{ 1, 20, true, false, false },	/* Equipment ID */
-	{ 2, 1, true, false, false },	/* OMCC version */
-	{ 3, 2, true, false, false },	/* Vendor product code */
-	{ 4, 1, true, false, false },	/* Security capability */
-	{ 5, 1, true, true, false },	/* Security mode */
-	{ 6, 2, true, false, false },	/* Total priority queue number */
-	{ 7, 1, true, false, false },	/* Total traffic scheduler number */
-	{ 8, 1, true, false, false },	/* Deprecated */
-	{ 9, 2, true, false, false },	/* Total GEM port-ID number */
-	{ 10, 4, true, true, false },	/* SysUpTime */
-	{ 11, 2, true, false, false },	/* Connectivity capability */
-	{ 12, 1, true, true, false },	/* Current connectivity mode */
-	{ 13, 2, true, false, false },	/* QoS configuration flexibility */
-	{ 14, 2, true, true, false },	/* Priority queue scale factor */
-};
-
-static const struct omci_me_attr_desc attrs_tcont[] = {
-	{ 1, 2, true, true, false },	/* Alloc-ID */
-	{ 2, 1, true, false, false },	/* Deprecated */
-	{ 3, 1, true, true, false },	/* Policy */
-};
-
-static const struct omci_me_attr_desc attrs_ani_g[] = {
-	{ 1, 1, true, false, false },	/* SR indication */
-	{ 2, 2, true, false, false },	/* Total T-CONT number */
-	{ 3, 2, true, true, false },	/* GEM block length */
-	{ 4, 1, true, false, false },	/* Piggyback DBA reporting */
-	{ 5, 1, true, false, false },	/* Deprecated */
-	{ 6, 1, true, true, false },	/* SF threshold */
-	{ 7, 1, true, true, false },	/* SD threshold */
-	{ 8, 1, true, true, false },	/* ARC */
-	{ 9, 1, true, true, false },	/* ARC interval */
-	{ 10, 2, true, false, false },	/* Optical signal level (RX, 0.002 dBm) */
-	{ 11, 1, true, true, false },	/* Lower optical threshold */
-	{ 12, 1, true, true, false },	/* Upper optical threshold */
-	{ 13, 1, true, false, false },	/* ONU response time */
-	{ 14, 2, true, false, false },	/* Transmit optical level (TX, 0.002 dBm) */
-	{ 15, 1, true, true, false },	/* Lower transmit power threshold */
-	{ 16, 1, true, true, false },	/* Upper transmit power threshold */
-};
-
-static const struct omci_me_attr_desc attrs_gem_iwtp[] = {
-	{ 1, 2, true, true, true },	/* GEM port network CTP connectivity ptr */
-	{ 2, 1, true, true, true },	/* Interworking option */
-	{ 3, 2, true, true, true },	/* Service profile pointer */
-	{ 4, 2, true, true, true },	/* Interworking TP pointer */
-	{ 5, 1, true, false, false },	/* PPTP counter */
-	{ 6, 1, true, false, false },	/* Operational state */
-	{ 7, 2, true, true, true },	/* GAL profile pointer */
-	{ 8, 1, true, true, false },	/* GAL loopback configuration */
-};
-
-static const struct omci_me_attr_desc attrs_gem_ctp[] = {
-	{ 1, 2, true, true, true },	/* Port-ID */
-	{ 2, 2, true, true, true },	/* T-CONT pointer */
-	{ 3, 1, true, true, true },	/* Direction (1=UNI->ANI,2=ANI->UNI,3=bidir) */
-	{ 4, 2, true, true, true },	/* Traffic management pointer US */
-	{ 5, 2, true, true, true },	/* Traffic descriptor profile ptr US */
-	{ 6, 1, true, false, false },	/* UNI counter */
-	{ 7, 2, true, true, true },	/* Priority queue pointer DS */
-	{ 8, 1, true, false, false },	/* Encryption state */
-	{ 9, 2, true, true, true },	/* Traffic descriptor profile ptr DS */
-	{ 10, 1, true, true, false },	/* Encryption key ring */
-};
-
-static const struct omci_me_attr_desc attrs_gal_eth_profile[] = {
-	{ 1, 2, true, true, true },	/* Maximum GEM payload size */
-};
-
-static const struct omci_me_attr_desc attrs_traffic_desc[] = {
-	{ 1, 4, true, true, true },	/* CIR (bytes/s) */
-	{ 2, 4, true, true, true },	/* PIR (bytes/s) */
-	{ 3, 4, true, true, true },	/* CBS (bytes) */
-	{ 4, 4, true, true, true },	/* PBS (bytes) */
-	{ 5, 1, true, true, true },	/* Colour mode */
-	{ 6, 1, true, true, true },	/* Ingress colour marking */
-	{ 7, 1, true, true, true },	/* Egress colour marking */
-	{ 8, 1, true, true, true },	/* Meter type */
-};
-
-static const struct omci_me_attr_desc attrs_mcast_gem_iwtp[] = {
-	{ 1, 2, true, true, true },	/* GEM port network CTP connectivity ptr */
-	{ 2, 1, true, true, true },	/* Interworking option */
-	{ 3, 2, true, true, true },	/* Service profile pointer */
-	{ 4, 2, true, true, true },	/* Not used 1 */
-	{ 5, 1, true, false, false },	/* PPTP counter */
-	{ 6, 1, true, false, false },	/* Operational state */
-	{ 7, 2, true, true, true },	/* GAL profile pointer */
-	{ 8, 1, true, true, true },	/* Not used 2 */
-};
-
-static const struct omci_me_attr_desc attrs_pq[] = {
-	{ 1, 1, true, false, false },	/* Queue configuration option */
-	{ 2, 2, true, false, false },	/* Max queue size */
-	{ 3, 2, true, true, false },	/* Allocated queue size */
-	{ 4, 2, true, true, false },	/* Discard-block counter reset interval */
-	{ 5, 2, true, true, false },	/* Threshold value for discarded blocks */
-	{ 6, 4, true, true, false },	/* Related port */
-	{ 7, 2, true, true, false },	/* Traffic scheduler pointer */
-	{ 8, 1, true, true, false },	/* Weight */
-};
-
-static const struct omci_me_attr_desc attrs_sched[] = {
-	{ 1, 2, true, false, false },	/* T-CONT pointer */
-	{ 2, 2, true, false, false },	/* Traffic scheduler pointer */
-	{ 3, 1, true, true, false },	/* Policy */
-	{ 4, 1, true, true, false },	/* Priority/weight */
-};
-
-static const struct omci_me_attr_desc attrs_veip[] = {
-	{ 1, 1, true, true, false },	/* Administrative state */
-	{ 2, 1, true, false, false },	/* Operational state */
-	{ 3, 25, true, true, false },	/* Interdomain name */
-	{ 4, 2, true, false, false },	/* TCP/UDP pointer */
-	{ 5, 2, true, false, false },	/* IANA assigned port */
-};
-
-/* Vendor-specific ME layouts (matching airoha_all) */
-static const struct omci_me_attr_desc attrs_zte_ext_onu_g[] = {
-	{ 1, 2, true, true, false },
-	{ 2, 2, true, true, false },
-	{ 3, 14, true, false, false },
-	{ 4, 25, true, false, false },
-};
-
-static const struct omci_me_attr_desc attrs_huawei_350[] = {
-	{ 1, 2, true, true, false },
-	{ 2, 2, true, true, false },
-	{ 3, 2, true, true, false },
-	{ 4, 2, true, true, false },
-	{ 5, 2, true, true, false },
-	{ 6, 2, true, true, false },
-	{ 7, 2, true, true, false },
-	{ 8, 2, true, true, false },
-	{ 9, 2, true, true, false },
-	{ 10, 2, true, true, false },
-	{ 11, 2, true, true, false },
-	{ 12, 2, true, true, false },
-	{ 13, 2, true, true, false },
-	{ 14, 4, true, true, false },
-	{ 15, 6, true, true, false },
-	{ 16, 2, true, true, false },
-};
-
-static const struct omci_me_attr_desc attrs_huawei_353[] = {
-	{ 1, 14, true, false, false },
-	{ 2, 1, true, false, false },
-	{ 3, 1, true, false, false },
-	{ 4, 1, true, false, false },
-	{ 5, 4, true, false, false },
-};
-
-static const struct omci_me_attr_desc attrs_huawei_370[] = {
-	{ 1, 2, true, true, false },
-	{ 2, 4, true, true, false },
-	{ 3, 4, true, true, false },
-};
-
-static const struct omci_me_attr_desc attrs_huawei_373[] = {
-	{ 1, 1, true, true, false },
-	{ 2, 25, true, true, false },
-	{ 3, 25, true, true, false },
-	{ 4, 25, true, true, false },
-	{ 5, 25, true, true, false },
-	{ 6, 25, true, true, false },
-	{ 7, 25, true, true, false },
-	{ 8, 25, true, true, false },
-	{ 9, 25, true, true, false },
-	{ 10, 25, true, true, false },
-	{ 11, 25, true, true, false },
-	{ 12, 25, true, true, false },
-	{ 13, 25, true, true, false },
-	{ 14, 25, true, true, false },
-	{ 15, 25, true, true, false },
-	{ 16, 25, true, true, false },
-};
-
-static const struct omci_me_attr_desc attrs_nokia_65295[] = {
-	{ 1, 1, true, false, false },
-	{ 2, 2, true, false, false },
-	{ 3, 1, true, false, false },
-	{ 4, 2, true, false, false },
-	{ 5, 1, true, false, false },
-	{ 6, 2, true, false, false },
-	{ 7, 1, true, false, false },
-	{ 8, 2, true, false, false },
-	{ 9, 1, true, false, false },
-	{ 10, 2, true, false, false },
-};
-
-static const struct omci_me_attr_desc attrs_nokia_65296[] = {
-	{ 1, 1, true, true, false },
-	{ 2, 1, true, true, false },
-	{ 3, 4, true, false, false },
-	{ 4, 1, true, true, false },
-	{ 5, 1, true, true, false },
-	{ 6, 1, true, true, false },
-	{ 7, 4, true, false, false },
-	{ 8, 1, true, false, false },
-	{ 9, 1, true, true, false },
-	{ 10, 12, true, false, false },
-	{ 11, 4, true, false, false },
-	{ 12, 25, true, false, false },
-};
-
-static const struct omci_me_attr_desc attrs_nokia_65297[] = {
-	{ 1, 1, true, true, false },
-	{ 2, 1, true, true, false },
-	{ 3, 2, true, true, false },
-	{ 4, 1, true, true, false },
-	{ 5, 1, true, true, false },
-	{ 6, 1, true, true, false },
-	{ 7, 1, true, true, false },
-};
-
-static const struct omci_me_attr_desc attrs_nokia_65300[] = {
-	{ 1, 2, true, true, true },
-	{ 2, 4, true, false, false },
-	{ 3, 4, true, false, false },
-};
-
-static const struct omci_me_attr_desc attrs_nokia_65305[] = {
-	{ 1, 1, true, true, true },
-	{ 2, 6, true, true, false },
-};
-
-static const struct omci_me_attr_desc attrs_nokia_65306[] = {
-	{ 1, 19, true, true, true },
-};
-
-static const struct omci_me_attr_desc attrs_ctc_65408[] = {
-	{ 1, 1, true, true, false },
-	{ 2, 1, true, true, false },
-	{ 3, 2, true, true, false },
-};
-
-static const struct omci_me_attr_desc attrs_ctc_65527[] = {
-	{ 1, 4, true, true, false },
-	{ 2, 25, true, true, false },
-	{ 3, 5, true, true, false },
-};
-
-static const struct omci_me_class_desc omci_classes[] = {
-	{ OMCI_ME_ONU_DATA, "ONU-Data", 0, OMCI_ME_F_NO_FAKE,
-	  ARRAY_SIZE(attrs_onu_data), attrs_onu_data },
-	{ OMCI_ME_CARDHOLDER, "Cardholder", 0, 0,
-	  ARRAY_SIZE(attrs_cardholder), attrs_cardholder },
-	{ OMCI_ME_CIRCUIT_PACK, "CircuitPack", 0, 0,
-	  ARRAY_SIZE(attrs_circuit_pack), attrs_circuit_pack },
-	{ OMCI_ME_SOFTWARE_IMAGE, "SoftwareImage", 0, 0,
-	  ARRAY_SIZE(attrs_sw_image), attrs_sw_image },
-	{ OMCI_ME_PPTP_ETH_UNI, "PPTP-Eth-UNI", 0, OMCI_ME_F_DATAPATH,
-	  ARRAY_SIZE(attrs_pptp_eth_uni), attrs_pptp_eth_uni },
-	{ OMCI_ME_MAC_BRIDGE_SVC, "MAC-Bridge-Svc", 0, OMCI_ME_F_DATAPATH,
-	  ARRAY_SIZE(attrs_mac_bridge_svc), attrs_mac_bridge_svc },
-	{ OMCI_ME_MAC_BRIDGE_PORT, "MAC-Bridge-Port", 0, OMCI_ME_F_DATAPATH,
-	  ARRAY_SIZE(attrs_mac_bridge_port), attrs_mac_bridge_port },
-	{ OMCI_ME_VLAN_TAG_OP_CFG, "VLAN-Tag-Op", 0, OMCI_ME_F_DATAPATH,
-	  ARRAY_SIZE(attrs_vlan_tag_op), attrs_vlan_tag_op },
-	{ OMCI_ME_VLAN_TAG_FILTER, "VLAN-Tag-Filter", 0, OMCI_ME_F_DATAPATH,
-	  ARRAY_SIZE(attrs_vlan_filter), attrs_vlan_filter },
-	{ OMCI_ME_IEEE_8021P_MAPPER, "802.1p-Mapper", 0, OMCI_ME_F_DATAPATH,
-	  ARRAY_SIZE(attrs_8021p_mapper), attrs_8021p_mapper },
-	{ OMCI_ME_OLT_G, "OLT-G", 0, OMCI_ME_F_NO_FAKE,
-	  ARRAY_SIZE(attrs_olt_g), attrs_olt_g },
-	{ OMCI_ME_IP_HOST_CFG, "IP-Host-Config", 0, 0,
-	  ARRAY_SIZE(attrs_ip_host_cfg), attrs_ip_host_cfg },
-	{ OMCI_ME_EXT_VLAN_TAG_OP, "Ext-VLAN-Tag-Op", 0, OMCI_ME_F_DATAPATH,
-	  ARRAY_SIZE(attrs_ext_vlan), attrs_ext_vlan },
-	{ OMCI_ME_ONU_G, "ONU-G", 0, OMCI_ME_F_NO_FAKE,
-	  ARRAY_SIZE(attrs_onu_g), attrs_onu_g },
-	{ OMCI_ME_ONU2_G, "ONU2-G", 0, OMCI_ME_F_NO_FAKE,
-	  ARRAY_SIZE(attrs_onu2_g), attrs_onu2_g },
-	{ OMCI_ME_TCONT, "T-CONT", 0, OMCI_ME_F_DATAPATH,
-	  ARRAY_SIZE(attrs_tcont), attrs_tcont },
-	{ OMCI_ME_ANI_G, "ANI-G", 0, OMCI_ME_F_NO_FAKE,
-	  ARRAY_SIZE(attrs_ani_g), attrs_ani_g },
-	{ OMCI_ME_GEM_IWTP, "GEM-IWTP", 0, OMCI_ME_F_DATAPATH,
-	  ARRAY_SIZE(attrs_gem_iwtp), attrs_gem_iwtp },
-	{ OMCI_ME_GEM_PORT_CTP, "GEM-Port-CTP", 0, OMCI_ME_F_DATAPATH,
-	  ARRAY_SIZE(attrs_gem_ctp), attrs_gem_ctp },
-	{ OMCI_ME_GAL_ETH_PROFILE, "GAL-Eth-Profile", 0, 0,
-	  ARRAY_SIZE(attrs_gal_eth_profile), attrs_gal_eth_profile },
-	{ OMCI_ME_PRIORITY_QUEUE, "Priority-Queue", 0, 0,
-	  ARRAY_SIZE(attrs_pq), attrs_pq },
-	{ OMCI_ME_TRAFFIC_SCHEDULER, "Traffic-Scheduler", 0, 0,
-	  ARRAY_SIZE(attrs_sched), attrs_sched },
-	{ OMCI_ME_TRAFFIC_DESCRIPTOR, "Traffic-Descriptor", 0, 0,
-	  ARRAY_SIZE(attrs_traffic_desc), attrs_traffic_desc },
-	{ OMCI_ME_MCAST_GEM_IWTP, "MCast-GEM-IWTP", 0, OMCI_ME_F_DATAPATH,
-	  ARRAY_SIZE(attrs_mcast_gem_iwtp), attrs_mcast_gem_iwtp },
-	{ OMCI_ME_VEIP, "VEIP", 0, OMCI_ME_F_DATAPATH,
-	  ARRAY_SIZE(attrs_veip), attrs_veip },
-
-	/* ZTE vendor MEs */
-	{ OMCI_ME_ZTE_EXT_ONU_G, "ZTE-Ext-ONU-G",
-	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_ZTE),
-	  OMCI_ME_F_VENDOR | OMCI_ME_F_NO_FAKE,
-	  ARRAY_SIZE(attrs_zte_ext_onu_g), attrs_zte_ext_onu_g },
-
-	/* Huawei vendor MEs */
-	{ OMCI_ME_HUAWEI_MGMT, "Huawei-ONU-Mgmt",
-	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_HUAWEI), OMCI_ME_F_VENDOR,
-	  ARRAY_SIZE(attrs_huawei_350), attrs_huawei_350 },
-	{ OMCI_ME_HUAWEI_VOIP_IMG, "Huawei-VoIP-Image",
-	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_HUAWEI), OMCI_ME_F_VENDOR,
-	  ARRAY_SIZE(attrs_huawei_353), attrs_huawei_353 },
-	{ OMCI_ME_HUAWEI_QUEUE, "Huawei-UNI-QoS",
-	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_HUAWEI), OMCI_ME_F_VENDOR,
-	  ARRAY_SIZE(attrs_huawei_370), attrs_huawei_370 },
-	{ OMCI_ME_HUAWEI_PRODUCT_ID, "Huawei-Product-ID",
-	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_HUAWEI), OMCI_ME_F_VENDOR,
-	  ARRAY_SIZE(attrs_huawei_373), attrs_huawei_373 },
-
-	/* Nokia/ALCL vendor MEs */
-	{ OMCI_ME_NOKIA_OPTICAL_SUP, "Nokia-Optical-Sup",
-	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_NOKIA_ALCL), OMCI_ME_F_VENDOR,
-	  ARRAY_SIZE(attrs_nokia_65295), attrs_nokia_65295 },
-	{ OMCI_ME_NOKIA_ONT_GENERIC_V2, "Nokia-ONT-Gen-V2",
-	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_NOKIA_ALCL), OMCI_ME_F_VENDOR,
-	  ARRAY_SIZE(attrs_nokia_65296), attrs_nokia_65296 },
-	{ OMCI_ME_NOKIA_UNI_SUPP_V2, "Nokia-UNI-Supp-V2",
-	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_NOKIA_ALCL), OMCI_ME_F_VENDOR,
-	  ARRAY_SIZE(attrs_nokia_65297), attrs_nokia_65297 },
-	{ OMCI_ME_NOKIA_GEM_PM_PART2, "Nokia-GEM-PM2",
-	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_NOKIA_ALCL), OMCI_ME_F_VENDOR,
-	  ARRAY_SIZE(attrs_nokia_65300), attrs_nokia_65300 },
-	{ OMCI_ME_NOKIA_VLAN_DS_SUPP, "Nokia-VLAN-DS-Supp",
-	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_NOKIA_ALCL), OMCI_ME_F_VENDOR,
-	  ARRAY_SIZE(attrs_nokia_65305), attrs_nokia_65305 },
-	{ OMCI_ME_NOKIA_VLAN_US_POLICER, "Nokia-VLAN-US-Policer",
-	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_NOKIA_ALCL), OMCI_ME_F_VENDOR,
-	  ARRAY_SIZE(attrs_nokia_65306), attrs_nokia_65306 },
-
-	/* CTC extension MEs */
-	{ OMCI_ME_CTC_EXT_ONU_G, "CTC-Ext-ONU-G", 0,
-	  OMCI_ME_F_VENDOR | OMCI_ME_F_CTC,
-	  ARRAY_SIZE(attrs_ctc_65408), attrs_ctc_65408 },
-	{ OMCI_ME_CTC_OLT_LOCATION, "CTC-OLT-Location", 0,
-	  OMCI_ME_F_VENDOR | OMCI_ME_F_CTC,
-	  ARRAY_SIZE(attrs_ctc_65527), attrs_ctc_65527 },
-};
-
-const struct omci_me_class_desc *omci_find_class(u16 class_id)
-{
-	size_t i;
-
-	for (i = 0; i < ARRAY_SIZE(omci_classes); i++) {
-		if (omci_classes[i].class_id == class_id)
-			return &omci_classes[i];
-	}
-	return NULL;
-}
-
-const struct omci_me_class_desc *omci_find_class_profile(u8 profile, u16 class_id)
-{
-	size_t i;
-
-	for (i = 0; i < ARRAY_SIZE(omci_classes); i++) {
-		const struct omci_me_class_desc *d = &omci_classes[i];
-
-		if (d->class_id != class_id)
-			continue;
-		if (!d->profile_mask)
-			return d;
-		if (profile && (d->profile_mask & OMCI_PROFILE_BIT(profile)))
-			return d;
-	}
-	return NULL;
 }
 
 struct omci_me_obj *omci_mib_find(struct xpon_omci_ctx *ctx,
@@ -695,6 +153,23 @@ static void omci_mib_refresh_dynamic(struct xpon_omci_ctx *ctx,
 
 		if (ndev)
 			omci_mib_write_attr(obj, 1, ndev->dev_addr, ETH_ALEN);
+	} else if (obj->class_id == OMCI_ME_MAC_BRIDGE_CFG) {
+		struct net_device *ndev = xpon_device_netdev(xpon);
+
+		if (ndev)
+			omci_mib_write_attr(obj, 0, ndev->dev_addr, ETH_ALEN);
+	} else if (obj->class_id == OMCI_ME_ONU2_G) {
+		__be32 uptime = cpu_to_be32(
+			(u32)div_u64(ktime_to_ms(ktime_get_boottime()), 10));
+
+		omci_mib_write_attr(obj, 9, &uptime, 4);
+	} else if (obj->class_id == OMCI_ME_CTC_LOID_AUTH) {
+		struct xpon_identity id;
+
+		xpon_device_get_identity(xpon, &id);
+		omci_mib_write_attr(obj, 1, id.loid, strnlen(id.loid, 24));
+		omci_mib_write_attr(obj, 2, id.loid_password,
+				    strnlen(id.loid_password, 12));
 	}
 }
 
@@ -1277,16 +752,119 @@ void omci_mib_apply_provisioning(struct xpon_omci_ctx *ctx,
 		break;
 	}
 
+	case OMCI_ME_MAC_BRIDGE_SVC: {
+		if (removed) {
+			omci_mib_delete_obj(ctx, OMCI_ME_MAC_BRIDGE_CFG,
+					    obj->entity_id);
+		} else {
+			struct omci_me_obj *cfg;
+
+			cfg = omci_mib_create_obj(ctx, OMCI_ME_MAC_BRIDGE_CFG,
+						  obj->entity_id);
+			if (cfg) {
+				struct net_device *ndev = xpon_device_netdev(xpon);
+
+				if (ndev)
+					omci_mib_write_attr(cfg, 0, ndev->dev_addr,
+							    ETH_ALEN);
+			}
+		}
+		break;
+	}
+
+	case OMCI_ME_MAC_BRIDGE_PORT: {
+		static const u16 port_children[] = {
+			OMCI_ME_MAC_BRIDGE_PORT_DESIG,
+			OMCI_ME_MAC_BRIDGE_PORT_FILTER,
+			OMCI_ME_MAC_BRIDGE_PORT_TABLE,
+			OMCI_ME_MAC_BRIDGE_PORT_PREASS,
+		};
+		size_t i;
+
+		for (i = 0; i < ARRAY_SIZE(port_children); i++) {
+			if (removed)
+				omci_mib_delete_obj(ctx, port_children[i],
+						    obj->entity_id);
+			else
+				omci_mib_create_obj(ctx, port_children[i],
+						    obj->entity_id);
+		}
+		omci_mib_reconcile_services(ctx);
+		break;
+	}
+
 	case OMCI_ME_GEM_IWTP:
 	case OMCI_ME_MCAST_GEM_IWTP:
 	case OMCI_ME_IEEE_8021P_MAPPER:
-	case OMCI_ME_MAC_BRIDGE_PORT:
 	case OMCI_ME_VLAN_TAG_FILTER:
 	case OMCI_ME_VLAN_TAG_OP_CFG:
 	case OMCI_ME_EXT_VLAN_TAG_OP:
 	case OMCI_ME_VEIP:
 		omci_mib_reconcile_services(ctx);
 		break;
+
+	case OMCI_ME_UNI_G: {
+		u8 admin = 0;
+
+		if (!removed && omci_mib_read_attr(obj, 1, &admin, 1) == 1)
+			dev_dbg(xpon->parent,
+				"xpon%u: OMCI UNI-G 0x%04x admin=%u\n",
+				xpon->id, obj->entity_id, admin);
+		break;
+	}
+
+	case OMCI_ME_MCAST_OPS_PROFILE: {
+		u8 ver = 0, func = 0, fast_leave = 0;
+
+		if (!removed) {
+			omci_mib_read_attr(obj, 0, &ver, 1);
+			omci_mib_read_attr(obj, 1, &func, 1);
+			omci_mib_read_attr(obj, 2, &fast_leave, 1);
+			dev_dbg(xpon->parent,
+				"xpon%u: OMCI MCast Ops Profile 0x%04x igmp_ver=%u func=%u fast_leave=%u\n",
+				xpon->id, obj->entity_id, ver, func, fast_leave);
+		}
+		break;
+	}
+
+	case OMCI_ME_MCAST_SUB_CFG_INFO: {
+		u8 me_type = 0;
+		u16 prof_ptr = 0;
+
+		if (!removed) {
+			omci_mib_read_attr(obj, 0, &me_type, 1);
+			omci_read_be16(obj, 1, &prof_ptr);
+			dev_dbg(xpon->parent,
+				"xpon%u: OMCI MCast Sub Cfg 0x%04x me_type=%u profile=0x%04x\n",
+				xpon->id, obj->entity_id, me_type, prof_ptr);
+		}
+		break;
+	}
+
+	case OMCI_ME_TIME_STATUS_MSG: {
+		u8 domain = 0, clock_cls = 0;
+		__be16 utc_off = 0;
+
+		if (!removed) {
+			omci_mib_read_attr(obj, 0, &domain, 1);
+			omci_mib_read_attr(obj, 2, &utc_off, 2);
+			omci_mib_read_attr(obj, 4, &clock_cls, 1);
+			dev_dbg(xpon->parent,
+				"xpon%u: OMCI Time Status Msg domain=%u utc_off=%u clock_class=%u\n",
+				xpon->id, domain, be16_to_cpu(utc_off), clock_cls);
+		}
+		break;
+	}
+
+	case OMCI_ME_CTC_LOID_AUTH: {
+		u8 status = 0;
+
+		if (!removed && omci_mib_read_attr(obj, 3, &status, 1) == 1)
+			dev_info(xpon->parent,
+				 "xpon%u: OMCI CTC LOID auth status=%u\n",
+				 xpon->id, status);
+		break;
+	}
 
 	case OMCI_ME_GAL_ETH_PROFILE: {
 		u16 max_payload = 0;
@@ -1511,6 +1089,12 @@ void omci_mib_init_baseline(struct xpon_omci_ctx *ctx)
 			omci_mib_write_attr(obj, 0, &u8v, 1); /* unlocked */
 			omci_mib_write_attr(obj, 1, &u8v, 1); /* enabled */
 		}
+		obj = omci_mib_create_obj(ctx, OMCI_ME_UNI_G, 0x0a01);
+		if (obj) {
+			u8v = 0;
+			omci_mib_write_attr(obj, 1, &u8v, 1); /* unlocked */
+			omci_mib_write_attr(obj, 2, &u8v, 1); /* OMCI only */
+		}
 	} else {
 		unsigned int cnt = unis ? unis : 1;
 
@@ -1543,8 +1127,24 @@ void omci_mib_init_baseline(struct xpon_omci_ctx *ctx)
 				u16v = cpu_to_be16(1518);
 				omci_mib_write_attr(obj, 7, &u16v, 2);
 			}
+			obj = omci_mib_create_obj(ctx, OMCI_ME_UNI_G,
+						  0x0100 + i);
+			if (obj) {
+				u8v = 0;
+				omci_mib_write_attr(obj, 1, &u8v, 1); /* unlocked */
+				omci_mib_write_attr(obj, 2, &u8v, 1); /* OMCI only */
+			}
 		}
 	}
+
+	/* ME 133: ONU Power Shedding */
+	omci_mib_create_obj(ctx, OMCI_ME_ONU_POWER_SHEDDING, 0);
+
+	/* ME 287: OMCI self-description (excluded from MIB upload) */
+	omci_mib_create_obj(ctx, OMCI_ME_OMCI, 0);
+
+	/* ME 440: Time Status Message */
+	omci_mib_create_obj(ctx, OMCI_ME_TIME_STATUS_MSG, 0);
 
 	/* ME 134: IP Host Config Data (baseline instance 0 for OLT management queries) */
 	obj = omci_mib_create_obj(ctx, OMCI_ME_IP_HOST_CFG, 0);
@@ -1808,25 +1408,62 @@ void omci_mib_reconcile_profile(struct xpon_omci_ctx *ctx, u8 old_profile,
 
 void omci_mib_sync_ctc_extension(struct xpon_omci_ctx *ctx)
 {
+	static const u16 ctc_classes[] = {
+		OMCI_ME_CTC_OLT_LOCATION,
+		OMCI_ME_CTC_ONU_CAPABILITY,
+		OMCI_ME_CTC_LOID_AUTH,
+	};
 	struct xpon_device *xpon = ctx->xpon;
+	struct xpon_identity id;
 	struct omci_me_obj *obj;
 	bool enable;
+	u8 onu_type, u8v;
+	size_t i;
 
 	mutex_lock(&xpon->cfg_lock);
 	enable = xpon->cfg.ctc_extension;
+	onu_type = xpon->cfg.onu_type;
 	mutex_unlock(&xpon->cfg_lock);
 
 	if (enable) {
+		xpon_device_get_identity(xpon, &id);
+
 		obj = omci_mib_create_obj(ctx, OMCI_ME_CTC_OLT_LOCATION, 0);
 		if (obj)
 			obj->seeded = true;
-	} else {
-		obj = xa_erase(&ctx->mib,
-			       omci_mib_key(OMCI_ME_CTC_OLT_LOCATION, 0));
+
+		obj = omci_mib_create_obj(ctx, OMCI_ME_CTC_ONU_CAPABILITY, 0);
 		if (obj) {
-			kfree(obj);
-			if (ctx->mib_objects)
-				ctx->mib_objects--;
+			obj->seeded = true;
+			omci_mib_write_attr(obj, 0, "CTC ", 4);
+			u8v = 0x30; /* CTC 3.0 */
+			omci_mib_write_attr(obj, 1, &u8v, 1);
+			u8v = (onu_type == XPON_ONU_TYPE_HGU) ? 1 : 0;
+			omci_mib_write_attr(obj, 2, &u8v, 1);
+			u8v = 0;
+			omci_mib_write_attr(obj, 3, &u8v, 1);
+		}
+
+		obj = omci_mib_create_obj(ctx, OMCI_ME_CTC_LOID_AUTH, 0);
+		if (obj) {
+			obj->seeded = true;
+			omci_mib_write_attr(obj, 0, "CTC ", 4);
+			omci_mib_write_attr(obj, 1, id.loid,
+					    strnlen(id.loid, 24));
+			omci_mib_write_attr(obj, 2, id.loid_password,
+					    strnlen(id.loid_password, 12));
+			u8v = 0;
+			omci_mib_write_attr(obj, 3, &u8v, 1);
+		}
+	} else {
+		for (i = 0; i < ARRAY_SIZE(ctc_classes); i++) {
+			obj = xa_erase(&ctx->mib,
+				       omci_mib_key(ctc_classes[i], 0));
+			if (obj) {
+				kfree(obj);
+				if (ctx->mib_objects)
+					ctx->mib_objects--;
+			}
 		}
 	}
 }
@@ -1854,7 +1491,12 @@ u16 omci_mib_prepare_upload(struct xpon_omci_ctx *ctx)
 		return 0;
 
 	xa_for_each(&ctx->mib, idx, obj) {
+		const struct omci_me_class_desc *desc =
+			omci_find_class(obj->class_id);
 		u16 rem = obj->present_mask;
+
+		if (desc && (desc->flags & OMCI_ME_F_NO_UPLOAD))
+			continue;
 
 		if (!rem) {
 			if (count < cap) {

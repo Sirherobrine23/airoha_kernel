@@ -15,6 +15,8 @@
 #define OMCI_ME_F_NO_FAKE	BIT(1)
 #define OMCI_ME_F_VENDOR	BIT(2)
 #define OMCI_ME_F_CTC		BIT(3)
+#define OMCI_ME_F_NO_UPLOAD	BIT(4)
+#define OMCI_ME_F_PM		BIT(5)
 
 #define OMCI_PROFILE_BIT(_p)	BIT(_p)
 
