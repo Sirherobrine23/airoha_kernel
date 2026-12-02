@@ -1,1010 +1,871 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Generic xPON core
+ * Generic xPON core subsystem.
  *
- * GPON, EPON and XGS-PON use different registration and management wire
- * protocols, but share one datapath object, optical state and set of system
- * consumers. Protocol providers translate their native state into this core.
+ * Coordinates MAC, net_device, digital xPON PHY and analog BoB/SFP devices
+ * asynchronously so Ethernet and PON drivers never fail probe due to probe
+ * ordering or deferred optical calibration.
  */
 
+#include <linux/bob.h>
 #include <linux/err.h>
 #include <linux/etherdevice.h>
+#include <linux/idr.h>
 #include <linux/module.h>
-#include <linux/netdevice.h>
-#include <linux/optical_frontend.h>
-#include <linux/slab.h>
-#include <linux/rtnetlink.h>
+#include <linux/of.h>
 #include <linux/property.h>
-#include <linux/string.h>
-#include <net/net_namespace.h>
+#include <linux/rtnetlink.h>
+#include <linux/slab.h>
 #include <net/xpon.h>
 
 #include "internal.h"
 
+static DEFINE_IDA(xpon_ida);
+static DEFINE_MUTEX(xpon_list_lock);
 static LIST_HEAD(xpon_devices);
-static DEFINE_MUTEX(xpon_devices_lock);
 
-static void xpon_opticals_unsubscribe(struct xpon_device *xpon)
+const char *xpon_readiness_name(enum xpon_hw_readiness r)
 {
-	u16 i;
-
-	for (i = 0; i < xpon->num_optical; i++) {
-		struct xpon_optical_path *path = xpon->opticals[i];
-
-		if (path->sub) {
-			optical_frontend_unsubscribe(path->sub);
-			path->sub = NULL;
-		}
+	switch (r) {
+	case XPON_HW_WAIT_NETDEV:
+		return "wait_netdev";
+	case XPON_HW_WAIT_PHY:
+		return "wait_phy";
+	case XPON_HW_WAIT_OPTICAL:
+		return "wait_optical";
+	case XPON_HW_CALIBRATING:
+		return "calibrating";
+	case XPON_HW_READY:
+		return "ready";
+	case XPON_HW_ACTIVE:
+		return "active";
+	case XPON_HW_FAULTED:
+		return "faulted";
+	default:
+		return "unknown";
 	}
 }
 
-static void xpon_opticals_cleanup(struct xpon_device *xpon)
+const char *xpon_registration_name(enum xpon_registration_state s)
 {
-	u16 i;
-
-	xpon_opticals_unsubscribe(xpon);
-	for (i = 0; i < xpon->num_optical; i++) {
-		struct xpon_optical_path *path = xpon->opticals[i];
-
-		if (path->dev)
-			put_device(path->dev);
-		if (path->frontend)
-			optical_frontend_put(path->frontend);
-		fwnode_handle_put(path->fwnode);
-		kfree(path);
+	switch (s) {
+	case XPON_REGISTRATION_DOWN:
+		return "down";
+	case XPON_REGISTRATION_DISCOVERY:
+		return "discovery";
+	case XPON_REGISTRATION_RANGING:
+		return "ranging";
+	case XPON_REGISTRATION_REGISTERING:
+		return "registering";
+	case XPON_REGISTRATION_OPERATIONAL:
+		return "operational";
+	case XPON_REGISTRATION_POPUP:
+		return "popup";
+	case XPON_REGISTRATION_EMERGENCY_STOP:
+		return "emergency_stop";
+	default:
+		return "unknown";
 	}
-	kfree(xpon->opticals);
-	xpon->opticals = NULL;
-	xpon->num_optical = 0;
+}
+
+const char *xpon_onu_type_name(u8 onu_type)
+{
+	switch (onu_type) {
+	case XPON_ONU_TYPE_SFU:
+		return "sfu";
+	case XPON_ONU_TYPE_HGU:
+		return "hgu";
+	case XPON_ONU_TYPE_MDU:
+		return "mdu";
+	case XPON_ONU_TYPE_SBU:
+		return "sbu";
+	case XPON_ONU_TYPE_MTU:
+		return "mtu";
+	case XPON_ONU_TYPE_CBU:
+		return "cbu";
+	default:
+		return "other";
+	}
+}
+
+const char *xpon_ctrl_owner_name(u8 owner)
+{
+	switch (owner) {
+	case XPON_CTRL_OWNER_KERNEL:
+		return "kernel";
+	case XPON_CTRL_OWNER_NETLINK:
+		return "netlink";
+	case XPON_CTRL_OWNER_SYSFS:
+		return "sysfs";
+	default:
+		return "unknown";
+	}
+}
+
+const char *xpon_crypto_mode_name(u8 mode)
+{
+	switch (mode) {
+	case XPON_UAPI_CRYPTO_GPON_AES128_CTR:
+		return "gpon-aes128-ctr";
+	case XPON_UAPI_CRYPTO_XGSPON_AES128_CTR:
+		return "xgspon-aes128-ctr";
+	case XPON_UAPI_CRYPTO_EPON_TRIPLE_CHURN:
+		return "epon-triple-churn";
+	case XPON_UAPI_CRYPTO_EPON_AES128:
+		return "epon-aes128";
+	default:
+		return "none";
+	}
+}
+
+const char *xpon_crypto_state_name(u8 state)
+{
+	switch (state) {
+	case XPON_UAPI_CRYPTO_PENDING:
+		return "pending";
+	case XPON_UAPI_CRYPTO_ACTIVE:
+		return "active";
+	case XPON_UAPI_CRYPTO_ERROR:
+		return "error";
+	default:
+		return "off";
+	}
+}
+
+const char *xpon_gem_dir_name(u8 dir)
+{
+	switch (dir) {
+	case XPON_UAPI_GEM_DIR_UNI_TO_ANI:
+		return "uni-to-ani";
+	case XPON_UAPI_GEM_DIR_ANI_TO_UNI:
+		return "ani-to-uni";
+	case XPON_UAPI_GEM_DIR_BIDIR:
+		return "bidir";
+	default:
+		return "unknown";
+	}
+}
+
+const char *xpon_gem_type_name(u8 type)
+{
+	switch (type) {
+	case XPON_UAPI_GEM_UNICAST:
+		return "unicast";
+	case XPON_UAPI_GEM_MULTICAST:
+		return "multicast";
+	case XPON_UAPI_GEM_BROADCAST:
+		return "broadcast";
+	case XPON_UAPI_GEM_OMCC:
+		return "omcc";
+	default:
+		return "unknown";
+	}
+}
+
+bool xpon_mode_is_itu(struct xpon_device *xpon)
+{
+	unsigned long flags;
+	enum xpon_tech tech;
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	tech = xpon->state.mode.tech;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+	return xpon_tech_is_itu(tech);
+}
+
+bool xpon_mode_is_ieee(struct xpon_device *xpon)
+{
+	unsigned long flags;
+	enum xpon_tech tech;
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	tech = xpon->state.mode.tech;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+	return xpon_tech_is_ieee(tech);
 }
 
 static void xpon_release(struct kref *ref)
 {
 	struct xpon_device *xpon = container_of(ref, struct xpon_device, ref);
 
+	xa_destroy(&xpon->tconts);
+	xa_destroy(&xpon->gems);
+	xa_destroy(&xpon->rules);
 	xa_destroy(&xpon->endpoints);
 	xa_destroy(&xpon->rx_endpoints);
-	xa_destroy(&xpon->pending_endpoints);
-	xpon_opticals_cleanup(xpon);
-	kfree(xpon->links);
-	kfree(xpon->owned_priv);
+	ida_free(&xpon_ida, xpon->id);
 	kfree(xpon);
+}
+
+void xpon_device_get(struct xpon_device *xpon)
+{
+	if (xpon)
+		kref_get(&xpon->ref);
+}
+
+void xpon_device_put(struct xpon_device *xpon)
+{
+	if (xpon)
+		kref_put(&xpon->ref, xpon_release);
+}
+
+struct xpon_device *xpon_find_by_id(u32 id)
+{
+	struct xpon_device *xpon, *found = NULL;
+
+	mutex_lock(&xpon_list_lock);
+	list_for_each_entry(xpon, &xpon_devices, list) {
+		if (!READ_ONCE(xpon->unregistering) && xpon->id == id) {
+			xpon_device_get(xpon);
+			found = xpon;
+			break;
+		}
+	}
+	mutex_unlock(&xpon_list_lock);
+	return found;
+}
+
+int xpon_for_each_device(int (*fn)(struct xpon_device *xpon, void *arg),
+			 void *arg)
+{
+	struct xpon_device *xpon;
+	int ret = 0;
+
+	mutex_lock(&xpon_list_lock);
+	list_for_each_entry(xpon, &xpon_devices, list) {
+		if (READ_ONCE(xpon->unregistering))
+			continue;
+		ret = fn(xpon, arg);
+		if (ret)
+			break;
+	}
+	mutex_unlock(&xpon_list_lock);
+	return ret;
+}
+
+struct xpon_device *xpon_find_by_ifindex(u32 ifindex)
+{
+	struct xpon_device *xpon, *found = NULL;
+
+	mutex_lock(&xpon_list_lock);
+	list_for_each_entry(xpon, &xpon_devices, list) {
+		if (!READ_ONCE(xpon->unregistering) && xpon->netlink &&
+		    xpon->netlink->netdev &&
+		    xpon->netlink->netdev->ifindex == ifindex) {
+			xpon_device_get(xpon);
+			found = xpon;
+			break;
+		}
+	}
+	mutex_unlock(&xpon_list_lock);
+	return found;
+}
+
+struct xpon_device *xpon_find_by_fwnode(struct fwnode_handle *fwnode)
+{
+	struct xpon_device *xpon, *found = NULL;
+
+	if (!fwnode)
+		return NULL;
+
+	mutex_lock(&xpon_list_lock);
+	list_for_each_entry(xpon, &xpon_devices, list) {
+		if (!READ_ONCE(xpon->unregistering) &&
+		    xpon_fwnode(xpon) == fwnode) {
+			xpon_device_get(xpon);
+			found = xpon;
+			break;
+		}
+	}
+	mutex_unlock(&xpon_list_lock);
+	return found;
+}
+
+void xpon_queue_event(struct xpon_device *xpon, u32 events)
+{
+	unsigned long flags;
+
+	if (!xpon || !events || READ_ONCE(xpon->unregistering))
+		return;
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	xpon->pending_events |= events;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+	schedule_work(&xpon->notify_work);
+}
+
+void xpon_schedule_reconcile(struct xpon_device *xpon)
+{
+	if (xpon && !READ_ONCE(xpon->unregistering))
+		schedule_work(&xpon->reconcile_work);
+}
+
+struct bob_device *xpon_active_bob(struct xpon_device *xpon)
+{
+	u16 i;
+
+	for (i = 0; i < xpon->num_bobs; i++) {
+		if (xpon->bobs[i]->active && xpon->bobs[i]->bob)
+			return xpon->bobs[i]->bob;
+	}
+	for (i = 0; i < xpon->num_bobs; i++) {
+		if (xpon->bobs[i]->bob)
+			return xpon->bobs[i]->bob;
+	}
+	return NULL;
+}
+
+/* Recompute effective modes = MAC ∩ PHY ∩ (union of ready BoBs). Caller holds mode_lock. */
+static void xpon_recompute_modes_locked(struct xpon_device *xpon)
+{
+	size_t i, n = 0;
+
+	for (i = 0; i < xpon->desc->num_modes && n < XPON_MAX_MODES; i++) {
+		const struct xpon_link_mode *m = &xpon->desc->modes[i];
+
+		if (xpon->phy && !xpon_phy_supports_mode(xpon->phy, m))
+			continue;
+		if (xpon->num_bobs && !xpon_optical_select_bob(xpon, m))
+			continue;
+		xpon->avail_modes[n++] = *m;
+	}
+
+	xpon->num_avail_modes = n;
+
+	/* Select a default mode if none is selected or the current one vanished. */
+	if (n && (!xpon->mode_selected ||
+		  !xpon_link_mode_matches(&xpon->avail_modes[0],
+					  &xpon->state.mode))) {
+		bool keep = false;
+
+		if (xpon->mode_selected) {
+			for (i = 0; i < n; i++) {
+				if (xpon_link_mode_matches(&xpon->avail_modes[i],
+							   &xpon->state.mode)) {
+					keep = true;
+					break;
+				}
+			}
+		}
+		if (!keep) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&xpon->state_lock, flags);
+			xpon->state.mode = xpon->avail_modes[0];
+			spin_unlock_irqrestore(&xpon->state_lock, flags);
+			xpon->mode_selected = true;
+		}
+	}
+}
+
+static enum xpon_hw_readiness xpon_compute_readiness_locked(struct xpon_device *xpon)
+{
+	u16 i;
+	bool any_bob_attached = false, any_bob_ready = false;
+
+	if (!xpon->netlink || !xpon->netlink->netdev)
+		return XPON_HW_WAIT_NETDEV;
+	if (xpon->phy_fwnode && !xpon->phy)
+		return XPON_HW_WAIT_PHY;
+
+	if (xpon->num_bobs) {
+		for (i = 0; i < xpon->num_bobs; i++) {
+			if (xpon->bobs[i]->bob)
+				any_bob_attached = true;
+			if (xpon->bobs[i]->bob && xpon->bobs[i]->ready)
+				any_bob_ready = true;
+		}
+		if (!any_bob_attached)
+			return XPON_HW_WAIT_OPTICAL;
+		if (!any_bob_ready)
+			return XPON_HW_CALIBRATING;
+	}
+
+	return xpon->hw_started ? XPON_HW_ACTIVE : XPON_HW_READY;
+}
+
+/* Caller holds mode_lock. */
+static void xpon_hw_stop_locked(struct xpon_device *xpon)
+{
+	struct bob_device *bob = xpon_active_bob(xpon);
+	unsigned long flags;
+
+	if (!xpon->hw_started)
+		return;
+
+	xpon_ploam_stop(xpon);
+	xpon_omci_channel_changed(xpon, 0xffff, 0, false);
+
+	/* Always silence optical TX in both BoB and PHY */
+	if (xpon->phy)
+		xpon_phy_set_tx_enable(xpon->phy, false);
+	if (bob)
+		bob_tx_enable(bob, false);
+
+	if (xpon->ops->stop)
+		xpon->ops->stop(xpon);
+
+	if (xpon->phy) {
+		xpon_phy_power_off(xpon->phy);
+		xpon_phy_shutdown(xpon->phy);
+	}
+
+	xpon->hw_started = false;
+	xpon_status_clear_tables(xpon);
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	xpon->state.registration = XPON_REGISTRATION_DOWN;
+	xpon->state.carrier = false;
+	xpon->state.dormant = false;
+	xpon->omci_operational = false;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+}
+
+/* Caller holds mode_lock. */
+static int xpon_hw_start_locked(struct xpon_device *xpon)
+{
+	struct xpon_link_mode mode;
+	struct bob_device *bob;
+	struct bob_mode bmode;
+	struct xpon_identity id;
+	unsigned long flags;
+	u16 i;
+	int ret;
+
+	if (xpon->hw_started)
+		return 0;
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	mode = xpon->state.mode;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+	if (mode.tech == XPON_TECH_UNSPEC)
+		return -EINVAL;
+
+	if (xpon->desc->get_limits) {
+		ret = xpon->desc->get_limits(xpon, &mode, &xpon->limits);
+		if (ret)
+			return ret;
+	}
+
+	/* Always silence optical TX before configuring BoB, MAC or PHY */
+	if (xpon->phy)
+		xpon_phy_set_tx_enable(xpon->phy, false);
+
+	/* 1. Select & configure BoB (if present) */
+	bob = xpon_optical_select_bob(xpon, &mode);
+	for (i = 0; i < xpon->num_bobs; i++)
+		xpon->bobs[i]->active = (xpon->bobs[i]->bob == bob && bob != NULL);
+
+	if (bob) {
+		bob_tx_enable(bob, false);
+		xpon_mode_to_bob_mode(&mode, &bmode);
+		ret = bob_set_mode(bob, &bmode);
+		if (ret && ret != -EOPNOTSUPP)
+			return ret;
+	}
+
+	/* 2. Prepare MAC / WAN mux (and reset) BEFORE PHY enters PON mode */
+	if (xpon->ops->prepare_mode) {
+		ret = xpon->ops->prepare_mode(xpon, &mode);
+		if (ret)
+			return ret;
+	}
+
+	/* 3. Init & power on digital xPON PHY */
+	if (xpon->phy) {
+		ret = xpon_phy_init(xpon->phy);
+		if (ret)
+			return ret;
+		ret = xpon_phy_set_mode(xpon->phy, &mode);
+		if (ret)
+			goto err_phy;
+		ret = xpon_phy_power_on(xpon->phy);
+		if (ret)
+			goto err_phy;
+
+		/* Keep TX silenced after PHY power-on until authorized */
+		xpon_phy_set_tx_enable(xpon->phy, false);
+
+		/* Coordinated BoB burst-timing calibration (e.g., EN7570/71 TGEN) */
+		if (bob && (bob_get_desc(bob)->capabilities & BOB_CAP_TX_TIMING_CAL) &&
+		    (xpon_phy_get_desc(xpon->phy)->capabilities & XPON_PHY_CAP_TX_CALIB_MODE)) {
+			if (!xpon_phy_set_tx_mode(xpon->phy, XPON_PHY_TX_CALIB_PRBS)) {
+				bob_tx_timing_calibrate(bob);
+				xpon_phy_set_tx_mode(xpon->phy, XPON_PHY_TX_BURST);
+			}
+		}
+	}
+
+	/* 4. Notify attached Ethernet netdev of active PON mode */
+	if (xpon->netlink && xpon->netlink->ops->set_mode) {
+		ret = xpon->netlink->ops->set_mode(xpon->netlink->netdev, &mode);
+		if (ret)
+			goto err_phy_off;
+	}
+
+	/* 5. Program identity and start MAC */
+	xpon_device_get_identity(xpon, &id);
+	if (xpon->ops->set_identity)
+		xpon->ops->set_identity(xpon, &id);
+
+	if (xpon->ops->start) {
+		ret = xpon->ops->start(xpon);
+		if (ret)
+			goto err_phy_off;
+	}
+
+	xpon->hw_started = true;
+
+	/*
+	 * 6. Start shared ITU-T PLOAM FSM (keeps optical TX gated until O3
+	 * Upstream_Overhead for GPON, or releases TX in O2_3 for XGS-PON).
+	 * IEEE EPON/XEPON and drivers without PLOAM FSM release TX here.
+	 */
+	if (xpon_tech_is_itu(mode.tech) && xpon->ops->ploam_ops) {
+		xpon_ploam_start(xpon, mode.tech == XPON_TECH_XGSPON ||
+				 mode.tech == XPON_TECH_XGPON ||
+				 mode.tech == XPON_TECH_NGPON2);
+	} else {
+		if (bob)
+			bob_tx_enable(bob, true);
+		if (xpon->phy)
+			xpon_phy_set_tx_enable(xpon->phy, true);
+		if (bob)
+			bob_tx_rearm(bob);
+	}
+
+	dev_info(xpon->parent, "xpon%u: started %s (%u/%u Mbps)\n",
+		 xpon->id, xpon_tech_name(mode.tech),
+		 mode.rx_rate_mbps, mode.tx_rate_mbps);
+
+	return 0;
+
+err_phy_off:
+	if (xpon->phy)
+		xpon_phy_power_off(xpon->phy);
+err_phy:
+	if (xpon->phy)
+		xpon_phy_shutdown(xpon->phy);
+	return ret;
+}
+
+static void xpon_reconcile_work(struct work_struct *work)
+{
+	struct xpon_device *xpon = container_of(work, struct xpon_device,
+						reconcile_work);
+	enum xpon_hw_readiness next_r, old_r;
+	bool want_up;
+	unsigned long flags;
+	int ret;
+
+	mutex_lock(&xpon->mode_lock);
+	if (READ_ONCE(xpon->unregistering)) {
+		xpon_hw_stop_locked(xpon);
+		mutex_unlock(&xpon->mode_lock);
+		return;
+	}
+
+	xpon_recompute_modes_locked(xpon);
+	next_r = xpon_compute_readiness_locked(xpon);
+	want_up = xpon->netlink && xpon->netlink->admin_up;
+
+	if (next_r < XPON_HW_READY) {
+		/* A required dependency disappeared: stop gracefully without crashing */
+		xpon_hw_stop_locked(xpon);
+	} else if (want_up && !xpon->hw_started) {
+		ret = xpon_hw_start_locked(xpon);
+		if (ret) {
+			dev_err(xpon->parent, "xPON bring-up failed: %d\n", ret);
+			next_r = XPON_HW_FAULTED;
+		} else {
+			next_r = XPON_HW_ACTIVE;
+		}
+	} else if (!want_up && xpon->hw_started) {
+		xpon_hw_stop_locked(xpon);
+		next_r = XPON_HW_READY;
+	} else if (xpon->hw_started) {
+		next_r = XPON_HW_ACTIVE;
+	}
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	old_r = xpon->state.readiness;
+	xpon->state.readiness = next_r;
+	xpon->state.admin_up = want_up;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+	mutex_unlock(&xpon->mode_lock);
+
+	xpon_sync_netdev_state(xpon);
+	if (old_r != next_r)
+		xpon_queue_event(xpon, XPON_EVENT_READINESS | XPON_EVENT_CARRIER);
+}
+
+int xpon_set_mode(struct xpon_device *xpon, const struct xpon_link_mode *mode)
+{
+	bool supported = false;
+	bool was_started;
+	unsigned long flags;
+	size_t i;
+	int ret = 0;
+
+	if (!xpon || !mode || mode->tech == XPON_TECH_UNSPEC)
+		return -EINVAL;
+
+	mutex_lock(&xpon->mode_lock);
+	xpon_recompute_modes_locked(xpon);
+	for (i = 0; i < xpon->num_avail_modes; i++) {
+		if (xpon_link_mode_matches(&xpon->avail_modes[i], mode)) {
+			supported = true;
+			break;
+		}
+	}
+	/* Allow pre-configuring a MAC-supported mode even before PHY/BoB attach */
+	if (!supported && !xpon->num_avail_modes) {
+		for (i = 0; i < xpon->desc->num_modes; i++) {
+			if (xpon_link_mode_matches(&xpon->desc->modes[i], mode)) {
+				supported = true;
+				break;
+			}
+		}
+	}
+	if (!supported) {
+		mutex_unlock(&xpon->mode_lock);
+		return -EOPNOTSUPP;
+	}
+
+	was_started = xpon->hw_started;
+	if (was_started)
+		xpon_hw_stop_locked(xpon);
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	xpon->state.mode = *mode;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+	xpon->mode_selected = true;
+
+	if (was_started) {
+		ret = xpon_hw_start_locked(xpon);
+		if (ret) {
+			spin_lock_irqsave(&xpon->state_lock, flags);
+			xpon->state.readiness = XPON_HW_FAULTED;
+			spin_unlock_irqrestore(&xpon->state_lock, flags);
+		}
+	}
+	mutex_unlock(&xpon->mode_lock);
+
+	xpon_sync_netdev_state(xpon);
+	xpon_queue_event(xpon, XPON_EVENT_MODE | XPON_EVENT_READINESS);
+	return ret;
+}
+
+static void xpon_phy_attached(void *priv, struct xpon_phy *phy)
+{
+	struct xpon_device *xpon = priv;
+
+	mutex_lock(&xpon->mode_lock);
+	if (!READ_ONCE(xpon->unregistering)) {
+		xpon->phy = xpon_phy_get(phy);
+		xpon_sysfs_refresh_links(xpon);
+	}
+	mutex_unlock(&xpon->mode_lock);
+
+	xpon_schedule_reconcile(xpon);
+	xpon_queue_event(xpon, XPON_EVENT_READINESS);
+}
+
+static void xpon_phy_event_cb(void *priv, struct xpon_phy *phy, u32 events,
+			      const struct xpon_phy_status *st)
+{
+	struct xpon_device *xpon = priv;
+	struct bob_device *bob = xpon_active_bob(xpon);
+	struct bob_state bs = {};
+	bool los, sd;
+	unsigned long flags;
+
+	if (bob)
+		bob_get_state(bob, &bs);
+
+	/* Combine LOS from both PHY and BoB (driver-agnostic GPIO ownership) */
+	los = ((st->valid & XPON_PHY_STATUS_F_LOS) && st->los) ||
+	      ((bs.valid & BOB_STATE_F_RX_LOS) && bs.rx_los);
+	sd = !los;
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	xpon->state.los = los;
+	xpon->state.signal_detect = sd;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+	if (los && xpon_mode_is_itu(xpon))
+		xpon_ploam_gpon_notify_los(xpon);
+
+	xpon_sync_netdev_state(xpon);
+	xpon_queue_event(xpon, XPON_EVENT_OPTICAL | XPON_EVENT_CARRIER);
+}
+
+static void xpon_phy_detaching(void *priv, struct xpon_phy *phy)
+{
+	struct xpon_device *xpon = priv;
+	struct xpon_phy *old = NULL;
+
+	mutex_lock(&xpon->mode_lock);
+	if (xpon->phy == phy) {
+		xpon_hw_stop_locked(xpon);
+		old = xpon->phy;
+		xpon->phy = NULL;
+		xpon_sysfs_refresh_links(xpon);
+	}
+	mutex_unlock(&xpon->mode_lock);
+
+	if (old)
+		xpon_phy_put(old);
+
+	xpon_schedule_reconcile(xpon);
+	xpon_queue_event(xpon, XPON_EVENT_READINESS);
+}
+
+static const struct xpon_phy_consumer_ops xpon_phy_consumer_ops = {
+	.attached = xpon_phy_attached,
+	.event = xpon_phy_event_cb,
+	.detaching = xpon_phy_detaching,
+};
+
+static int xpon_phy_bind_init(struct xpon_device *xpon)
+{
+	struct fwnode_handle *fwnode = xpon_fwnode(xpon);
+	struct fwnode_reference_args args;
+	int ret;
+
+	if (!fwnode)
+		return 0;
+
+	ret = fwnode_property_get_reference_args(fwnode, "xpon-phys",
+						 "#xpon-phy-cells", 0, 0, &args);
+	if (ret)
+		ret = fwnode_property_get_reference_args(fwnode, "phys",
+							 "#xpon-phy-cells", 0, 0, &args);
+	if (ret)
+		ret = fwnode_property_get_reference_args(fwnode, "phys",
+							 "#phy-cells", 0, 0, &args);
+	if (ret)
+		return 0;
+
+	xpon->phy_fwnode = args.fwnode;
+	xpon->phy_sub = xpon_phy_subscribe_fwnode(xpon->phy_fwnode,
+						  &xpon_phy_consumer_ops, xpon);
+	if (IS_ERR(xpon->phy_sub)) {
+		xpon->phy_sub = NULL;
+		return PTR_ERR(xpon->phy_sub);
+	}
+	return 0;
 }
 
 static void xpon_notify_work(struct work_struct *work)
 {
 	struct xpon_device *xpon = container_of(work, struct xpon_device,
-					       notify_work);
-	struct xpon_notifier_info info;
-	unsigned long flags, changed;
+						notify_work);
+	struct xpon_state st;
+	unsigned long flags;
+	u32 changed;
 
 	spin_lock_irqsave(&xpon->state_lock, flags);
 	changed = xpon->pending_events;
-	if (!changed) {
-		spin_unlock_irqrestore(&xpon->state_lock, flags);
-		return;
-	}
-
-	info.xpon = xpon;
-	info.changed = changed;
-	info.old = xpon->notify_old;
-	info.new = xpon->state;
-	xpon->notify_old = xpon->state;
 	xpon->pending_events = 0;
+	st = xpon->state;
 	spin_unlock_irqrestore(&xpon->state_lock, flags);
 
-	rtnl_lock();
-	if (!xpon->unregistering)
-		xpon_endpoints_update_carrier(xpon);
-	rtnl_unlock();
-	xpon_leds_update(xpon, &info.new);
-	xpon_sysfs_notify(xpon, changed);
-	xpon_genl_notify(xpon, changed);
-	blocking_notifier_call_chain(&xpon->notifier, changed, &info);
+	if (!changed)
+		return;
+
+	xpon_leds_update(xpon, &st);
+	xpon_sysfs_notify_state(xpon, changed);
+	xpon_genl_notify_event(xpon, changed);
+	blocking_notifier_call_chain(&xpon->notifier, changed, xpon);
 }
 
-static void xpon_queue_event(struct xpon_device *xpon, unsigned long changed)
+void xpon_sync_netdev_state(struct xpon_device *xpon)
 {
+	struct xpon_state st;
 	unsigned long flags;
-
-	if (!xpon)
-		return;
+	bool carrier = false, prev_carrier;
+	bool omci_op;
+	u32 rules;
+	u8 omci_owner = READ_ONCE(xpon->omci_chan.owner);
 
 	spin_lock_irqsave(&xpon->state_lock, flags);
-	xpon->pending_events |= changed;
-	spin_unlock_irqrestore(&xpon->state_lock, flags);
-	schedule_work(&xpon->notify_work);
-}
-
-/**
- * xpon_device_alloc() - allocate a generic xPON instance and private area
- * @parent: hardware device owning the instance
- * @priv_size: size of the driver-private area, or zero for external ownership
- *
- * The private area is freed only after the last endpoint reference goes away.
- * The caller must call xpon_device_free() if registration never succeeds,
- * otherwise xpon_device_unregister() after quiescing the hardware.
- */
-struct xpon_device *xpon_device_alloc(struct device *parent, int priv_size)
-{
-	struct xpon_device *xpon;
-
-	if (!parent || priv_size < 0)
-		return ERR_PTR(-EINVAL);
-	xpon = kzalloc(sizeof(*xpon), GFP_KERNEL);
-	if (!xpon)
-		return ERR_PTR(-ENOMEM);
-	if (priv_size) {
-		xpon->owned_priv = kzalloc(priv_size, GFP_KERNEL);
-		if (!xpon->owned_priv) {
-			kfree(xpon);
-			return ERR_PTR(-ENOMEM);
-		}
-		xpon->priv = xpon->owned_priv;
-	}
-	INIT_LIST_HEAD(&xpon->list);
-	kref_init(&xpon->ref);
-	xa_init(&xpon->endpoints);
-	xa_init(&xpon->rx_endpoints);
-	xpon_endpoint_work_init(xpon);
-	xpon_uni_work_init(xpon);
-	spin_lock_init(&xpon->state_lock);
-	mutex_init(&xpon->mode_lock);
-	xpon_activation_init(xpon);
-	INIT_WORK(&xpon->notify_work, xpon_notify_work);
-	BLOCKING_INIT_NOTIFIER_HEAD(&xpon->notifier);
-	xpon->parent = parent;
-	return xpon;
-}
-EXPORT_SYMBOL_GPL(xpon_device_alloc);
-
-void xpon_device_free(struct xpon_device *xpon)
-{
-	if (!xpon || WARN_ON_ONCE(xpon->registered))
-		return;
-	xpon_device_put(xpon);
-}
-EXPORT_SYMBOL_GPL(xpon_device_free);
-
-bool xpon_device_has_vlan_ops(struct xpon_device *xpon)
-{
-	return xpon && xpon->ops && xpon->ops->validate_vlans &&
-	       xpon->ops->replace_vlan && xpon->ops->delete_vlan;
-}
-EXPORT_SYMBOL_GPL(xpon_device_has_vlan_ops);
-
-enum xpon_vlan_domain xpon_device_vlan_domain(struct xpon_device *xpon)
-{
-	return xpon && xpon->ops ? xpon->ops->vlan_domain :
-				 XPON_VLAN_DOMAIN_UNI;
-}
-EXPORT_SYMBOL_GPL(xpon_device_vlan_domain);
-
-int xpon_device_validate_vlans(struct xpon_device *xpon,
-			       const struct xpon_vlan_config *configs, size_t count)
-{
-	if (count && !configs)
-		return -EINVAL;
-	if (!xpon_device_has_vlan_ops(xpon))
-		return count ? -EOPNOTSUPP : 0;
-	return xpon->ops->validate_vlans(xpon, configs, count);
-}
-EXPORT_SYMBOL_GPL(xpon_device_validate_vlans);
-
-int xpon_device_replace_vlan(struct xpon_device *xpon,
-			     const struct xpon_vlan_config *config)
-{
-	if (!config || !config->cookie)
-		return -EINVAL;
-	if (!xpon_device_has_vlan_ops(xpon))
-		return -EOPNOTSUPP;
-	return xpon->ops->replace_vlan(xpon, config);
-}
-EXPORT_SYMBOL_GPL(xpon_device_replace_vlan);
-
-int xpon_device_delete_vlan(struct xpon_device *xpon, u32 cookie)
-{
-	if (!cookie)
-		return -EINVAL;
-	if (!xpon_device_has_vlan_ops(xpon))
-		return -EOPNOTSUPP;
-	return xpon->ops->delete_vlan(xpon, cookie);
-}
-EXPORT_SYMBOL_GPL(xpon_device_delete_vlan);
-
-/* Describe the board's optical paths in optical-frontend-names. */
-static unsigned long xpon_optical_named_modes(const char *name,
-					      unsigned long all_modes)
-{
-	if (!name || !strcmp(name, "pon"))
-		return all_modes;
-	if (!strcmp(name, "gpon"))
-		return XPON_MODE_GPON | XPON_MODE_EPON;
-	if (!strcmp(name, "xgspon"))
-		return XPON_MODE_XGPON | XPON_MODE_XGSPON |
-		       XPON_MODE_XEPON | XPON_MODE_NGPON2;
-	if (!strcmp(name, "epon"))
-		return XPON_MODE_EPON;
-	if (!strcmp(name, "xgpon"))
-		return XPON_MODE_XGPON;
-	if (!strcmp(name, "xepon"))
-		return XPON_MODE_XEPON;
-	if (!strcmp(name, "ngpon2"))
-		return XPON_MODE_NGPON2;
-
-	return 0;
-}
-
-static struct xpon_optical_path *
-xpon_optical_for_mode(struct xpon_device *xpon, enum xpon_mode mode)
-{
-	u16 i;
-
-	for (i = 0; i < xpon->num_optical; i++) {
-		struct xpon_optical_path *path = xpon->opticals[i];
-
-		if (path->modes & XPON_MODE_CAP(mode))
-			return path;
-	}
-	return NULL;
-}
-
-/* Update while holding mode_lock. No provider is reconfigured here. */
-static void xpon_opticals_set_active(struct xpon_device *xpon,
-				     struct xpon_optical_path *selected)
-{
-	u16 i;
-
-	for (i = 0; i < xpon->num_optical; i++)
-		WRITE_ONCE(xpon->opticals[i]->active,
-			   xpon->opticals[i] == selected);
-}
-
-static struct xpon_optical_path *xpon_optical_current(struct xpon_device *xpon)
-{
-	u16 i;
-
-	for (i = 0; i < xpon->num_optical; i++) {
-		struct xpon_optical_path *path = xpon->opticals[i];
-
-		if (READ_ONCE(path->active))
-			return path;
-	}
-	return NULL;
-}
-
-static void xpon_optical_attached(void *priv, struct optical_frontend *frontend)
-{
-	struct xpon_optical_path *path = priv;
-	struct xpon_device *xpon = path->xpon;
-	struct device *fe_dev;
-	unsigned long flags;
-	bool active;
-
-	fe_dev = get_device(optical_frontend_get_device(frontend));
-	if (!fe_dev)
-		return;
-
-	mutex_lock(&xpon->mode_lock);
-	if (READ_ONCE(xpon->unregistering)) {
-		mutex_unlock(&xpon->mode_lock);
-		put_device(fe_dev);
-		return;
-	}
-
-	optical_frontend_get(frontend);
-	spin_lock_irqsave(&xpon->state_lock, flags);
-	path->frontend = frontend;
-	path->dev = fe_dev;
-	spin_unlock_irqrestore(&xpon->state_lock, flags);
-
-	active = READ_ONCE(path->active);
-	if (active) {
-		xpon_sysfs_optical_changed(xpon, NULL);
-		if (xpon->ops && xpon->ops->optical_attached) {
-			int ret = xpon->ops->optical_attached(xpon, frontend);
-
-			if (ret)
-				dev_warn(xpon->parent,
-					 "failed to initialize attached optical frontend: %d\n",
-					 ret);
-		}
-	}
-	mutex_unlock(&xpon->mode_lock);
-
-	if (active) {
-		xpon_activation_optical_changed(xpon);
-		xpon_queue_event(xpon, XPON_EVENT_OPTICAL);
-	}
-}
-
-static void xpon_optical_ready(void *priv, struct optical_frontend *frontend)
-{
-	struct xpon_optical_path *path = priv;
-	struct xpon_device *xpon = path->xpon;
-	bool active = false;
-
-	mutex_lock(&xpon->mode_lock);
-	if (!READ_ONCE(xpon->unregistering) && READ_ONCE(path->active) &&
-	    READ_ONCE(path->frontend) == frontend) {
-		active = true;
-		if (xpon->ops && xpon->ops->optical_ready)
-			xpon->ops->optical_ready(xpon, frontend);
-	}
-	mutex_unlock(&xpon->mode_lock);
-
-	if (active) {
-		xpon_activation_optical_changed(xpon);
-		xpon_queue_event(xpon, XPON_EVENT_OPTICAL);
-	}
-}
-
-static void xpon_optical_detaching(void *priv, struct optical_frontend *frontend)
-{
-	struct xpon_optical_path *path = priv;
-	struct xpon_device *xpon = path->xpon;
-	struct optical_frontend *old_fe = NULL;
-	struct device *old_dev = NULL;
-	unsigned long flags;
-	bool active;
-
-	mutex_lock(&xpon->mode_lock);
-	active = READ_ONCE(path->active);
-	if (active && xpon->ops && xpon->ops->optical_detaching)
-		xpon->ops->optical_detaching(xpon, frontend);
-
-	spin_lock_irqsave(&xpon->state_lock, flags);
-	if (path->frontend == frontend) {
-		old_fe = path->frontend;
-		old_dev = path->dev;
-		path->frontend = NULL;
-		path->dev = NULL;
-	}
-	spin_unlock_irqrestore(&xpon->state_lock, flags);
-
-	if (active && old_dev)
-		xpon_sysfs_optical_changed(xpon, old_dev);
-	mutex_unlock(&xpon->mode_lock);
-
-	if (active) {
-		xpon_activation_optical_changed(xpon);
-		xpon_queue_event(xpon, XPON_EVENT_OPTICAL);
-	}
-	if (old_dev)
-		put_device(old_dev);
-	if (old_fe)
-		optical_frontend_put(old_fe);
-}
-
-static const struct optical_frontend_consumer_ops xpon_optical_consumer_ops = {
-	.attached = xpon_optical_attached,
-	.ready = xpon_optical_ready,
-	.detaching = xpon_optical_detaching,
-};
-
-static int xpon_optical_resolve_fwnode(struct device *dev, const char *name,
-				       struct fwnode_handle **out_fwnode)
-{
-	struct fwnode_reference_args args;
-	struct fwnode_handle *fwnode;
-	int index = 0;
-	int ret;
-
-	*out_fwnode = NULL;
-	fwnode = dev_fwnode(dev);
-	if (!fwnode)
-		return 0;
-
-	if (name) {
-		index = fwnode_property_match_string(
-			fwnode, "optical-frontend-names", name);
-		if (index < 0) {
-			if (index == -EINVAL || index == -ENODATA ||
-			    index == -ENOENT)
-				return 0;
-			return index;
-		}
-	}
-
-	ret = fwnode_property_get_reference_args(fwnode, "optical-frontends",
-						 "#optical-frontend-cells",
-						 0, index, &args);
-	if (ret) {
-		if (ret == -ENOENT)
-			return 0;
-		return ret;
-	}
-
-	if (args.nargs) {
-		fwnode_handle_put(args.fwnode);
-		return -EINVAL;
-	}
-
-	*out_fwnode = args.fwnode;
-	return 0;
-}
-
-/* Parse the board's declared optical paths from firmware without blocking
- * registration on LDDLA probe order. Frontends attach asynchronously once
- * xpon_opticals_subscribe() runs.
- */
-static int xpon_opticals_init(struct xpon_device *xpon)
-{
-	struct device *dev = xpon->parent;
-	struct fwnode_handle *dev_node = dev_fwnode(dev);
-	struct xpon_optical_path *path;
-	struct fwnode_handle *fe_node;
-	const char **names = NULL;
-	unsigned long modes;
-	int named, count, ret, i, j;
-
-	if (!dev_node)
-		return 0;
-
-	named = fwnode_property_string_array_count(dev_node,
-						   "optical-frontend-names");
-	if (named < 0 && named != -EINVAL && named != -ENOENT &&
-	    named != -ENODATA)
-		return named;
-	if (named > 0) {
-		names = kcalloc(named, sizeof(*names), GFP_KERNEL);
-		if (!names)
-			return -ENOMEM;
-		ret = fwnode_property_read_string_array(dev_node,
-							"optical-frontend-names",
-							names, named);
-		if (ret < 0) {
-			kfree(names);
-			return ret;
-		}
-		count = named;
-	} else {
-		/* Without named paths, retain the DT's first unnamed provider. */
-		count = 1;
-	}
-
-	xpon->opticals = kcalloc(count, sizeof(*xpon->opticals), GFP_KERNEL);
-	if (!xpon->opticals) {
-		kfree(names);
-		return -ENOMEM;
-	}
-
-	for (i = 0; i < count; i++) {
-		const char *name = names ? names[i] : NULL;
-
-		modes = xpon_optical_named_modes(name, xpon->modes);
-		if (!modes) {
-			ret = dev_err_probe(dev, -EINVAL,
-				"unsupported optical frontend name %s\n",
-				name ?: "<none>");
-			goto out_free;
-		}
-		/* A protocol must never silently select the first of two BOBs. */
-		for (j = 0; j < xpon->num_optical; j++) {
-			if (xpon->opticals[j]->modes & modes) {
-				ret = dev_err_probe(dev, -EINVAL,
-					"optical path %s overlaps another path\n",
-					name ?: "<none>");
-				goto out_free;
-			}
-		}
-
-		ret = xpon_optical_resolve_fwnode(dev, name, &fe_node);
-		if (ret) {
-			ret = dev_err_probe(dev, ret,
-					    "failed to resolve optical frontend %s\n",
-					    name ?: "pon");
-			goto out_free;
-		}
-		if (!fe_node) {
-			if (name) {
-				ret = dev_err_probe(dev, -EINVAL,
-					"optical frontend %s is not referenced\n", name);
-				goto out_free;
-			}
-			continue;
-		}
-
-		path = kzalloc(sizeof(*path), GFP_KERNEL);
-		if (!path) {
-			fwnode_handle_put(fe_node);
-			ret = -ENOMEM;
-			goto out_free;
-		}
-		path->xpon = xpon;
-		path->fwnode = fe_node;
-		path->modes = modes;
-		xpon->opticals[xpon->num_optical++] = path;
-	}
-
-	if (xpon->num_optical &&
-	    !xpon_optical_for_mode(xpon, xpon->state.mode)) {
-		ret = dev_err_probe(dev, -EINVAL,
-				"no optical path supports initial PON mode\n");
-		goto out_free;
-	}
-
-	xpon_opticals_set_active(xpon,
-			xpon_optical_for_mode(xpon, xpon->state.mode));
-	ret = 0;
-out_free:
-	kfree(names);
-	return ret;
-}
-
-static int xpon_opticals_subscribe(struct xpon_device *xpon)
-{
-	u16 i;
-
-	for (i = 0; i < xpon->num_optical; i++) {
-		struct xpon_optical_path *path = xpon->opticals[i];
-		struct optical_frontend_sub *sub;
-
-		sub = optical_frontend_subscribe_fwnode(path->fwnode,
-						&xpon_optical_consumer_ops,
-						path);
-		if (IS_ERR(sub)) {
-			xpon_opticals_unsubscribe(xpon);
-			return PTR_ERR(sub);
-		}
-		path->sub = sub;
-	}
-
-	return 0;
-}
-
-/**
- * xpon_device_setup() - configure a device allocated with xpon_device_alloc()
- *
- * @priv may point to externally managed driver state or be NULL, in which case
- * xpon_device_priv() exposes the private bytes allocated with the device.
- */
-int xpon_device_setup(struct xpon_device *xpon, struct net_device *netdev,
-		      const struct xpon_device_ops *ops, void *priv,
-		      enum xpon_mode mode, unsigned long modes)
-{
-	if (!xpon || !netdev || !ops || !xpon_mode_valid(mode) ||
-	    (modes & ~((unsigned long)XPON_MODE_MASK)) ||
-	    !(modes & XPON_MODE_CAP(mode)) || xpon->registered ||
-	    (xpon->owned_priv && priv && priv != xpon->owned_priv))
-		return -EINVAL;
-
-	xpon->netdev = netdev;
-	xpon->ops = ops;
-	if (priv)
-		xpon->priv = priv;
-	xpon->modes = modes;
-	xpon->state.mode = mode;
-	xpon->state.registration = XPON_REGISTRATION_DOWN;
-	xpon->notify_old = xpon->state;
-	xpon->configured = true;
-	return 0;
-}
-EXPORT_SYMBOL_GPL(xpon_device_setup);
-
-/* Build a stable capability table before touching hardware. Preallocating the
- * largest LLID table avoids kfree/realloc while switching between GPON (no
- * LLIDs) and EPON. A provider may omit get_limits only if it uses no links,
- * endpoints or queues. A failing advertised mode makes registration fail.
- */
-static int xpon_mode_limits_init(struct xpon_device *xpon)
-{
-	struct xpon_device_limits limits;
-	unsigned long modes = xpon->modes;
-	unsigned int bit;
-	int ret;
-
-	xpon->link_capacity = 0;
-	for_each_set_bit(bit, &modes, BITS_PER_LONG) {
-		memset(&limits, 0, sizeof(limits));
-		if (xpon->ops->get_limits) {
-			ret = xpon->ops->get_limits(xpon, BIT(bit), &limits);
-			if (ret)
-				return ret;
-		}
-		if (limits.max_endpoints && !limits.max_queues)
-			return -EINVAL;
-		xpon->mode_limits[bit] = limits;
-		xpon->link_capacity = max(xpon->link_capacity,
-					  limits.max_links);
-	}
-	xpon->limits = xpon->mode_limits[__ffs(xpon->state.mode)];
-	return 0;
-}
-
-int xpon_device_set_leds(struct xpon_device *xpon,
-			 struct led_classdev *pon, struct led_classdev *los,
-			 struct led_classdev *fiber)
-{
-	if (!xpon || xpon->registered)
-		return -EINVAL;
-	xpon->pon_led = pon;
-	xpon->los_led = los;
-	xpon->fiber_led = fiber;
-	return 0;
-}
-EXPORT_SYMBOL_GPL(xpon_device_set_leds);
-
-/**
- * xpon_device_register_allocated() - publish a configured xPON device
- *
- * On failure, the object remains caller-owned and must be freed. The driver
- * owns unwinding of hardware initialized by hw_prepare on later errors.
- */
-int xpon_device_register_allocated(struct xpon_device *xpon)
-{
-	int ret;
-
-	if (!xpon || xpon->registered || !xpon->configured ||
-	    !xpon->netdev || !xpon->ops)
-		return -EINVAL;
-
-	ret = xpon_mode_limits_init(xpon);
-	if (ret)
-		return ret;
-	ret = xpon_opticals_init(xpon);
-	if (ret)
-		goto err_optical;
-	if (xpon->link_capacity) {
-		xpon->links = kcalloc(xpon->link_capacity, sizeof(*xpon->links),
-					 GFP_KERNEL);
-		if (!xpon->links) {
-			ret = -ENOMEM;
-			goto err_optical;
-		}
-	}
-	if (xpon->ops->hw_prepare) {
-		ret = xpon->ops->hw_prepare(xpon, xpon->state.mode);
-		if (ret)
-			goto err_links;
-	}
-	ret = xpon_unis_init(xpon);
-	if (ret)
-		goto err_links;
-	ret = xpon_leds_register(xpon);
-	if (ret)
-		goto err_uni;
-	ret = xpon_sysfs_register(xpon);
-	if (ret)
-		goto err_uni;
-
-	mutex_lock(&xpon_devices_lock);
-	list_add_tail(&xpon->list, &xpon_devices);
-	xpon->registered = true;
-	mutex_unlock(&xpon_devices_lock);
-
-	ret = xpon_opticals_subscribe(xpon);
-	if (ret) {
-		mutex_lock(&xpon_devices_lock);
-		list_del_init(&xpon->list);
-		xpon->registered = false;
-		mutex_unlock(&xpon_devices_lock);
-		xpon_sysfs_unregister(xpon);
-		goto err_uni;
-	}
-
-	xpon_leds_update(xpon, &xpon->state);
-	dev_info(xpon->parent, "registered xPON device for %s\n",
-		 xpon->netdev->name);
-	return 0;
-
-err_uni:
-	xpon_unis_cleanup(xpon);
-err_links:
-	kfree(xpon->links);
-	xpon->links = NULL;
-err_optical:
-	xpon_opticals_cleanup(xpon);
-	return ret;
-}
-EXPORT_SYMBOL_GPL(xpon_device_register_allocated);
-
-void xpon_device_unregister(struct xpon_device *xpon)
-{
-	if (!xpon)
-		return;
-
-	xpon_device_activation_detach(xpon);
-	rtnl_lock();
-	if (WARN_ON_ONCE(!xpon->registered)) {
-		rtnl_unlock();
-		return;
-	}
-	WRITE_ONCE(xpon->unregistering, true);
-	mutex_lock(&xpon_devices_lock);
-	list_del_init(&xpon->list);
-	xpon->registered = false;
-	mutex_unlock(&xpon_devices_lock);
-	xpon_endpoints_cleanup(xpon);
-	rtnl_unlock();
-	xpon_opticals_unsubscribe(xpon);
-	cancel_work_sync(&xpon->notify_work);
-	xpon_uni_work_cleanup(xpon);
-	xpon_endpoint_work_cleanup(xpon);
-	xpon_sysfs_unregister(xpon);
-	xpon_unis_cleanup(xpon);
-	xpon_device_put(xpon);
-}
-EXPORT_SYMBOL_GPL(xpon_device_unregister);
-
-struct device *xpon_device_dev(struct xpon_device *xpon)
-{
-	return xpon ? xpon->class_dev : NULL;
-}
-EXPORT_SYMBOL_GPL(xpon_device_dev);
-
-struct net_device *xpon_device_netdev(struct xpon_device *xpon)
-{
-	return xpon ? xpon->netdev : NULL;
-}
-EXPORT_SYMBOL_GPL(xpon_device_netdev);
-
-void *xpon_device_priv(struct xpon_device *xpon)
-{
-	return xpon ? xpon->priv : NULL;
-}
-EXPORT_SYMBOL_GPL(xpon_device_priv);
-
-unsigned long xpon_device_modes(struct xpon_device *xpon)
-{
-	return xpon ? xpon->modes : 0;
-}
-EXPORT_SYMBOL_GPL(xpon_device_modes);
-
-enum xpon_mode xpon_device_mode(struct xpon_device *xpon)
-{
-	return xpon ? READ_ONCE(xpon->state.mode) : XPON_MODE_GPON;
-}
-EXPORT_SYMBOL_GPL(xpon_device_mode);
-
-/* Profile changes are staged for the next XEPON entry. This avoids
- * reprogramming PHY PLLs while an XEPON session is powered.
- */
-enum xpon_xepon_profile xpon_device_xepon_profile(struct xpon_device *xpon)
-{
-	return xpon ? READ_ONCE(xpon->xepon_profile) : XPON_XEPON_10G_10G;
-}
-EXPORT_SYMBOL_GPL(xpon_device_xepon_profile);
-
-int xpon_device_set_xepon_profile(struct xpon_device *xpon,
-				  enum xpon_xepon_profile profile)
-{
-	int ret = 0;
-
-	if (!xpon || profile > XPON_XEPON_1G_1G)
-		return -EINVAL;
-	mutex_lock(&xpon->mode_lock);
-	if (!xpon->registered || xpon->unregistering ||
-	    xpon->mode_changing || xpon->mode_faulted ||
-	    READ_ONCE(xpon->state.mode) == XPON_MODE_XEPON ||
-	    netif_running(xpon->netdev))
-		ret = -EBUSY;
-	else
-		WRITE_ONCE(xpon->xepon_profile, profile);
-	mutex_unlock(&xpon->mode_lock);
-	return ret;
-}
-EXPORT_SYMBOL_GPL(xpon_device_set_xepon_profile);
-
-int xpon_device_get_limits(struct xpon_device *xpon,
-			   struct xpon_device_limits *limits)
-{
-	unsigned long flags;
-
-	if (!xpon || !limits || !xpon->registered)
-		return -EINVAL;
-	spin_lock_irqsave(&xpon->state_lock, flags);
-	*limits = xpon->limits;
-	spin_unlock_irqrestore(&xpon->state_lock, flags);
-	return 0;
-}
-EXPORT_SYMBOL_GPL(xpon_device_get_limits);
-
-int xpon_device_get_hw_mode(struct xpon_device *xpon, enum xpon_mode *mode)
-{
-	int ret;
-
-	if (!xpon || !mode)
-		return -EINVAL;
-	if (!xpon->ops || !xpon->ops->get_mode)
-		return -EOPNOTSUPP;
-	mutex_lock(&xpon->mode_lock);
-	ret = xpon->ops->get_mode(xpon, mode);
-	if (!ret && !xpon_mode_valid(*mode))
-		ret = -ERANGE;
-	mutex_unlock(&xpon->mode_lock);
-	return ret;
-}
-EXPORT_SYMBOL_GPL(xpon_device_get_hw_mode);
-
-struct optical_frontend *xpon_device_optical_frontend(struct xpon_device *xpon)
-{
-	struct xpon_optical_path *path;
-
-	if (!xpon)
-		return NULL;
-	path = xpon_optical_current(xpon);
-	return path ? READ_ONCE(path->frontend) : NULL;
-}
-EXPORT_SYMBOL_GPL(xpon_device_optical_frontend);
-
-struct device *xpon_device_optical(struct xpon_device *xpon)
-{
-	struct xpon_optical_path *path;
-
-	if (!xpon)
-		return NULL;
-	path = xpon_optical_current(xpon);
-	return path ? READ_ONCE(path->dev) : NULL;
-}
-EXPORT_SYMBOL_GPL(xpon_device_optical);
-
-struct optical_frontend *xpon_device_optical_frontend_for_mode(
-				struct xpon_device *xpon, enum xpon_mode mode)
-{
-	struct xpon_optical_path *path;
-
-	if (!xpon || !xpon_mode_valid(mode))
-		return NULL;
-	path = xpon_optical_for_mode(xpon, mode);
-	return path ? READ_ONCE(path->frontend) : NULL;
-}
-EXPORT_SYMBOL_GPL(xpon_device_optical_frontend_for_mode);
-
-struct optical_frontend *xpon_device_get_optical_frontend(
-				struct xpon_device *xpon, enum xpon_mode mode)
-{
-	struct xpon_optical_path *path;
-	struct optical_frontend *frontend = NULL;
-	unsigned long flags;
-
-	if (!xpon || !xpon_mode_valid(mode))
-		return NULL;
-	path = xpon_optical_for_mode(xpon, mode);
-	if (!path)
-		return NULL;
-
-	spin_lock_irqsave(&xpon->state_lock, flags);
-	if (path->frontend)
-		frontend = optical_frontend_get(path->frontend);
-	spin_unlock_irqrestore(&xpon->state_lock, flags);
-	return frontend;
-}
-EXPORT_SYMBOL_GPL(xpon_device_get_optical_frontend);
-
-bool xpon_optical_active_ready(struct xpon_device *xpon)
-{
-	struct xpon_optical_path *path;
-
-	if (!xpon)
-		return false;
-	if (!xpon->num_optical)
-		return true;
-	path = xpon_optical_current(xpon);
-	return path && READ_ONCE(path->frontend) != NULL;
-}
-
-bool xpon_device_optical_ready(struct xpon_device *xpon)
-{
-	return xpon_optical_active_ready(xpon);
-}
-EXPORT_SYMBOL_GPL(xpon_device_optical_ready);
-
-bool xpon_device_mode_faulted(struct xpon_device *xpon)
-{
-	return !xpon || READ_ONCE(xpon->mode_faulted);
-}
-EXPORT_SYMBOL_GPL(xpon_device_mode_faulted);
-
-static void xpon_commit_mode(struct xpon_device *xpon, enum xpon_mode mode)
-{
-	struct xpon_optical_path *prev = xpon_optical_current(xpon);
-	struct xpon_optical_path *next = xpon_optical_for_mode(xpon, mode);
-	enum xpon_mode old = READ_ONCE(xpon->state.mode);
-	unsigned long flags;
-	bool had_links;
-
-	/* hw_pre_shutdown has drained the old provider. Still serialize against
-	 * outstanding LLID reporters and readers of the state/limits snapshot.
+	st = xpon->state;
+	prev_carrier = st.carrier;
+	omci_op = xpon->omci_operational;
+	rules = xpon->active_rules;
+
+	/*
+	 * Only assert netdev carrier once the PON link is fully operational
+	 * (GPON/XGS-PON O5 or EPON registered). When the in-kernel OMCI agent
+	 * owns the OMCC on an ITU-T link, also require OMCI operational and at
+	 * least one provisioned forwarding rule so LuCI/netifd never sees the
+	 * WAN interface as active during O2/O3/O4 or before service bring-up.
 	 */
-	spin_lock_irqsave(&xpon->state_lock, flags);
-	had_links = xpon->limits.max_links ||
-		    xpon->mode_limits[__ffs(mode)].max_links;
-	if (xpon->links)
-		memset(xpon->links, 0,
-		       xpon->link_capacity * sizeof(*xpon->links));
-	xpon->limits = xpon->mode_limits[__ffs(mode)];
-	WRITE_ONCE(xpon->state.mode, mode);
+	if (st.readiness == XPON_HW_ACTIVE && !st.los &&
+	    st.registration == XPON_REGISTRATION_OPERATIONAL) {
+		if (xpon_tech_is_itu(st.mode.tech) &&
+		    omci_owner == XPON_CTRL_OWNER_KERNEL && xpon->omci)
+			carrier = omci_op && rules > 0;
+		else
+			carrier = true;
+	}
+	xpon->state.carrier = carrier;
+	xpon->state.dormant = false;
 	spin_unlock_irqrestore(&xpon->state_lock, flags);
 
-	xpon_opticals_set_active(xpon, next);
-	if (prev != next)
-		xpon_sysfs_optical_changed(xpon, prev ? prev->dev : NULL);
-	if (old != mode)
-		xpon_queue_event(xpon, XPON_EVENT_MODE);
-	if (had_links)
-		xpon_queue_event(xpon, XPON_EVENT_LLID);
+	if (carrier != prev_carrier)
+		dev_info(xpon->parent,
+			 "xpon%u: link %s (reg=%s omci=%u rules=%u)\n",
+			 xpon->id, carrier ? "up" : "down",
+			 xpon_registration_name(st.registration),
+			 omci_op, rules);
+
+	xpon_netdev_update_carrier(xpon);
+	xpon_endpoints_update_carrier(xpon);
 }
 
-int xpon_device_set_mode(struct xpon_device *xpon, enum xpon_mode mode)
+void xpon_set_omci_operational(struct xpon_device *xpon, bool operational)
 {
-	enum xpon_mode old_mode, recovered;
-	int ret = 0, fallback_ret;
+	unsigned long flags;
+	bool changed;
 
-	if (!xpon || !xpon_mode_valid(mode))
-		return -EINVAL;
-	mutex_lock(&xpon->mode_lock);
-	if (xpon->unregistering || !xpon->registered ||
-	    xpon->mode_changing || xpon->mode_faulted) {
-		ret = -EBUSY;
-		goto out;
-	}
-	if (!(xpon->modes & XPON_MODE_CAP(mode)) ||
-	    (xpon->num_optical && !xpon_optical_for_mode(xpon, mode))) {
-		ret = -EOPNOTSUPP;
-		goto out;
-	}
-	if (netif_running(xpon->netdev) || !xa_empty(&xpon->endpoints) ||
-	    !xa_empty(&xpon->pending_endpoints)) {
-		ret = -EBUSY;
-		goto out;
-	}
-	old_mode = READ_ONCE(xpon->state.mode);
-	if (old_mode == mode)
-		goto out;
+	if (!xpon)
+		return;
 
-	/* Legacy set_mode implementations alone cannot safely change live
-	 * protocol services; require an explicit teardown and recovery contract.
-	 */
-	if (!xpon->ops || !xpon->ops->hw_pre_shutdown ||
-	    !xpon->ops->set_mode || !xpon->ops->hw_fallback) {
-		ret = -EOPNOTSUPP;
-		goto out;
-	}
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	changed = (xpon->omci_operational != operational);
+	xpon->omci_operational = operational;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
 
-	xpon->transition_target = mode;
-	xpon->mode_changing = true;
-	xpon_device_report_carrier(xpon, false);
-	xpon_device_report_registration(xpon, XPON_REGISTRATION_DOWN);
-	ret = xpon->ops->hw_pre_shutdown(xpon, old_mode, mode);
-	if (!ret)
-		ret = xpon->ops->set_mode(xpon, mode);
-	if (!ret) {
-		xpon_commit_mode(xpon, mode);
-		goto out_changing;
+	if (changed) {
+		xpon_sync_netdev_state(xpon);
+		xpon_queue_event(xpon, XPON_EVENT_CARRIER | XPON_EVENT_OMCI);
 	}
-
-	/* A failed teardown may already have modified the old hardware. The
-	 * driver must either rebuild a safe mode or report unrecoverable failure.
-	 */
-	recovered = old_mode;
-	fallback_ret = xpon->ops->hw_fallback(xpon, old_mode, mode,
-					    &recovered);
-	if (fallback_ret || !xpon_mode_valid(recovered) ||
-	    !(xpon->modes & XPON_MODE_CAP(recovered)) ||
-	    (xpon->num_optical && !xpon_optical_for_mode(xpon, recovered))) {
-		WRITE_ONCE(xpon->mode_faulted, true);
-		dev_err(xpon->parent,
-			"xPON mode transition failed (%d), recovery failed (%d)\n",
-			ret, fallback_ret ?: -EINVAL);
-	} else {
-		xpon_commit_mode(xpon, recovered);
-		dev_warn(xpon->parent,
-			 "xPON mode transition failed (%d), recovered mode %u\n",
-			 ret, recovered);
-	}
-
-out_changing:
-	xpon->mode_changing = false;
-	xpon->transition_target = READ_ONCE(xpon->state.mode);
-out:
-	mutex_unlock(&xpon->mode_lock);
-	return ret;
 }
-EXPORT_SYMBOL_GPL(xpon_device_set_mode);
 
-void xpon_device_report_registration(struct xpon_device *xpon,
-				     enum xpon_registration_state state)
+void xpon_set_active_rules(struct xpon_device *xpon, u32 count)
+{
+	unsigned long flags;
+	bool changed;
+
+	if (!xpon)
+		return;
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	changed = ((xpon->active_rules > 0) != (count > 0));
+	xpon->active_rules = count;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+	if (changed) {
+		xpon_sync_netdev_state(xpon);
+		xpon_queue_event(xpon, XPON_EVENT_CARRIER);
+	}
+}
+
+void xpon_report_registration(struct xpon_device *xpon,
+			      enum xpon_registration_state state)
 {
 	unsigned long flags;
 
@@ -1017,167 +878,322 @@ void xpon_device_report_registration(struct xpon_device *xpon,
 		return;
 	}
 	xpon->state.registration = state;
-	xpon->pending_events |= XPON_EVENT_REGISTRATION;
 	spin_unlock_irqrestore(&xpon->state_lock, flags);
-	schedule_work(&xpon->notify_work);
-}
-EXPORT_SYMBOL_GPL(xpon_device_report_registration);
 
-void xpon_device_report_carrier(struct xpon_device *xpon, bool carrier)
+	xpon_sync_netdev_state(xpon);
+	xpon_queue_event(xpon, XPON_EVENT_REGISTRATION | XPON_EVENT_CARRIER);
+}
+EXPORT_SYMBOL_GPL(xpon_report_registration);
+
+void xpon_report_llid(struct xpon_device *xpon, u16 link_id, u16 llid,
+		      const u8 *mac_addr, u8 state, bool admin_enabled,
+		      u8 hw_channel)
 {
-	unsigned long flags;
+	struct xpon_llid_info *info;
+	bool was_reg, now_reg;
+
+	if (!xpon || !link_id || link_id > XPON_MAX_LLIDS_SW)
+		return;
+
+	mutex_lock(&xpon->prov_lock);
+	info = &xpon->llids[link_id - 1];
+	was_reg = info->state == XPON_LINK_REGISTERED;
+	info->link_id = link_id;
+	info->llid = llid;
+	info->state = state;
+	info->admin_enabled = admin_enabled;
+	info->hw_channel = hw_channel;
+	if (mac_addr)
+		ether_addr_copy(info->mac_addr, mac_addr);
+	now_reg = info->state == XPON_LINK_REGISTERED;
+	mutex_unlock(&xpon->prov_lock);
+
+	if (was_reg != now_reg)
+		xpon_oam_link_changed(xpon, link_id, now_reg);
+
+	xpon_endpoints_update_carrier(xpon);
+	xpon_queue_event(xpon, XPON_EVENT_LINK);
+}
+EXPORT_SYMBOL_GPL(xpon_report_llid);
+
+void xpon_report_omcc(struct xpon_device *xpon, u16 onu_id,
+		      u16 gem_port_id, bool up)
+{
+	struct xpon_gem_info omcc_gem = {};
 
 	if (!xpon)
 		return;
 
-	spin_lock_irqsave(&xpon->state_lock, flags);
-	if (xpon->state.carrier == carrier) {
-		spin_unlock_irqrestore(&xpon->state_lock, flags);
-		return;
+	if (up) {
+		omcc_gem.gem_port_id = gem_port_id;
+		omcc_gem.tcont_alloc_id = onu_id;
+		omcc_gem.direction = XPON_UAPI_GEM_DIR_BIDIR;
+		omcc_gem.type = XPON_UAPI_GEM_OMCC;
+		omcc_gem.hw_active = true;
+		xpon_gem_set(xpon, &omcc_gem, true);
 	}
-	xpon->state.carrier = carrier;
-	xpon->pending_events |= XPON_EVENT_CARRIER;
-	spin_unlock_irqrestore(&xpon->state_lock, flags);
-	schedule_work(&xpon->notify_work);
+	xpon_omci_channel_changed(xpon, onu_id, gem_port_id, up);
+	xpon_queue_event(xpon, XPON_EVENT_OMCI | XPON_EVENT_GEM);
 }
-EXPORT_SYMBOL_GPL(xpon_device_report_carrier);
+EXPORT_SYMBOL_GPL(xpon_report_omcc);
 
-void xpon_device_report_optical(struct xpon_device *xpon,
-				bool signal_detect, bool los)
+void xpon_report_dying_gasp(struct xpon_device *xpon)
 {
-	unsigned long flags;
-	unsigned long changed = 0;
-
 	if (!xpon)
 		return;
 
-	spin_lock_irqsave(&xpon->state_lock, flags);
-	if (!(xpon->state.valid & XPON_STATE_F_SIGNAL) ||
-	    xpon->state.signal_detect != signal_detect)
-		changed |= XPON_EVENT_SIGNAL;
-	if (!(xpon->state.valid & XPON_STATE_F_LOS) || xpon->state.los != los)
-		changed |= XPON_EVENT_LOS;
-	xpon->state.valid |= XPON_STATE_F_SIGNAL | XPON_STATE_F_LOS;
-	xpon->state.signal_detect = signal_detect;
-	xpon->state.los = los;
-	xpon->pending_events |= changed;
-	spin_unlock_irqrestore(&xpon->state_lock, flags);
+	if (xpon_mode_is_itu(xpon)) {
+		xpon_ploam_gpon_notify_dying_gasp(xpon);
+		xpon_omci_send_dying_gasp(xpon);
+	} else if (xpon_mode_is_ieee(xpon)) {
+		xpon_oam_send_dying_gasp(xpon);
+	}
 
-	if (changed)
-		schedule_work(&xpon->notify_work);
+	if (xpon->ops->send_dying_gasp)
+		xpon->ops->send_dying_gasp(xpon);
 }
-EXPORT_SYMBOL_GPL(xpon_device_report_optical);
+EXPORT_SYMBOL_GPL(xpon_report_dying_gasp);
 
-void xpon_device_report_event(struct xpon_device *xpon, unsigned long event)
+void xpon_report_event(struct xpon_device *xpon, u32 events)
 {
-	xpon_queue_event(xpon, event);
+	xpon_queue_event(xpon, events);
 }
-EXPORT_SYMBOL_GPL(xpon_device_report_event);
+EXPORT_SYMBOL_GPL(xpon_report_event);
 
-int xpon_device_register_notifier(struct xpon_device *xpon,
-				  struct notifier_block *nb)
-{
-	if (!xpon || !nb)
-		return -EINVAL;
-	return blocking_notifier_chain_register(&xpon->notifier, nb);
-}
-EXPORT_SYMBOL_GPL(xpon_device_register_notifier);
-
-int xpon_device_unregister_notifier(struct xpon_device *xpon,
-				    struct notifier_block *nb)
-{
-	if (!xpon || !nb)
-		return -EINVAL;
-	return blocking_notifier_chain_unregister(&xpon->notifier, nb);
-}
-EXPORT_SYMBOL_GPL(xpon_device_unregister_notifier);
-
-struct xpon_device *xpon_device_find_by_ifindex(u32 ifindex)
+struct xpon_device *xpon_device_alloc(struct device *parent,
+				      const struct xpon_mac_desc *desc,
+				      const struct xpon_mac_ops *ops,
+				      void *priv)
 {
 	struct xpon_device *xpon;
+	int id;
 
-	mutex_lock(&xpon_devices_lock);
-	list_for_each_entry(xpon, &xpon_devices, list) {
-		if (dev_net(xpon->netdev) == &init_net &&
-		    xpon->netdev->ifindex == ifindex) {
-			kref_get(&xpon->ref);
-			mutex_unlock(&xpon_devices_lock);
-			return xpon;
-		}
+	if (!parent || !desc || !desc->name || !desc->modes ||
+	    !desc->num_modes || !ops)
+		return ERR_PTR(-EINVAL);
+
+	xpon = kzalloc(sizeof(*xpon), GFP_KERNEL);
+	if (!xpon)
+		return ERR_PTR(-ENOMEM);
+
+	id = ida_alloc(&xpon_ida, GFP_KERNEL);
+	if (id < 0) {
+		kfree(xpon);
+		return ERR_PTR(id);
 	}
-	mutex_unlock(&xpon_devices_lock);
-	return NULL;
-}
 
-void xpon_device_put(struct xpon_device *xpon)
-{
-	if (xpon)
-		kref_put(&xpon->ref, xpon_release);
-}
+	INIT_LIST_HEAD(&xpon->list);
+	kref_init(&xpon->ref);
+	xpon->id = id;
+	xpon->parent = parent;
+	xpon->fwnode = dev_fwnode(parent);
+	xpon->desc = desc;
+	xpon->ops = ops;
+	xpon->priv = priv;
 
-int xpon_oam_transmit(struct xpon_device *xpon, u32 id, const void *frame,
-		      size_t len)
+	mutex_init(&xpon->mode_lock);
+	mutex_init(&xpon->prov_lock);
+	spin_lock_init(&xpon->state_lock);
+	xa_init(&xpon->tconts);
+	xa_init(&xpon->gems);
+	xa_init(&xpon->rules);
+	xa_init(&xpon->endpoints);
+	xa_init(&xpon->rx_endpoints);
+	BLOCKING_INIT_NOTIFIER_HEAD(&xpon->notifier);
+
+	INIT_WORK(&xpon->reconcile_work, xpon_reconcile_work);
+	INIT_WORK(&xpon->notify_work, xpon_notify_work);
+
+	xpon->state.mode = desc->modes[0];
+	xpon->mode_selected = true;
+	xpon->state.readiness = XPON_HW_WAIT_NETDEV;
+	xpon->state.los = true;
+
+	xpon_config_init(xpon);
+	xpon_ploam_init(xpon);
+	return xpon;
+}
+EXPORT_SYMBOL_GPL(xpon_device_alloc);
+
+void xpon_device_set_fwnode(struct xpon_device *xpon,
+			    struct fwnode_handle *fwnode)
 {
-	const struct ethhdr *eth = frame;
-	struct sk_buff *skb;
-	bool registered;
+	if (!xpon || xpon->registered)
+		return;
+	xpon->fwnode = fwnode;
+}
+EXPORT_SYMBOL_GPL(xpon_device_set_fwnode);
+
+int xpon_device_register(struct xpon_device *xpon)
+{
 	int ret;
 
-	ASSERT_RTNL();
-	if (!xpon->oam || !xpon->ops || !xpon->ops->oam_xmit)
-		return -EOPNOTSUPP;
-	if (!id || id > xpon->limits.max_links || len < ETH_HLEN + 4 ||
-	    len > XPON_OAM_FRAME_MAX || eth->h_proto != htons(ETH_P_SLOW) ||
-	    ((const u8 *)frame)[ETH_HLEN] != 3)
+	if (!xpon || xpon->registered)
 		return -EINVAL;
-	spin_lock_bh(&xpon->state_lock);
-	registered = xpon->links[id - 1].state == XPON_LINK_REGISTERED;
-	spin_unlock_bh(&xpon->state_lock);
-	if (!registered)
-		return -ENOLINK;
-	skb = alloc_skb(max_t(size_t, len, ETH_ZLEN) + NET_SKB_PAD, GFP_KERNEL);
-	if (!skb)
-		return -ENOMEM;
-	skb_reserve(skb, NET_SKB_PAD);
-	skb_put_data(skb, frame, len);
-	if (len < ETH_ZLEN)
-		skb_put_zero(skb, ETH_ZLEN - len);
-	skb->dev = xpon->netdev;
-	skb_reset_mac_header(skb);
-	skb->protocol = htons(ETH_P_SLOW);
-	ret = xpon->ops->oam_xmit(xpon, skb, id);
-	if (ret) {
-		kfree_skb(skb);
-	} else {
-		spin_lock_bh(&xpon->state_lock);
-		xpon->links[id - 1].tx_oam++;
-		spin_unlock_bh(&xpon->state_lock);
-	}
+
+	xpon_config_load_fw(xpon);
+
+	ret = xpon_unis_init(xpon);
+	if (ret)
+		return ret;
+
+	ret = xpon_omci_init(xpon);
+	if (ret)
+		goto err_unis;
+
+	ret = xpon_oam_init(xpon);
+	if (ret)
+		goto err_omci;
+
+	ret = xpon_sysfs_register(xpon);
+	if (ret)
+		goto err_oam;
+
+	mutex_lock(&xpon_list_lock);
+	list_add_tail(&xpon->list, &xpon_devices);
+	xpon->registered = true;
+	mutex_unlock(&xpon_list_lock);
+
+	/* Bind companions asynchronously — never fail MAC probe if absent */
+	xpon_leds_try_bind(xpon);
+	xpon_netdev_bind_device(xpon);
+	xpon_phy_bind_init(xpon);
+	xpon_optical_init(xpon);
+	xpon_schedule_reconcile(xpon);
+
+	dev_info(xpon->parent, "xpon%u (%s) registered\n",
+		 xpon->id, xpon->desc->name);
+	return 0;
+
+err_oam:
+	xpon_oam_cleanup(xpon);
+err_omci:
+	xpon_omci_cleanup(xpon);
+err_unis:
+	xpon_unis_cleanup(xpon);
 	return ret;
 }
+EXPORT_SYMBOL_GPL(xpon_device_register);
 
-void xpon_link_report(struct xpon_device *xpon, u32 id, u16 llid, u8 state,
-		      bool enabled)
+void xpon_device_unregister(struct xpon_device *xpon)
+{
+	if (!xpon || !xpon->registered)
+		return;
+
+	WRITE_ONCE(xpon->unregistering, true);
+
+	mutex_lock(&xpon_list_lock);
+	list_del_init(&xpon->list);
+	xpon->registered = false;
+	mutex_unlock(&xpon_list_lock);
+
+	cancel_work_sync(&xpon->reconcile_work);
+
+	if (xpon->phy_sub) {
+		xpon_phy_unsubscribe(xpon->phy_sub);
+		xpon->phy_sub = NULL;
+	}
+	fwnode_handle_put(xpon->phy_fwnode);
+	xpon->phy_fwnode = NULL;
+
+	mutex_lock(&xpon->mode_lock);
+	xpon_hw_stop_locked(xpon);
+	if (xpon->phy) {
+		xpon_phy_put(xpon->phy);
+		xpon->phy = NULL;
+	}
+	mutex_unlock(&xpon->mode_lock);
+
+	xpon_optical_cleanup(xpon);
+	xpon_netdev_unbind_device(xpon);
+	xpon_endpoints_cleanup(xpon);
+	xpon_rules_cleanup(xpon);
+	xpon_oam_cleanup(xpon);
+	xpon_omci_cleanup(xpon);
+	xpon_ploam_cleanup(xpon);
+	xpon_unis_cleanup(xpon);
+	cancel_work_sync(&xpon->notify_work);
+	xpon_leds_cleanup(xpon);
+	xpon_sysfs_unregister(xpon);
+	xpon_status_clear_tables(xpon);
+}
+EXPORT_SYMBOL_GPL(xpon_device_unregister);
+
+void xpon_device_free(struct xpon_device *xpon)
+{
+	if (xpon)
+		xpon_device_put(xpon);
+}
+EXPORT_SYMBOL_GPL(xpon_device_free);
+
+int xpon_device_set_leds(struct xpon_device *xpon,
+			 struct led_classdev *pon, struct led_classdev *los,
+			 struct led_classdev *fiber)
+{
+	if (!xpon)
+		return -EINVAL;
+	xpon->pon_led = pon;
+	xpon->los_led = los;
+	xpon->fiber_led = fiber;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(xpon_device_set_leds);
+
+void *xpon_device_priv(struct xpon_device *xpon)
+{
+	return xpon ? xpon->priv : NULL;
+}
+EXPORT_SYMBOL_GPL(xpon_device_priv);
+
+struct device *xpon_device_dev(struct xpon_device *xpon)
+{
+	return xpon ? xpon->class_dev : NULL;
+}
+EXPORT_SYMBOL_GPL(xpon_device_dev);
+
+struct net_device *xpon_device_netdev(struct xpon_device *xpon)
+{
+	return (xpon && xpon->netlink) ? xpon->netlink->netdev : NULL;
+}
+EXPORT_SYMBOL_GPL(xpon_device_netdev);
+
+struct xpon_phy *xpon_device_phy(struct xpon_device *xpon)
+{
+	return xpon ? READ_ONCE(xpon->phy) : NULL;
+}
+EXPORT_SYMBOL_GPL(xpon_device_phy);
+
+struct bob_device *xpon_device_bob(struct xpon_device *xpon)
+{
+	return xpon ? xpon_active_bob(xpon) : NULL;
+}
+EXPORT_SYMBOL_GPL(xpon_device_bob);
+
+void xpon_device_get_mode(struct xpon_device *xpon,
+			  struct xpon_link_mode *mode)
 {
 	unsigned long flags;
 
-	if (!xpon || !id)
+	if (!xpon || !mode)
 		return;
 	spin_lock_irqsave(&xpon->state_lock, flags);
-	if (id > xpon->limits.max_links) {
-		spin_unlock_irqrestore(&xpon->state_lock, flags);
-		return;
-	}
-	xpon->links[id - 1].llid = llid;
-	xpon->links[id - 1].state = state;
-	xpon->links[id - 1].enabled = enabled;
-	xpon->pending_events |= XPON_EVENT_LLID;
+	*mode = xpon->state.mode;
 	spin_unlock_irqrestore(&xpon->state_lock, flags);
-	schedule_work(&xpon->notify_work);
 }
-EXPORT_SYMBOL_GPL(xpon_link_report);
+EXPORT_SYMBOL_GPL(xpon_device_get_mode);
 
-static int __init xpon_init(void)
+void xpon_device_get_identity(struct xpon_device *xpon,
+			      struct xpon_identity *id)
+{
+	if (!xpon || !id)
+		return;
+	mutex_lock(&xpon->cfg_lock);
+	*id = xpon->cfg.id;
+	mutex_unlock(&xpon->cfg_lock);
+}
+EXPORT_SYMBOL_GPL(xpon_device_get_identity);
+
+static int __init xpon_subsys_init(void)
 {
 	int ret;
 
@@ -1194,14 +1210,14 @@ static int __init xpon_init(void)
 	return 0;
 }
 
-static void __exit xpon_exit(void)
+static void __exit xpon_subsys_exit(void)
 {
 	xpon_genl_exit();
 	xpon_sysfs_exit();
 }
 
-module_init(xpon_init);
-module_exit(xpon_exit);
+subsys_initcall(xpon_subsys_init);
+module_exit(xpon_subsys_exit);
 
 MODULE_DESCRIPTION("Generic xPON subsystem");
 MODULE_LICENSE("GPL");

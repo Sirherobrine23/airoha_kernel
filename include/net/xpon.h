@@ -2,79 +2,201 @@
 #ifndef _NET_XPON_H
 #define _NET_XPON_H
 
-#include <linux/bitops.h>
+#include <linux/bits.h>
 #include <linux/errno.h>
-#include <linux/log2.h>
-#include <linux/types.h>
+#include <linux/ethtool.h>
+#include <linux/kconfig.h>
 #include <linux/netdevice.h>
+#include <linux/types.h>
+#include <net/xpon/phy.h>
 #include <uapi/linux/xpon.h>
 
+struct bob_device;
 struct device;
 struct fwnode_handle;
 struct led_classdev;
 struct net_device;
+struct netlink_ext_ack;
 struct notifier_block;
+struct sk_buff;
 struct xpon_device;
-struct optical_frontend;
-struct optical_frontend_sub;
+struct xpon_netdev_link;
+struct xpon_ploam_hw_ops;
 
-#define XPON_MODE_CAP(_mode)	((unsigned long)(_mode))
+/* Events broadcast by net/xpon */
+#define XPON_EVENT_READINESS		BIT(0)
+#define XPON_EVENT_MODE			BIT(1)
+#define XPON_EVENT_REGISTRATION		BIT(2)
+#define XPON_EVENT_CARRIER		BIT(3)
+#define XPON_EVENT_OPTICAL		BIT(4)
+#define XPON_EVENT_CRYPTO		BIT(5)
+#define XPON_EVENT_TCONT		BIT(6)
+#define XPON_EVENT_GEM			BIT(7)
+#define XPON_EVENT_LINK			BIT(8)
+#define XPON_EVENT_ENDPOINT		BIT(9)
+#define XPON_EVENT_RULE			BIT(10)
+#define XPON_EVENT_OMCI			BIT(11)
+#define XPON_EVENT_OAM			BIT(12)
+#define XPON_EVENT_CONFIG		BIT(13)
 
-static inline bool xpon_mode_valid(u32 mode)
-{
-	return mode >= XPON_MODE_GPON && mode <= XPON_MODE_MAX &&
-	       is_power_of_2(mode);
-}
+/* MAC capabilities */
+#define XPON_MAC_CAP_HW_MIC		BIT(0)
+#define XPON_MAC_CAP_CRYPTO		BIT(1)
+#define XPON_MAC_CAP_TOD		BIT(2)
+#define XPON_MAC_CAP_DYING_GASP		BIT(3)
+#define XPON_MAC_CAP_OFFLOAD_RULES	BIT(4)
+#define XPON_MAC_CAP_ENDPOINTS		BIT(5)
+#define XPON_MAC_CAP_REPORT		BIT(6)
+#define XPON_MAC_CAP_LINK_ADMIN		BIT(7)
+#define XPON_MAC_CAP_SUPERFRAME		BIT(8)
 
-#define XPON_STATE_F_SIGNAL	BIT(0)
-#define XPON_STATE_F_LOS	BIT(1)
+/* Control frame flags */
+#define XPON_CTRL_F_MIC_PRESENT		BIT(0)
+#define XPON_CTRL_F_MIC_VALID		BIT(1)
+#define XPON_CTRL_F_CRC_ERROR		BIT(2)
+#define XPON_CTRL_F_EXTENDED		BIT(3)
+#define XPON_CTRL_F_OMCI		BIT(4)
+#define XPON_CTRL_F_OAM			BIT(5)
 
-/* XEPON line profiles are protocol settings, not Device Tree properties.
- * Values deliberately do not encode the Airoha SCU WAN_CONF register.
- */
-enum xpon_xepon_profile {
-	XPON_XEPON_10G_10G = 0,
-	XPON_XEPON_10G_1G,
-	XPON_XEPON_1G_1G,
+enum xpon_hw_readiness {
+	XPON_HW_WAIT_NETDEV = XPON_UAPI_HW_WAIT_NETDEV,
+	XPON_HW_WAIT_PHY = XPON_UAPI_HW_WAIT_PHY,
+	XPON_HW_WAIT_OPTICAL = XPON_UAPI_HW_WAIT_OPTICAL,
+	XPON_HW_CALIBRATING = XPON_UAPI_HW_CALIBRATING,
+	XPON_HW_READY = XPON_UAPI_HW_READY,
+	XPON_HW_ACTIVE = XPON_UAPI_HW_ACTIVE,
+	XPON_HW_FAULTED = XPON_UAPI_HW_FAULTED,
 };
 
-struct xpon_state {
-	enum xpon_mode mode;
-	enum xpon_registration_state registration;
+struct xpon_tod {
+	u32 superframe;
+	u64 seconds;
+	u32 nanoseconds;
+};
+
+#define XPON_ID_F_SN			BIT(0)
+#define XPON_ID_F_VENDOR		BIT(1)
+#define XPON_ID_F_PASSWORD		BIT(2)
+#define XPON_ID_F_REG_ID		BIT(3)
+#define XPON_ID_F_LOID			BIT(4)
+#define XPON_ID_F_LOID_PW		BIT(5)
+#define XPON_ID_F_EQUIP_ID		BIT(6)
+#define XPON_ID_F_HW_VER		BIT(7)
+#define XPON_ID_F_SW_VER_0		BIT(8)
+#define XPON_ID_F_SW_VER_1		BIT(9)
+
+struct xpon_identity {
 	u32 valid;
-	bool carrier;
-	bool signal_detect;
-	bool los;
+	u8 serial_number[XPON_SN_LEN];
+	u8 vendor_id[XPON_VENDOR_ID_LEN];
+	u8 password[XPON_PASSWORD_LEN];
+	u8 reg_id[XPON_REG_ID_LEN];
+	char loid[XPON_LOID_LEN + 1];
+	char loid_password[XPON_LOID_PW_LEN + 1];
+	char equipment_id[XPON_EQUIP_ID_LEN + 1];
+	char hw_version[XPON_VERSION_LEN + 1];
+	char sw_version[2][XPON_VERSION_LEN + 1];
 };
 
-enum xpon_event {
-	XPON_EVENT_MODE		= BIT(0),
-	XPON_EVENT_REGISTRATION	= BIT(1),
-	XPON_EVENT_CARRIER	= BIT(2),
-	XPON_EVENT_SIGNAL	= BIT(3),
-	XPON_EVENT_LOS		= BIT(4),
-	XPON_EVENT_OPTICAL	= BIT(5),
-	XPON_EVENT_LLID		= BIT(6),
-	XPON_EVENT_OMCI		= BIT(7),
-	XPON_EVENT_OAM		= BIT(8),
-	XPON_EVENT_ENDPOINT	= BIT(9),
-	XPON_EVENT_ACTIVATION	= BIT(10),
+struct xpon_port_stats {
+	u64 rx_packets;
+	u64 rx_bytes;
+	u64 tx_packets;
+	u64 tx_bytes;
+	bool valid;
 };
 
-struct xpon_notifier_info {
-	struct xpon_device *xpon;
-	unsigned long changed;
-	struct xpon_state old;
-	struct xpon_state new;
+#define XPON_HW_F_SUPERFRAME		BIT(0)
+#define XPON_HW_F_ONU_ID		BIT(1)
+#define XPON_HW_F_EQD			BIT(2)
+#define XPON_HW_F_TOD			BIT(3)
+#define XPON_HW_F_COUNTERS		BIT(4)
+
+struct xpon_hw_status {
+	u32 valid;
+	u64 superframe;
+	u16 onu_id;
+	u32 eqd;
+	u32 eqd_byte_delay;
+	u8 eqd_bit_delay;
+	struct xpon_tod tod;
+	bool tod_synced;
+	u64 rx_frames;
+	u64 tx_frames;
+	u64 rx_crc_errors;
+	u64 rx_hec_errors;
+	u32 fifo_errors;
 };
 
-/* Local object IDs never encode a hardware channel or an OMCI entity ID. */
+struct xpon_crypto_status {
+	u8 mode;		/* enum xpon_crypto_mode_uapi */
+	u8 state;		/* enum xpon_crypto_state_uapi */
+	u8 active_key_index;
+	u32 key_switch_superframe;
+	u32 key_exchanges;
+	bool ploam_ik_active;
+	bool omcc_ik_active;
+};
+
+struct xpon_crypto_port_info {
+	u16 port_id;
+	u8 port_type;		/* enum xpon_endpoint_type */
+	u8 status;		/* enum xpon_crypto_state_uapi */
+	u8 mode;		/* enum xpon_crypto_mode_uapi */
+	u8 direction;		/* enum xpon_crypto_dir_uapi */
+	u8 key_index;
+};
+
+struct xpon_tcont_info {
+	u16 alloc_id;
+	u16 me_id;
+	u16 hw_slot;
+	u8 policy;
+	bool hw_active;
+	u16 gem_count;
+};
+
+struct xpon_gem_info {
+	u16 gem_port_id;
+	u16 me_id;
+	u16 tcont_alloc_id;
+	u16 tcont_me_id;
+	u8 direction;		/* enum xpon_gem_direction_uapi */
+	u8 type;		/* enum xpon_gem_type_uapi */
+	struct xpon_crypto_port_info crypto;
+	bool hw_active;
+	int endpoint_ifindex;
+	struct xpon_port_stats stats;
+};
+
+struct xpon_llid_info {
+	u16 link_id;		/* 1-based local link ID */
+	u16 llid;		/* wire LLID assigned by OLT */
+	u8 mac_addr[ETH_ALEN];
+	u8 state;		/* enum xpon_link_state */
+	bool admin_enabled;
+	u32 rtt_tq;
+	u32 time_drift;
+	u8 hw_channel;
+	int endpoint_ifindex;
+	struct xpon_crypto_port_info crypto;
+	u64 rx_oam;
+	u64 tx_oam;
+};
+
+struct xpon_report_config {
+	u32 threshold_tq;
+	u8 sets;
+	u8 set;
+	u8 queue;
+};
+
 struct xpon_endpoint_config {
 	u32 id;
 	u16 wire_id;
 	u16 scheduler_id;
 	u32 link_id;
-	u8 type;
+	u8 type;		/* enum xpon_endpoint_type */
 	u8 channel;
 	u8 queue;
 	bool enabled;
@@ -90,301 +212,295 @@ xpon_endpoint_same_binding(const struct xpon_endpoint_config *a,
 	       a->queue == b->queue && a->enabled == b->enabled;
 }
 
-struct xpon_link_info {
-	u16 llid;
-	u8 state;
-	bool enabled;
-	u64 rx_oam;
-	u64 tx_oam;
-};
-
-/* Thresholds are transmission time in 16 ns MPCP time quanta. */
-struct xpon_report_config {
-	u32 threshold_tq;
-	u8 sets;
-	u8 set;
-	u8 queue;
-};
-
-enum xpon_vlan_tag_mode {
-	XPON_VLAN_SINGLE_TAG,
-	XPON_VLAN_DOUBLE_TAG,
-	XPON_VLAN_UNTAGGED,
-};
-
-/* VLAN domain of the provider netdevice, independent of the ONU type. */
-enum xpon_vlan_domain {
-	XPON_VLAN_DOMAIN_UNI,
-	XPON_VLAN_DOMAIN_ANI,
-};
-
-/**
- * struct xpon_vlan_rule - match existing VLAN tags and modify the first tag
- * @tpid: first tag protocol to match, or zero for any VLAN protocol
- * @new_tpid: replacement first tag protocol, or zero to preserve it
- * @tci: host-order first tag TCI bits to match
- * @tci_mask: significant bits in @tci
- * @new_tci: replacement host-order first tag TCI bits
- * @new_tci_mask: bits to replace; all other bits are preserved
- * @inner_tpid: second tag protocol to match, or zero for any VLAN protocol
- * @inner_tci: host-order second tag TCI bits to match
- * @inner_tci_mask: significant bits in @inner_tci
- * @tag_mode: required tag count; zero defaults to a single tag
- * @drop: discard a matching frame instead of modifying it
- *
- * Modification preserves the tag count. With two tags, the second tag is
- * matched but never changed. Untagged rules can only discard frames.
- */
-struct xpon_vlan_rule {
-	__be16 tpid;
-	__be16 new_tpid;
-	u16 tci;
-	u16 tci_mask;
-	u16 new_tci;
-	u16 new_tci_mask;
+struct xpon_vlan_match {
+	u8 tag_count;		/* 0=untagged, 1=single, 2=double, 0xff=any */
+	__be16 outer_tpid;
+	u16 outer_vid;		/* 0xffff=any */
+	u8 outer_pcp;		/* 0xff=any */
 	__be16 inner_tpid;
-	u16 inner_tci;
-	u16 inner_tci_mask;
-	u8 tag_mode;
+	u16 inner_vid;		/* 0xffff=any */
+	u8 inner_pcp;		/* 0xff=any */
+	__be16 ethertype;
+};
+
+struct xpon_vlan_action {
 	bool drop;
+	u8 pop_tags;
+	bool push_outer;
+	__be16 new_outer_tpid;
+	u16 new_outer_vid;
+	u8 new_outer_pcp;	/* 0xff=preserve */
+	bool push_inner;
+	__be16 new_inner_tpid;
+	u16 new_inner_vid;
+	u8 new_inner_pcp;	/* 0xff=preserve */
 };
 
-/**
- * struct xpon_vlan_config - bidirectional VLAN rewrite for one PON service
- * @cookie: stable rule identifier, independent of hardware table indices
- * @port_id: provider port identifier (normalized UNI entity for OMCI)
- * @wire_id: GEM port or LLID identifying the downstream service
- * @priority: rule precedence, lower values match first
- * @upstream: customer-to-network translation, before service classification
- * @downstream: network-to-customer translation, after wire-ID classification
- * @downstream_valid: apply @downstream; otherwise downstream is transparent
- */
-struct xpon_vlan_config {
-	u32 cookie;
-	u16 port_id;
-	u16 wire_id;
+struct xpon_rule {
+	u32 id;
+	u8 origin;		/* enum xpon_rule_origin_uapi */
+	u8 dir;			/* enum xpon_rule_dir_uapi */
 	u16 priority;
-	struct xpon_vlan_rule upstream;
-	struct xpon_vlan_rule downstream;
-	bool downstream_valid;
+	u16 uni_id;		/* 0=any/HGU, 1..N=xpon-unis index */
+	u16 wire_id;		/* GEM Port-ID or LLID */
+	u16 tcont_alloc_id;
+	u16 tcont_hw_slot;	/* Resolved hardware T-CONT channel (0..31) */
+	u8 queue;
+	struct xpon_vlan_match match;
+	struct xpon_vlan_action action;
+	bool offloaded;
 };
 
-/**
- * struct xpon_device_limits - limits for a single PON mode
- * @max_links: maximum number of LLIDs (zero for protocols without LLIDs)
- * @max_endpoints: maximum number of independently exposed endpoint netdevs
- * @max_queues: maximum number of hardware queues per endpoint
- * @report_sets: number of EPON MPCP REPORT sets
- *
- * These are effective per-mode limits, not the maximum across all modes.
- * get_limits() provides the limits before registration; the core caches them
- * and preallocates enough LLID storage for every advertised mode.
- * The callback must be side-effect free. An error for any advertised mode
- * prevents registration, so do not advertise an unimplemented mode.
- */
-struct xpon_device_limits {
-	u16 max_links;
+struct xpon_optical_telemetry {
+	u32 valid;
+	s32 temp_mc;
+	s32 bosa_temp_mc;
+	u32 voltage_uv;
+	u32 bias_ua;
+	u32 tx_power_nw;
+	u32 rx_power_nw;
+	u32 alarms;
+	bool present;
+	bool ready;
+	bool los;
+	bool tx_fault;
+	bool rogue_onu;
+	bool tx_enabled;
+};
+
+struct xpon_state {
+	enum xpon_hw_readiness readiness;
+	struct xpon_link_mode mode;
+	enum xpon_registration_state registration;
+	bool admin_up;
+	bool carrier;
+	bool dormant;
+	bool signal_detect;
+	bool los;
+};
+
+struct xpon_mac_limits {
+	u16 max_tconts;
+	u16 max_gems;
+	u16 max_llids;
 	u16 max_endpoints;
 	u8 max_queues;
-	u8 report_sets;
+	u8 max_report_sets;
+	u32 capabilities;
 };
 
-/**
- * struct xpon_device_ops - xPON hardware and protocol lifecycle
- *
- * @get_limits: report hardware capacities for each advertised mode;
- *              called before hardware preparation, must be side-effect free,
- *              and may not access a live MAC/PHY.
- * @hw_prepare: initialize the initially selected mode during registration
- * @hw_pre_shutdown: stop protocol services, mask/synchronize MAC IRQs, disable
- *                   the optical TX and quiesce the old PHY/MAC/datapath
- * @set_mode: select WAN mux/optical path and fully start the requested mode;
- *            leave TX disabled until the new protocol is ready
- * @hw_fallback: recover a safe mode after either transition callback fails;
- *               report the mode actually recovered in @recovered
- * @get_mode: read the hardware-selected mode
- * @optical_attached: optional callback invoked under mode_lock when the active
- *                    optical frontend registers asynchronously
- * @optical_ready: optional callback invoked under mode_lock when the active
- *                 optical frontend reports async readiness (e.g. calibration)
- * @optical_detaching: optional callback invoked under mode_lock before the
- *                     active optical frontend unregisters
- * @vlan_domain: UNI packets need OMCI treatment; ANI packets already carry
- *               network-side VLANs. Zero preserves the UNI rewrite contract.
- * @validate_vlans: optional read-only validation of the complete VLAN rule set
- * @replace_vlan: atomically add or replace a VLAN rewrite by cookie
- * @delete_vlan: remove both directions of a VLAN rewrite by cookie
- *
- * Mode changes run under the core mode_lock with the lower netdev stopped and
- * without logical endpoints. Callers with live netdev/OAM consumers must hold
- * RTNL (both sysfs and Generic Netlink entrypoints do so) to serialize their
- * lifetimes. A provider must keep MAC/PHY/OMCI/OAM teardown
- * and re-registration inside its callbacks. Callbacks must not recursively
- * request another mode change. Returning failure from hw_fallback leaves the
- * device faulted; it cannot be switched again without reinitialization.
- *
- * VLAN callbacks are an optional group: implement all three to opt in. They
- * run in sleepable context, serialized by the provisioning caller, without
- * mode_lock. Providers must synchronize with their datapath and quiesce the
- * provisioning caller before mode teardown. A failed replacement must leave
- * the old rule intact. Deleting an absent cookie may return -ENOENT.
- */
-struct xpon_device_ops {
-	int (*get_limits)(struct xpon_device *xpon, enum xpon_mode mode,
-			  struct xpon_device_limits *limits);
-	int (*hw_prepare)(struct xpon_device *xpon, enum xpon_mode mode);
-	int (*hw_pre_shutdown)(struct xpon_device *xpon,
-			       enum xpon_mode previous, enum xpon_mode next);
-	int (*hw_fallback)(struct xpon_device *xpon,
-			   enum xpon_mode previous, enum xpon_mode attempted,
-			   enum xpon_mode *recovered);
-	int (*set_mode)(struct xpon_device *xpon, enum xpon_mode mode);
-	int (*get_mode)(struct xpon_device *xpon, enum xpon_mode *mode);
-	int (*optical_attached)(struct xpon_device *xpon,
-				struct optical_frontend *frontend);
-	void (*optical_ready)(struct xpon_device *xpon,
-			      struct optical_frontend *frontend);
-	void (*optical_detaching)(struct xpon_device *xpon,
-				  struct optical_frontend *frontend);
-	enum xpon_vlan_domain vlan_domain;
-	int (*validate_vlans)(struct xpon_device *xpon,
-			      const struct xpon_vlan_config *configs, size_t count);
-	int (*replace_vlan)(struct xpon_device *xpon,
-			    const struct xpon_vlan_config *config);
-	int (*delete_vlan)(struct xpon_device *xpon, u32 cookie);
-	/* NETDEV_TX_BUSY leaves the skb with the caller. */
-	netdev_tx_t (*xmit)(struct xpon_device *xpon, struct sk_buff *skb,
-			    const struct xpon_endpoint_config *config);
-	int (*oam_xmit)(struct xpon_device *xpon, struct sk_buff *skb, u32 id);
+struct xpon_mac_desc {
+	const char *name;
+	const struct xpon_link_mode *modes;
+	size_t num_modes;
+	int (*get_limits)(struct xpon_device *xpon,
+			  const struct xpon_link_mode *mode,
+			  struct xpon_mac_limits *limits);
+};
+
+struct xpon_mac_ops {
+	int (*prepare_mode)(struct xpon_device *xpon,
+			    const struct xpon_link_mode *mode);
+	int (*start)(struct xpon_device *xpon);
+	void (*stop)(struct xpon_device *xpon);
+
+	int (*set_identity)(struct xpon_device *xpon,
+			    const struct xpon_identity *id);
+	int (*set_tod)(struct xpon_device *xpon, const struct xpon_tod *tod);
+	int (*send_dying_gasp)(struct xpon_device *xpon);
+
+	int (*set_tcont)(struct xpon_device *xpon, u16 hw_slot,
+			 u16 alloc_id, bool valid);
+	int (*set_gem)(struct xpon_device *xpon, const struct xpon_gem_info *gem,
+		       bool valid);
+	int (*set_omcc)(struct xpon_device *xpon, u16 gem_port_id, bool valid);
+
+	int (*set_llid_admin)(struct xpon_device *xpon, u16 link_id, bool enable);
+	int (*get_report)(struct xpon_device *xpon, u16 link_id,
+			  struct xpon_report_config *cfg);
+	int (*set_report)(struct xpon_device *xpon, u16 link_id,
+			  const struct xpon_report_config *cfg);
+
+	int (*set_port_crypto)(struct xpon_device *xpon,
+			       const struct xpon_crypto_port_info *cfg);
+
 	int (*resolve_endpoint)(struct xpon_device *xpon,
-				struct xpon_endpoint_config *config);
-	int (*set_link)(struct xpon_device *xpon, u32 id, bool enable);
-	int (*get_report)(struct xpon_device *xpon, u32 id,
-			  struct xpon_report_config *config);
-	int (*set_report)(struct xpon_device *xpon, u32 id,
-			  const struct xpon_report_config *config);
+				struct xpon_endpoint_config *ep);
+	int (*offload_rule)(struct xpon_device *xpon,
+			    const struct xpon_rule *rule, bool add);
+
+	/* Live hardware status & counter reports */
+	int (*get_hw_status)(struct xpon_device *xpon,
+			     struct xpon_hw_status *status);
+	int (*get_crypto_status)(struct xpon_device *xpon,
+				 struct xpon_crypto_status *status);
+	int (*get_gem_stats)(struct xpon_device *xpon, u16 gem_port_id,
+			     struct xpon_port_stats *stats);
+
+	/* Optional callbacks for the shared ITU-T PLOAM FSM in net/xpon/ploam */
+	const struct xpon_ploam_hw_ops *ploam_ops;
 };
 
 /**
- * struct xpon_activation_ops - interface-driven PON activation
- * @set_admin: start or stop protocol services and gate optical TX on DOWN
- * @deactivate: queue an asynchronous session reset on interface DOWN
+ * struct xpon_netdev_ops - datapath bridge provided by the Ethernet driver
  *
- * Callbacks may sleep but must not acquire RTNL, wait for the protocol FSM,
- * or call back into the activation helper.
+ * The Ethernet driver (e.g., airoha_eth gdm2_pon) registers this via
+ * xpon_netdev_attach_fwnode() independently of MAC/PHY/BoB probe order.
  */
-struct xpon_activation_ops {
-	int (*set_admin)(struct xpon_device *xpon, bool up);
-	void (*deactivate)(struct xpon_device *xpon);
+struct xpon_netdev_ops {
+	int (*ctrl_xmit)(struct net_device *netdev, struct sk_buff *skb,
+			 u16 port_id, u8 channel, u32 flags);
+	netdev_tx_t (*data_xmit)(struct net_device *netdev, struct sk_buff *skb,
+				 const struct xpon_endpoint_config *ep);
+	int (*set_mode)(struct net_device *netdev,
+			const struct xpon_link_mode *mode);
+	int (*offload_rule)(struct net_device *netdev,
+			    const struct xpon_rule *rule, bool add);
 };
 
-/* Attach only once the hardware and protocol controller are ready. */
-int xpon_device_activation_attach(struct xpon_device *xpon,
-				  const struct xpon_activation_ops *ops);
-void xpon_device_activation_detach(struct xpon_device *xpon);
-bool xpon_device_activation_allowed(struct xpon_device *xpon);
-
-/* Each physical BOB/LDDLA may support a different set of PON modes. */
-struct xpon_optical_path {
-	struct xpon_device *xpon;
-	struct fwnode_handle *fwnode;
-	struct optical_frontend_sub *sub;
-	struct device *dev;
-	struct optical_frontend *frontend;
-	unsigned long modes;
-	/* Exactly one frontend is active for a shared xPON MAC. */
-	bool active;
-};
-
-/*
- * Configuration is stored directly in the allocated xpon_device. The provider
- * may keep its hardware-specific settings in xpon_device_priv().
- * Setup may only be changed before registration. Limits are supplied by
- * ops->get_limits() and are committed automatically on mode transitions.
- */
-struct xpon_device *xpon_device_alloc(struct device *parent, int priv_size);
+#if IS_REACHABLE(CONFIG_XPON)
+/* MAC driver registration */
+struct xpon_device *xpon_device_alloc(struct device *parent,
+				      const struct xpon_mac_desc *desc,
+				      const struct xpon_mac_ops *ops,
+				      void *priv);
+void xpon_device_set_fwnode(struct xpon_device *xpon,
+			    struct fwnode_handle *fwnode);
+int xpon_device_register(struct xpon_device *xpon);
+void xpon_device_unregister(struct xpon_device *xpon);
 void xpon_device_free(struct xpon_device *xpon);
-int xpon_device_setup(struct xpon_device *xpon, struct net_device *netdev,
-		      const struct xpon_device_ops *ops, void *priv,
-		      enum xpon_mode mode, unsigned long modes);
+
 int xpon_device_set_leds(struct xpon_device *xpon,
 			 struct led_classdev *pon, struct led_classdev *los,
 			 struct led_classdev *fiber);
-int xpon_device_register_allocated(struct xpon_device *xpon);
-void xpon_device_unregister(struct xpon_device *xpon);
 
+void *xpon_device_priv(struct xpon_device *xpon);
 struct device *xpon_device_dev(struct xpon_device *xpon);
 struct net_device *xpon_device_netdev(struct xpon_device *xpon);
-void *xpon_device_priv(struct xpon_device *xpon);
-unsigned long xpon_device_modes(struct xpon_device *xpon);
-enum xpon_mode xpon_device_mode(struct xpon_device *xpon);
-/* Set before entering XEPON. A live XEPON PHY must be switched out first. */
-enum xpon_xepon_profile xpon_device_xepon_profile(struct xpon_device *xpon);
-int xpon_device_set_xepon_profile(struct xpon_device *xpon,
-				  enum xpon_xepon_profile profile);
-int xpon_device_get_limits(struct xpon_device *xpon,
-			   struct xpon_device_limits *limits);
-int xpon_device_get_hw_mode(struct xpon_device *xpon, enum xpon_mode *mode);
-bool xpon_device_has_vlan_ops(struct xpon_device *xpon);
-enum xpon_vlan_domain xpon_device_vlan_domain(struct xpon_device *xpon);
-int xpon_device_validate_vlans(struct xpon_device *xpon,
-			       const struct xpon_vlan_config *configs, size_t count);
-int xpon_device_replace_vlan(struct xpon_device *xpon,
-			     const struct xpon_vlan_config *config);
-int xpon_device_delete_vlan(struct xpon_device *xpon, u32 cookie);
-/* Borrowed active optical frontend, owned by the xPON core. */
-struct optical_frontend *xpon_device_optical_frontend(struct xpon_device *xpon);
-/* Borrowed candidate frontend; intended for use inside mode callbacks. */
-struct optical_frontend *xpon_device_optical_frontend_for_mode(
-				struct xpon_device *xpon, enum xpon_mode mode);
-/* Refcounted frontend lookup; release with optical_frontend_put(). */
-struct optical_frontend *xpon_device_get_optical_frontend(
-				struct xpon_device *xpon, enum xpon_mode mode);
-bool xpon_device_optical_ready(struct xpon_device *xpon);
-bool xpon_device_mode_faulted(struct xpon_device *xpon);
-struct device *xpon_device_optical(struct xpon_device *xpon);
+struct xpon_phy *xpon_device_phy(struct xpon_device *xpon);
+struct bob_device *xpon_device_bob(struct xpon_device *xpon);
+void xpon_device_get_mode(struct xpon_device *xpon,
+			  struct xpon_link_mode *mode);
+void xpon_device_get_identity(struct xpon_device *xpon,
+			      struct xpon_identity *id);
 
-int xpon_device_set_mode(struct xpon_device *xpon, enum xpon_mode mode);
-void xpon_device_report_registration(struct xpon_device *xpon,
-				     enum xpon_registration_state state);
-void xpon_device_report_carrier(struct xpon_device *xpon, bool carrier);
-void xpon_device_report_optical(struct xpon_device *xpon, bool signal_detect,
-				bool los);
-void xpon_device_report_event(struct xpon_device *xpon, unsigned long event);
+/* Driver-to-core state & event reporting */
+void xpon_report_registration(struct xpon_device *xpon,
+			      enum xpon_registration_state state);
+void xpon_report_llid(struct xpon_device *xpon, u16 link_id, u16 llid,
+		      const u8 *mac_addr, u8 state, bool admin_enabled,
+		      u8 hw_channel);
+void xpon_report_port_crypto(struct xpon_device *xpon,
+			     const struct xpon_crypto_port_info *info);
+void xpon_report_omcc(struct xpon_device *xpon, u16 onu_id,
+		      u16 gem_port_id, bool up);
+void xpon_report_dying_gasp(struct xpon_device *xpon);
+void xpon_report_event(struct xpon_device *xpon, u32 events);
 
-int xpon_device_register_notifier(struct xpon_device *xpon,
-				  struct notifier_block *nb);
-int xpon_device_unregister_notifier(struct xpon_device *xpon,
-				    struct notifier_block *nb);
+/* Provisioning primitives shared by OMCI, OAM, Netlink and Sysfs */
+int xpon_tcont_set(struct xpon_device *xpon, u16 alloc_id, u16 me_id,
+		   u8 policy, bool valid);
+int xpon_gem_set(struct xpon_device *xpon, const struct xpon_gem_info *gem,
+		 bool valid);
+int xpon_rule_apply(struct xpon_device *xpon, const struct xpon_rule *rule);
+int xpon_rule_delete(struct xpon_device *xpon, u32 id);
+int xpon_uni_set_admin(struct xpon_device *xpon, u16 uni_id, bool enabled);
+unsigned int xpon_uni_count(struct xpon_device *xpon);
 
-unsigned int xpon_device_uni_count(struct xpon_device *xpon);
-enum xpon_onu_type xpon_device_onu_type(struct xpon_device *xpon);
-int xpon_uni_set_admin(struct xpon_device *xpon, u32 id, bool enabled);
-
-/* Providers must quiesce RX before unregistering the xPON device. */
-void xpon_link_report(struct xpon_device *xpon, u32 id, u16 llid, u8 state,
-		      bool enabled);
-/* Both helpers require RTNL. Updating a binding preserves the netdev. */
-int xpon_endpoint_set(struct xpon_device *xpon,
-		      const struct xpon_endpoint_config *config);
-int xpon_endpoint_delete(struct xpon_device *xpon, u32 id);
-int xpon_endpoint_get_config(struct xpon_device *xpon, u32 id,
-			     struct xpon_endpoint_config *config);
-/* Coalesces protocol-driven updates without taking RTNL in the producer. */
-int xpon_endpoint_queue(struct xpon_device *xpon,
-			const struct xpon_endpoint_config *config, bool remove);
-/* Consumes a complete Ethernet frame only when a matching endpoint exists. */
-bool xpon_endpoint_receive(struct xpon_device *xpon, u8 type, u16 wire_id,
-			   struct sk_buff *skb);
-
-/* The caller must keep dev alive; the returned lower device is borrowed. */
-#if IS_REACHABLE(CONFIG_XPON)
+/* Ethernet driver (e.g. airoha_eth gdm2_pon) asynchronous attach & hooks */
+struct xpon_netdev_link *
+xpon_netdev_attach_fwnode(struct fwnode_handle *xpon_fwnode,
+			  struct net_device *netdev,
+			  const struct xpon_netdev_ops *ops,
+			  void *priv);
+void xpon_netdev_detach(struct xpon_netdev_link *link);
+int xpon_netdev_open(struct xpon_netdev_link *link);
+void xpon_netdev_stop(struct xpon_netdev_link *link);
+bool xpon_netdev_rx_ctrl(struct xpon_netdev_link *link, struct sk_buff *skb,
+			 u16 port_id, u8 channel, u32 flags);
+bool xpon_netdev_rx_data(struct xpon_netdev_link *link, struct sk_buff *skb,
+			 u16 wire_id, u8 channel);
 int xpon_endpoint_get_path(struct net_device *dev, struct net_device **lower,
 			   struct xpon_endpoint_config *config);
+
+/* Standard ethtool helpers for the attached PON net_device */
+int xpon_ethtool_get_link_ksettings(struct xpon_netdev_link *link,
+				    struct ethtool_link_ksettings *cmd);
+int xpon_ethtool_get_link_ext_state(struct xpon_netdev_link *link,
+				    struct ethtool_link_ext_state_info *info);
+int xpon_ethtool_get_module_info(struct xpon_netdev_link *link,
+				 struct ethtool_modinfo *modinfo);
+int xpon_ethtool_get_module_eeprom_by_page(struct xpon_netdev_link *link,
+					   const struct ethtool_module_eeprom *page,
+					   struct netlink_ext_ack *extack);
 #else
+static inline struct xpon_netdev_link *
+xpon_netdev_attach_fwnode(struct fwnode_handle *xpon_fwnode,
+			  struct net_device *netdev,
+			  const struct xpon_netdev_ops *ops, void *priv)
+{
+	return NULL;
+}
+
+static inline void xpon_netdev_detach(struct xpon_netdev_link *link)
+{
+}
+
+static inline int xpon_netdev_open(struct xpon_netdev_link *link)
+{
+	return 0;
+}
+
+static inline void xpon_netdev_stop(struct xpon_netdev_link *link)
+{
+}
+
+static inline bool xpon_netdev_rx_ctrl(struct xpon_netdev_link *link,
+				       struct sk_buff *skb, u16 port_id,
+				       u8 channel, u32 flags)
+{
+	return false;
+}
+
+static inline bool xpon_netdev_rx_data(struct xpon_netdev_link *link,
+				       struct sk_buff *skb, u16 wire_id,
+				       u8 channel)
+{
+	return false;
+}
+
+static inline int xpon_endpoint_get_path(struct net_device *dev,
+					 struct net_device **lower,
+					 struct xpon_endpoint_config *config)
+{
+	return -EOPNOTSUPP;
+}
+
 static inline int
-xpon_endpoint_get_path(struct net_device *dev, struct net_device **lower,
-		       struct xpon_endpoint_config *config)
+xpon_ethtool_get_link_ksettings(struct xpon_netdev_link *link,
+				struct ethtool_link_ksettings *cmd)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+xpon_ethtool_get_link_ext_state(struct xpon_netdev_link *link,
+				struct ethtool_link_ext_state_info *info)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+xpon_ethtool_get_module_info(struct xpon_netdev_link *link,
+			     struct ethtool_modinfo *modinfo)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+xpon_ethtool_get_module_eeprom_by_page(struct xpon_netdev_link *link,
+				       const struct ethtool_module_eeprom *page,
+				       struct netlink_ext_ack *extack)
 {
 	return -EOPNOTSUPP;
 }

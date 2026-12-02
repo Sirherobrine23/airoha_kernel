@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Asynchronous net_device attachment, RFC 2863 carrier/dormant status
+ * reporting and ethtool integration for net/xpon.
+ */
+
+#include <linux/bob.h>
+#include <linux/ethtool.h>
+#include <linux/netdevice.h>
+#include <linux/property.h>
+#include <linux/slab.h>
+
+#include "internal.h"
+
+static DEFINE_MUTEX(xpon_netlinks_lock);
+static LIST_HEAD(xpon_netlinks);
+
+static void xpon_netlink_release(struct kref *ref)
+{
+	struct xpon_netdev_link *link =
+		container_of(ref, struct xpon_netdev_link, ref);
+
+	fwnode_handle_put(link->xpon_fwnode);
+	dev_put(link->netdev);
+	kfree(link);
+}
+
+static void xpon_netlink_bind_pair(struct xpon_device *xpon,
+				   struct xpon_netdev_link *link)
+{
+	mutex_lock(&xpon->mode_lock);
+	if (!READ_ONCE(xpon->unregistering) && !xpon->netlink && !link->xpon) {
+		kref_get(&link->ref);
+		xpon->netlink = link;
+		link->xpon = xpon;
+		xpon_sysfs_refresh_links(xpon);
+	}
+	mutex_unlock(&xpon->mode_lock);
+
+	xpon_config_refresh_from_netdev(xpon);
+	xpon_schedule_reconcile(xpon);
+	xpon_queue_event(xpon, XPON_EVENT_READINESS);
+}
+
+void xpon_netdev_bind_device(struct xpon_device *xpon)
+{
+	struct fwnode_handle *fwnode = xpon_fwnode(xpon);
+	struct xpon_netdev_link *link, *match = NULL;
+
+	if (!fwnode)
+		return;
+
+	mutex_lock(&xpon_netlinks_lock);
+	list_for_each_entry(link, &xpon_netlinks, list) {
+		if (!link->xpon && link->xpon_fwnode == fwnode) {
+			kref_get(&link->ref);
+			match = link;
+			break;
+		}
+	}
+	mutex_unlock(&xpon_netlinks_lock);
+
+	if (match) {
+		xpon_netlink_bind_pair(xpon, match);
+		kref_put(&match->ref, xpon_netlink_release);
+	}
+}
+
+void xpon_netdev_unbind_device(struct xpon_device *xpon)
+{
+	struct xpon_netdev_link *link;
+
+	mutex_lock(&xpon_netlinks_lock);
+	mutex_lock(&xpon->mode_lock);
+	link = xpon->netlink;
+	if (link) {
+		xpon->netlink = NULL;
+		link->xpon = NULL;
+	}
+	mutex_unlock(&xpon->mode_lock);
+	mutex_unlock(&xpon_netlinks_lock);
+
+	if (link) {
+		netif_carrier_off(link->netdev);
+		netif_dormant_off(link->netdev);
+		kref_put(&link->ref, xpon_netlink_release);
+	}
+}
+
+struct xpon_netdev_link *
+xpon_netdev_attach_fwnode(struct fwnode_handle *xpon_fwnode,
+			  struct net_device *netdev,
+			  const struct xpon_netdev_ops *ops,
+			  void *priv)
+{
+	struct xpon_netdev_link *link;
+	struct xpon_device *xpon;
+
+	if (!xpon_fwnode || !netdev || !ops)
+		return ERR_PTR(-EINVAL);
+
+	link = kzalloc(sizeof(*link), GFP_KERNEL);
+	if (!link)
+		return ERR_PTR(-ENOMEM);
+
+	INIT_LIST_HEAD(&link->list);
+	kref_init(&link->ref);
+	link->xpon_fwnode = fwnode_handle_get(xpon_fwnode);
+	link->netdev = netdev;
+	dev_hold(netdev);
+	link->ops = ops;
+	link->priv = priv;
+
+	netif_carrier_off(netdev);
+	netif_dormant_off(netdev);
+
+	mutex_lock(&xpon_netlinks_lock);
+	list_add_tail(&link->list, &xpon_netlinks);
+	mutex_unlock(&xpon_netlinks_lock);
+
+	/* Bind immediately if the xPON MAC device is already registered */
+	xpon = xpon_find_by_fwnode(xpon_fwnode);
+	if (xpon) {
+		xpon_netlink_bind_pair(xpon, link);
+		xpon_device_put(xpon);
+	}
+
+	return link;
+}
+EXPORT_SYMBOL_GPL(xpon_netdev_attach_fwnode);
+
+void xpon_netdev_detach(struct xpon_netdev_link *link)
+{
+	struct xpon_device *xpon;
+
+	if (IS_ERR_OR_NULL(link))
+		return;
+
+	mutex_lock(&xpon_netlinks_lock);
+	list_del_init(&link->list);
+	xpon = link->xpon;
+	if (xpon)
+		xpon_device_get(xpon);
+	mutex_unlock(&xpon_netlinks_lock);
+
+	if (xpon) {
+		xpon_netdev_unbind_device(xpon);
+		xpon_schedule_reconcile(xpon);
+		xpon_device_put(xpon);
+	}
+
+	kref_put(&link->ref, xpon_netlink_release);
+}
+EXPORT_SYMBOL_GPL(xpon_netdev_detach);
+
+int xpon_netdev_open(struct xpon_netdev_link *link)
+{
+	struct xpon_device *xpon;
+
+	if (IS_ERR_OR_NULL(link))
+		return 0;
+
+	WRITE_ONCE(link->admin_up, true);
+	xpon = READ_ONCE(link->xpon);
+	if (xpon) {
+		xpon_netdev_update_carrier(xpon);
+		xpon_schedule_reconcile(xpon);
+	} else {
+		netif_carrier_off(link->netdev);
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(xpon_netdev_open);
+
+void xpon_netdev_stop(struct xpon_netdev_link *link)
+{
+	struct xpon_device *xpon;
+
+	if (IS_ERR_OR_NULL(link))
+		return;
+
+	WRITE_ONCE(link->admin_up, false);
+	netif_carrier_off(link->netdev);
+	netif_dormant_off(link->netdev);
+
+	xpon = READ_ONCE(link->xpon);
+	if (xpon)
+		xpon_schedule_reconcile(xpon);
+}
+EXPORT_SYMBOL_GPL(xpon_netdev_stop);
+
+void xpon_netdev_update_carrier(struct xpon_device *xpon)
+{
+	struct xpon_netdev_link *link = READ_ONCE(xpon->netlink);
+	struct xpon_state st;
+	unsigned long flags;
+
+	if (!link || !link->netdev)
+		return;
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	st = xpon->state;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+	if (!st.carrier || st.dormant) {
+		netif_carrier_off(link->netdev);
+		netif_dormant_off(link->netdev);
+	} else {
+		netif_dormant_off(link->netdev);
+		netif_carrier_on(link->netdev);
+	}
+}
+
+int xpon_netdev_ctrl_xmit(struct xpon_device *xpon, struct sk_buff *skb,
+			  u16 port_id, u8 channel, u32 flags)
+{
+	struct xpon_netdev_link *link = READ_ONCE(xpon->netlink);
+
+	if (!link || !link->ops->ctrl_xmit) {
+		dev_kfree_skb_any(skb);
+		return -ENODEV;
+	}
+	return link->ops->ctrl_xmit(link->netdev, skb, port_id, channel, flags);
+}
+
+bool xpon_netdev_rx_ctrl(struct xpon_netdev_link *link, struct sk_buff *skb,
+			 u16 port_id, u8 channel, u32 flags)
+{
+	struct xpon_device *xpon;
+
+	if (IS_ERR_OR_NULL(link) || !skb)
+		return false;
+
+	xpon = READ_ONCE(link->xpon);
+	if (!xpon || READ_ONCE(xpon->unregistering))
+		return false;
+
+	if (!(flags & (XPON_CTRL_F_OMCI | XPON_CTRL_F_OAM)))
+		flags |= xpon_mode_is_ieee(xpon) ? XPON_CTRL_F_OAM :
+						   XPON_CTRL_F_OMCI;
+
+	if (flags & XPON_CTRL_F_OMCI) {
+		xpon_ctrl_rx(&xpon->omci_chan, skb, port_id, flags);
+		return true;
+	}
+	if (flags & XPON_CTRL_F_OAM) {
+		xpon_ctrl_rx(&xpon->oam_chan, skb, port_id, flags);
+		return true;
+	}
+	return false;
+}
+EXPORT_SYMBOL_GPL(xpon_netdev_rx_ctrl);
+
+bool xpon_netdev_rx_data(struct xpon_netdev_link *link, struct sk_buff *skb,
+			 u16 wire_id, u8 channel)
+{
+	struct xpon_device *xpon;
+	u8 ep_type;
+
+	if (IS_ERR_OR_NULL(link) || !skb)
+		return false;
+
+	xpon = READ_ONCE(link->xpon);
+	if (!xpon || READ_ONCE(xpon->unregistering))
+		return false;
+
+	ep_type = xpon_mode_is_ieee(xpon) ? XPON_ENDPOINT_LLID :
+					    XPON_ENDPOINT_GEM;
+	return xpon_endpoint_deliver(xpon, ep_type, wire_id, skb);
+}
+EXPORT_SYMBOL_GPL(xpon_netdev_rx_data);
+
+int xpon_ethtool_get_link_ksettings(struct xpon_netdev_link *link,
+				    struct ethtool_link_ksettings *cmd)
+{
+	struct xpon_device *xpon;
+	struct xpon_state st;
+	unsigned long flags;
+
+	if (IS_ERR_OR_NULL(link) || !cmd)
+		return -EINVAL;
+
+	memset(&cmd->base, 0, sizeof(cmd->base));
+	cmd->base.port = PORT_FIBRE;
+	cmd->base.duplex = DUPLEX_FULL;
+	cmd->base.autoneg = AUTONEG_DISABLE;
+	cmd->base.speed = SPEED_UNKNOWN;
+
+	xpon = READ_ONCE(link->xpon);
+	if (!xpon)
+		return 0;
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	st = xpon->state;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+	if (st.carrier && st.mode.rx_rate_mbps) {
+		if (st.mode.rx_rate_mbps >= 50000)
+			cmd->base.speed = SPEED_50000;
+		else if (st.mode.rx_rate_mbps >= 25000)
+			cmd->base.speed = SPEED_25000;
+		else if (st.mode.rx_rate_mbps >= 9900)
+			cmd->base.speed = SPEED_10000;
+		else if (st.mode.rx_rate_mbps >= 2400)
+			cmd->base.speed = SPEED_2500;
+		else
+			cmd->base.speed = SPEED_1000;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(xpon_ethtool_get_link_ksettings);
+
+int xpon_ethtool_get_link_ext_state(struct xpon_netdev_link *link,
+				    struct ethtool_link_ext_state_info *info)
+{
+	struct xpon_device *xpon;
+	struct xpon_state st;
+	unsigned long flags;
+
+	if (IS_ERR_OR_NULL(link) || !info)
+		return -EINVAL;
+
+	xpon = READ_ONCE(link->xpon);
+	if (!xpon) {
+		info->link_ext_state = ETHTOOL_LINK_EXT_STATE_LINK_LOGICAL_MISMATCH;
+		return 0;
+	}
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	st = xpon->state;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+	if (st.carrier && !st.dormant)
+		return -ENODATA;
+
+	switch (st.readiness) {
+	case XPON_HW_WAIT_NETDEV:
+	case XPON_HW_WAIT_PHY:
+	case XPON_HW_WAIT_OPTICAL:
+	case XPON_HW_CALIBRATING:
+		info->link_ext_state = ETHTOOL_LINK_EXT_STATE_CALIBRATION_FAILURE;
+		return 0;
+	case XPON_HW_READY:
+		return -ENODATA;
+	case XPON_HW_FAULTED:
+		info->link_ext_state = ETHTOOL_LINK_EXT_STATE_LINK_TRAINING_FAILURE;
+		return 0;
+	case XPON_HW_ACTIVE:
+		if (st.los)
+			info->link_ext_state = ETHTOOL_LINK_EXT_STATE_NO_CABLE;
+		else if (st.registration == XPON_REGISTRATION_EMERGENCY_STOP)
+			info->link_ext_state = ETHTOOL_LINK_EXT_STATE_MODULE;
+		else
+			info->link_ext_state = ETHTOOL_LINK_EXT_STATE_AUTONEG;
+		return 0;
+	}
+
+	return -ENODATA;
+}
+EXPORT_SYMBOL_GPL(xpon_ethtool_get_link_ext_state);
+
+int xpon_ethtool_get_module_info(struct xpon_netdev_link *link,
+				 struct ethtool_modinfo *modinfo)
+{
+	struct xpon_device *xpon;
+	struct bob_device *bob;
+
+	if (IS_ERR_OR_NULL(link) || !modinfo)
+		return -EINVAL;
+
+	xpon = READ_ONCE(link->xpon);
+	bob = xpon ? xpon_active_bob(xpon) : NULL;
+	if (!bob || !(bob_get_desc(bob)->capabilities & BOB_CAP_EEPROM_PAGE))
+		return -EOPNOTSUPP;
+
+	modinfo->type = ETH_MODULE_SFF_8472;
+	modinfo->eeprom_len = ETH_MODULE_SFF_8472_LEN;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(xpon_ethtool_get_module_info);
+
+int xpon_ethtool_get_module_eeprom_by_page(struct xpon_netdev_link *link,
+					   const struct ethtool_module_eeprom *page,
+					   struct netlink_ext_ack *extack)
+{
+	struct xpon_device *xpon;
+	struct bob_device *bob;
+	int ret;
+
+	if (IS_ERR_OR_NULL(link) || !page)
+		return -EINVAL;
+
+	xpon = READ_ONCE(link->xpon);
+	bob = xpon ? xpon_active_bob(xpon) : NULL;
+	if (!bob)
+		return -EOPNOTSUPP;
+
+	ret = bob_read_page(bob, page->i2c_address, page->page,
+			    page->offset, page->data, page->length);
+	return ret ? ret : page->length;
+}
+EXPORT_SYMBOL_GPL(xpon_ethtool_get_module_eeprom_by_page);

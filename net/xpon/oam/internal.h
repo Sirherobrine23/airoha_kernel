@@ -2,17 +2,39 @@
 #ifndef _NET_XPON_OAM_INTERNAL_H
 #define _NET_XPON_OAM_INTERNAL_H
 
-#include <net/xpon/oam.h>
+#include <linux/mutex.h>
+#include <linux/workqueue.h>
+#include "../internal.h"
 
-#define XPON_OAM_SUBTYPE 0x03
+#define OAM_MAX_LINKS			XPON_MAX_LLIDS_SW
+#define OAM_KEEPALIVE_MS		1000
 
-struct xpon_oam {
-	struct xpon_device *xpon;
-	const struct xpon_oam_ops *ops;
-	void *priv;
+struct oam_link_ctx {
+	bool up;
+	enum xpon_oam_disc_state state;
+	u8 remote_oui[3];
+	u32 remote_vendor_info;
+	const char *ext_name;
+	bool loid_authenticated;
+	u64 rx_oam;
+	u64 tx_oam;
+	u16 local_rev;
 };
 
-int xpon_oam_sysfs_register(struct xpon_oam *oam);
-void xpon_oam_sysfs_unregister(struct xpon_oam *oam);
+struct xpon_oam_ctx {
+	struct xpon_device *xpon;
+	struct mutex lock;
+	bool active;
+	struct oam_link_ctx links[OAM_MAX_LINKS];
+	struct delayed_work keepalive_work;
+};
+
+int xpon_oam_send_pdu(struct xpon_oam_ctx *ctx, u16 link_id,
+		      u16 flags, u8 code, const u8 *payload, size_t len);
+
+/* ctc.c */
+bool xpon_oam_ctc_match_oui(const u8 oui[3]);
+void xpon_oam_ctc_handle(struct xpon_oam_ctx *ctx, u16 link_id,
+			 const u8 *payload, size_t len);
 
 #endif /* _NET_XPON_OAM_INTERNAL_H */

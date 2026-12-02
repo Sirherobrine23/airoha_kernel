@@ -321,4 +321,90 @@ static inline bool xgspon_ploam_alloc_is_assignable(u16 alloc_id)
 	       alloc_id <= XGSPON_PLOAM_ALLOC_ID_MAX;
 }
 
+struct xpon_device;
+struct gpon_ploam_msg;
+struct xgspon_ploam_burst_profile;
+struct xgspon_ploam_key_control;
+struct xgspon_ploam_key_report;
+struct xgspon_ploam_reboot;
+
+enum xgspon_state {
+	XGSPON_O1 = 1,
+	XGSPON_O2_3 = 2,
+	XGSPON_O4 = 4,
+	XGSPON_O5 = 5,
+	XGSPON_O6 = 6,
+	XGSPON_O7 = 7,
+};
+
+struct xpon_ploam_status {
+	u8 state;		/* gpon_state or xgspon_state */
+	u16 onu_id;
+	u32 eqd;
+	u32 to1_failures;
+	u32 rx_messages;
+	u32 tx_messages;
+	u32 rx_drops;
+	u32 rx_rejected;
+	u32 key_exchanges;
+	u32 key_switch_superframe;
+	u8 active_key_index;
+};
+
+/**
+ * struct xpon_ploam_hw_ops - hardware callbacks driven by the shared PLOAM FSM
+ *
+ * MAC drivers provide only raw register/FIFO operations; the ITU-T G.984.3 and
+ * G.9807.1 activation state machines, timers (TO1/TO2) and event reporting
+ * live in net/xpon/ploam/.
+ */
+struct xpon_ploam_hw_ops {
+	/* GPON G.984.3 callbacks */
+	int (*gpon_send_upstream)(struct xpon_device *xpon,
+				  const struct gpon_ploam_msg *msg, int times);
+	void (*gpon_set_onu_id)(struct xpon_device *xpon, u8 onu_id);
+	void (*gpon_set_eqd_o4)(struct xpon_device *xpon,
+				u32 byte_delay, u8 bit_delay);
+	void (*gpon_adjust_eqd_o5)(struct xpon_device *xpon, u32 new_eqd);
+	void (*gpon_enable_us_fec)(struct xpon_device *xpon);
+	int (*gpon_set_overhead)(struct xpon_device *xpon,
+				 u8 guard_bits, u8 t1_pbits, u8 t2_pbits,
+				 u8 t3_pbits, const u8 delim[3],
+				 bool delay_mode, u16 delay_time);
+	void (*gpon_set_t3_preamble)(struct xpon_device *xpon, u8 o3_t3, u8 o5_t3);
+	void (*gpon_set_key_switch_time)(struct xpon_device *xpon, u32 superframe);
+	int (*gpon_generate_key)(struct xpon_device *xpon, u8 key[16]);
+	void (*gpon_set_ber_interval)(struct xpon_device *xpon, u32 interval_ms);
+	void (*gpon_state_changed)(struct xpon_device *xpon, enum gpon_state state);
+	void (*gpon_deactivate)(struct xpon_device *xpon);
+
+	/* XGS-PON G.9807.1 callbacks */
+	int (*xgs_reset)(struct xpon_device *xpon);
+	int (*xgs_set_state)(struct xpon_device *xpon, enum xgspon_state state);
+	int (*xgs_set_profile)(struct xpon_device *xpon,
+			       const struct xgspon_ploam_burst_profile *profile);
+	int (*xgs_set_onu_id)(struct xpon_device *xpon, u16 onu_id);
+	int (*xgs_set_eqd)(struct xpon_device *xpon, u32 eqd);
+	int (*xgs_send_upstream)(struct xpon_device *xpon,
+				 const u8 body[40], bool registered);
+	int (*xgs_key_report)(struct xpon_device *xpon,
+			      const struct xgspon_ploam_key_control *req,
+			      struct xgspon_ploam_key_report *rep);
+	int (*xgs_reboot)(struct xpon_device *xpon,
+			  const struct xgspon_ploam_reboot *req);
+};
+
+/* Driver-to-core PLOAM RX feed */
+void xpon_ploam_gpon_rx(struct xpon_device *xpon,
+			const struct gpon_ploam_msg *msg);
+void xpon_ploam_gpon_notify_los(struct xpon_device *xpon);
+void xpon_ploam_gpon_notify_ber(struct xpon_device *xpon, u32 bip_count);
+void xpon_ploam_gpon_notify_dying_gasp(struct xpon_device *xpon);
+
+int xpon_ploam_xgs_rx(struct xpon_device *xpon, const void *body, size_t len,
+		      bool mic_valid);
+int xpon_ploam_xgs_serial_number(struct xpon_device *xpon, u32 random_delay);
+int xpon_ploam_xgs_registration(struct xpon_device *xpon, u8 seq_no);
+int xpon_ploam_xgs_registration_sent(struct xpon_device *xpon);
+
 #endif /* _NET_XPON_PLOAM_H */
