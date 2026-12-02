@@ -2387,9 +2387,13 @@ static int airoha_qdma_fill_rx_queue(struct airoha_queue *q)
 		q->queued++;
 		nframes++;
 
-		e->buf = page_address(page) + offset;
-		e->dma_addr = page_pool_get_dma_addr(page) + offset;
-		e->dma_len = SKB_WITH_OVERHEAD(q->buf_size);
+		/* Keep the skb head at the aligned fragment base and leave room
+		 * for skb_shared_info beyond the DMA payload.
+		 */
+		e->buf = page_address(page) + offset + AIROHA_RX_HEADROOM;
+		e->dma_addr = page_pool_get_dma_addr(page) + offset +
+			      AIROHA_RX_HEADROOM;
+		e->dma_len = SKB_WITH_OVERHEAD(AIROHA_RX_LEN(q->buf_size));
 
 		WRITE_ONCE(desc->tcp_ts_reply, 0);
 		val = airoha_is(qdma->eth, airoha_en7523, econet_en7580, airoha_an7552) ?
@@ -2762,7 +2766,7 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 		struct airoha_gdm_dev *dev;
 		struct net_device *netdev;
 		bool xpon_oam;
-		int data_len, len;
+		int len;
 		struct page *page;
 
 		desc_ctrl = le32_to_cpu(READ_ONCE(desc->ctrl));
@@ -2774,16 +2778,13 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 		q->tail = (q->tail + 1) % q->ndesc;
 		q->queued--;
 
-		dma_sync_single_for_cpu(eth->dev, e->dma_addr,
-					SKB_WITH_OVERHEAD(q->buf_size), dir);
+		dma_sync_single_for_cpu(eth->dev, e->dma_addr, e->dma_len, dir);
 
 		page = virt_to_head_page(e->buf);
 		len = airoha_is(eth, airoha_en7523, econet_en7580, airoha_an7552) ?
 			FIELD_GET(EN7523_QDMA_DESC_LEN_MASK, desc_ctrl) :
 			FIELD_GET(QDMA_DESC_LEN_MASK, desc_ctrl);
-		data_len = q->skb ? q->buf_size
-				  : SKB_WITH_OVERHEAD(q->buf_size);
-		if (!len || data_len < len)
+		if (!len || len > e->dma_len)
 			goto free_frag;
 
 		desc = airoha_qdma_rx_frame_desc(q, desc, &frame_desc);
@@ -7270,9 +7271,16 @@ static int airoha_fe_init(struct airoha_eth *eth)
 
 	airoha_fe_maccr_init(eth);
 
-	/* AN7552 programs its PSE before the classifier and keeps PCE disabled. */
-	if (airoha_is(eth, airoha_an7552))
+	/* AN7552 uses 32 bytes of PSE L2 space in 128-byte pages. Program
+	 * the layout before the core reset, independently of skb headroom.
+	 */
+	if (airoha_is(eth, airoha_an7552)) {
+		airoha_fe_rmw(eth, REG_FE_DMA_GLO_CFG,
+			      FE_DMA_GLO_L2_SPACE_MASK | FE_DMA_GLO_PG_SZ_MASK,
+			      FIELD_PREP(FE_DMA_GLO_L2_SPACE_MASK, 2) |
+			      FE_DMA_GLO_PG_SZ_MASK);
 		airoha_fe_pse_init(eth);
+	}
 
 	/* enable FE copy engine for KA/DPI where supported */
 	airoha_fe_wr(eth, REG_FE_PCE_CFG,
@@ -7290,7 +7298,7 @@ static int airoha_fe_init(struct airoha_eth *eth)
 		      airoha_is(eth, airoha_en7523) ?
 		      FIELD_PREP(EN7523_CDM_VIP_QSEL_MASK, 0x4) :
 		      FIELD_PREP(CDM_VIP_QSEL_MASK, 0x4));
-	/* Leave AN7552's DMA page mode and CDM OQ maps unchanged. */
+	/* Leave AN7552's CDM OQ maps unchanged. */
 	if (!airoha_is(eth, airoha_an7552)) {
 		/* set GDM4 source interface offset to 8 */
 		if (!airoha_is(eth, airoha_en7523))

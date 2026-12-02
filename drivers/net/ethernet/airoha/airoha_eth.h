@@ -127,7 +127,8 @@ void airoha_eth_get_drvinfo(struct net_device *netdev,
 #define AIROHA_FE_MC_MAX_VLAN_TABLE		64
 #define AIROHA_FE_MC_MAX_VLAN_PORT		16
 #define AIROHA_NUM_TX_IRQ			2
-#define AIROHA_RX_HEADROOM			(NET_SKB_PAD + NET_IP_ALIGN)
+/* Scatter RX requires a word-aligned DMA payload without a two-byte offset. */
+#define AIROHA_RX_HEADROOM			NET_SKB_PAD
 #define AIROHA_RX_LEN(_n)			((_n) - AIROHA_RX_HEADROOM)
 /*
  * Software classification rules rather than a hardware table: one entry per
