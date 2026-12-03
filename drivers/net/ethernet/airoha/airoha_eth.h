@@ -1193,11 +1193,23 @@ struct airoha_xpon_tx_info {
 	u16 gem_port_id;
 	u8 tcont;
 	u8 queue;
+	u8 mic_idx;
 	bool oam;
 	/* insert @tag_tci before transmitting (ME 78) */
 	u16 tag_tci;
 	bool tag;
 };
+
+static inline bool airoha_xpon_mode_is_itu(enum xpon_mode mode)
+{
+	return mode == XPON_MODE_GPON || mode == XPON_MODE_XGPON ||
+	       mode == XPON_MODE_XGSPON || mode == XPON_MODE_NGPON2;
+}
+
+static inline bool airoha_xpon_mode_is_ieee(enum xpon_mode mode)
+{
+	return mode == XPON_MODE_EPON || mode == XPON_MODE_XEPON;
+}
 
 enum airoha_gdm_frontend {
 	AIROHA_GDM_FRONTEND_ETHERNET = 1,
@@ -1727,6 +1739,46 @@ int airoha_eth_set_xpon_tcont_channel(struct net_device *netdev,
 				      unsigned int channel, bool enable);
 int airoha_eth_register_xpon_mac_irq(struct net_device *netdev,
 				     void (*fn)(void *priv), void *priv);
+/* Internal helpers shared between airoha_eth.c and airoha_eth_xpon.c */
+int airoha_qdma_mips_set_xpon_irq(struct airoha_qdma *qdma,
+				  enum xpon_mode mode, bool enable);
+int airoha_gdm_xpon_start(struct airoha_gdm_dev *dev);
+void airoha_gdm_xpon_stop(struct airoha_gdm_dev *dev);
+int airoha_qdma_set_gpon_dba_report(struct net_device *netdev,
+				    int channel, bool enable);
+int econet_validate_xpon_gdm2(struct net_device *netdev,
+			      struct airoha_gdm_dev **gdm);
+int econet_xpon_add_service(struct net_device *netdev,
+			    const struct airoha_xpon_service_cfg *cfg);
+void airoha_xpon_service_full(struct net_device *netdev,
+			      const struct airoha_xpon_service_table *table,
+			      const struct airoha_xpon_service_cfg *cfg);
+int airoha_validate_xpon_gdm2(struct net_device *netdev,
+			      struct airoha_gdm_dev **gdm);
+bool airoha_xpon_has_10g_mac(struct airoha_eth *eth);
+int airoha_xpon_qdma_channel_close(struct airoha_gdm_dev *dev,
+				   unsigned int channel, bool close);
+int airoha_xpon_set_mode(struct net_device *netdev, enum xpon_mode mode);
+int airoha_xpon_set_datapath(struct net_device *netdev,
+			     enum xpon_mode mode, bool enable);
+int airoha_xpon_set_tcont_channel(struct net_device *netdev,
+				  unsigned int channel, bool enable);
+int airoha_xpon_register_link(struct net_device *netdev, enum xpon_mode mode,
+			      const struct airoha_xpon_link_ops *ops,
+			      void *priv);
+void airoha_xpon_unregister_link(struct net_device *netdev,
+				 const struct airoha_xpon_link_ops *ops,
+				 void *priv);
+void airoha_xpon_update_link(struct net_device *netdev,
+			     const struct airoha_xpon_link_state *state);
+void airoha_xpon_dump_oam_rx_state(struct net_device *netdev);
+int airoha_xpon_register_oam(struct net_device *netdev,
+			     struct airoha_xpon_oam_handler *handler);
+void airoha_xpon_unregister_oam(struct net_device *netdev,
+				struct airoha_xpon_oam_handler *handler);
+int airoha_eth_attach_xpon(struct airoha_eth *eth,
+			   struct airoha_gdm_dev *dev,
+			   struct net_device *netdev);
 int airoha_get_fe_port(struct airoha_gdm_dev *dev);
 bool airoha_is_valid_gdm_dev(struct airoha_eth *eth,
 			     struct airoha_gdm_dev *dev);

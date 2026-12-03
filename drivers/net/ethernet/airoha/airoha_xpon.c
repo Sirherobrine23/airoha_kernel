@@ -42,7 +42,6 @@
 
 struct airoha_xpon_match_data {
 	enum airoha_ids version;
-	u32 wan_mode_mask;
 	u32 gpon_irq_mask;
 	u8 gpon_fine_delay;
 	u16 gpon_rsp_time_activation;
@@ -195,7 +194,8 @@ static inline void epon_wr(struct airoha_xpon *p, u32 reg, u32 val)
 
 static inline bool is_xgs_mode(const struct xpon_link_mode *m)
 {
-	return m->tech == XPON_TECH_XGSPON || m->tech == XPON_TECH_XGPON;
+	return m->tech == XPON_TECH_XGSPON || m->tech == XPON_TECH_XGPON ||
+	       m->tech == XPON_TECH_NGPON2;
 }
 
 static inline bool is_xepon_mode(const struct xpon_link_mode *m)
@@ -246,7 +246,8 @@ static int airoha_xpon_select_wan(struct airoha_xpon *p,
 	}
 
 	return regmap_update_bits(p->scu, XPON_SCU_WAN_CONF,
-				  p->data->wan_mode_mask, val);
+				  XPON_SCU_WAN_MODE_MASK(p->data->version),
+				  val);
 }
 
 static int airoha_xpon_reset_mac(struct airoha_xpon *p)
@@ -2279,7 +2280,6 @@ static const struct xpon_mac_desc airoha_10g_desc = {
 
 static const struct airoha_xpon_match_data en751221_xpon_data = {
 	.version = econet_en751221,
-	.wan_mode_mask = SCU_WAN_MODE_MASK_EN751221,
 	.gpon_fine_delay = 0x1c,
 	.gpon_rsp_time_activation = GPON_RSP_TIME_ACT_EN751221,
 	.gpon_idle_gem_threshold = GPON_IDLE_GEM_THLD_DEFAULT,
@@ -2292,7 +2292,6 @@ static const struct airoha_xpon_match_data en751221_xpon_data = {
 
 static const struct airoha_xpon_match_data en7528_xpon_data = {
 	.version = econet_en7528,
-	.wan_mode_mask = SCU_WAN_MODE_MASK_EN751221,
 	.gpon_fine_delay = 0x1c,
 	.gpon_rsp_time_activation = GPON_RSP_TIME_ACT_EN7528,
 	.gpon_idle_gem_threshold = GPON_IDLE_GEM_THLD_DEFAULT,
@@ -2307,7 +2306,6 @@ static const struct airoha_xpon_match_data en7528_xpon_data = {
 static const struct airoha_xpon_match_data en7580_xpon_data = {
 	.version = econet_en7580,
 	.has_10g = true,
-	.wan_mode_mask = SCU_WAN_MODE_MASK_EN7580,
 	.gpon_fine_delay = DBG_DLY_FINE_INT_DEFAULT,
 	.gpon_rsp_time_activation = GPON_RSP_TIME_ACT_EN7523,
 	.gpon_idle_gem_threshold = GPON_IDLE_GEM_THLD_EN7523,
@@ -2317,7 +2315,6 @@ static const struct airoha_xpon_match_data en7580_xpon_data = {
 
 static const struct airoha_xpon_match_data en7523_xpon_data = {
 	.version = airoha_en7523,
-	.wan_mode_mask = SCU_WAN_MODE_MASK_EN7580,
 	.gpon_fine_delay = DBG_DLY_FINE_INT_DEFAULT,
 	.gpon_rsp_time_activation = GPON_RSP_TIME_ACT_EN7523,
 	.gpon_idle_gem_threshold = GPON_IDLE_GEM_THLD_EN7523,
@@ -2329,7 +2326,6 @@ static const struct airoha_xpon_match_data en7523_xpon_data = {
 
 static const struct airoha_xpon_match_data an7552_xpon_data = {
 	.version = airoha_an7552,
-	.wan_mode_mask = SCU_WAN_MODE_MASK_EN7580,
 	.gpon_fine_delay = DBG_DLY_FINE_INT_DEFAULT,
 	.gpon_rsp_time_activation = GPON_RSP_TIME_ACT_EN7523,
 	.gpon_idle_gem_threshold = GPON_IDLE_GEM_THLD_AN7552,
@@ -2342,7 +2338,6 @@ static const struct airoha_xpon_match_data an7552_xpon_data = {
 static const struct airoha_xpon_match_data an7581_xpon_data = {
 	.version = airoha_en7581,
 	.has_10g = true,
-	.wan_mode_mask = SCU_WAN_MODE_MASK_EN7580,
 	.gpon_fine_delay = DBG_DLY_FINE_INT_DEFAULT,
 	.gpon_rsp_time_activation = GPON_RSP_TIME_ACT_EN7523,
 	.gpon_idle_gem_threshold = GPON_IDLE_GEM_THLD_EN7523,
@@ -2356,7 +2351,6 @@ static const struct airoha_xpon_match_data an7581_xpon_data = {
 static const struct airoha_xpon_match_data an7583_xpon_data = {
 	.version = airoha_an7583,
 	.has_10g = true,
-	.wan_mode_mask = SCU_WAN_MODE_MASK_EN7580,
 	.gpon_fine_delay = DBG_DLY_FINE_INT_DEFAULT,
 	.gpon_rsp_time_activation = GPON_RSP_TIME_ACT_EN7523,
 	.gpon_idle_gem_threshold = GPON_IDLE_GEM_THLD_EN7523,

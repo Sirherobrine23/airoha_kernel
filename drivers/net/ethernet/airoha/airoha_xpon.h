@@ -18,6 +18,11 @@
 #define XPON_SCU_WAN_CONF			0x070
 #define SCU_WAN_MODE_MASK_EN751221		GENMASK(2, 0)
 #define SCU_WAN_MODE_MASK_EN7580		GENMASK(7, 0)
+#define XPON_SCU_WAN_MODE_MASK(ver)		(((ver) == econet_en751221 || \
+						  (ver) == econet_en751627 || \
+						  (ver) == econet_en7528) ? \
+						 SCU_WAN_MODE_MASK_EN751221 : \
+						 SCU_WAN_MODE_MASK_EN7580)
 #define XPON_SCU_WAN_MODE_GPON			0x00
 #define XPON_SCU_WAN_MODE_EPON			0x01
 #define XPON_SCU_WAN_MODE_XEPON_10G_1G		0x06
