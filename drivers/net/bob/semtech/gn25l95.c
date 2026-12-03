@@ -75,12 +75,15 @@
 
 #define GN25L95_TABLE2_SAFE_MODE_STARTUP	0xa0
 #define GN25L98_TABLE2_SAFE_MODE_STARTUP	0x98
+#define GN25L95_TABLE2_RX_LOS_CTRL		0xbb
 #define GN25L95_TABLE2_RX_LOS_LEVEL		0xbc
 #define GN25L95_TABLE2_APD_DAC_CTRL		0xbd
 #define GN25L95_TABLE2_APD_DAC			0xbe
 #define GN25L95_TABLE2_STATUS_0		0xc0
 #define GN25L95_TABLE2_EE_ACCESS		0xc4
 #define GN25L95_TABLE2_EEPROM_CTRL		0xc7
+
+#define GN25L95_RX_LOS_POLARITY		BIT(0)
 
 #define GN25L95_STATUS0_DDMI_READY	BIT(1)
 #define GN25L95_STATUS0_EEPROM_PRESENT	BIT(0)
@@ -437,6 +440,24 @@ static int gn25l95_read_eeprom_status(struct gn25l95_priv *priv, u8 *status)
 
 	return gn25l95_vendor_read_range(priv, GN25L95_TABLE2_STATUS_0,
 					   status, 1);
+}
+
+static int gn25l95_read_los_polarity(struct gn25l95_priv *priv)
+{
+	u8 los_ctrl;
+	int ret, restore;
+
+	ret = gn25l95_select_table(priv, GN25L95_TABLE_2);
+	if (ret)
+		return ret;
+
+	ret = gn25l95_vendor_read_range(priv, GN25L95_TABLE2_RX_LOS_CTRL,
+					&los_ctrl, 1);
+	if (!ret)
+		priv->rx_los_inverted = !!(los_ctrl & GN25L95_RX_LOS_POLARITY);
+
+	restore = gn25l95_select_table(priv, GN25L95_TABLE_0);
+	return ret ? ret : restore;
 }
 
 static int gn25l95_program_hwconfig(struct gn25l95_priv *priv,
@@ -1910,6 +1931,7 @@ static int gn25l95_diag_show(struct seq_file *s, void *unused)
 	if (priv->native_a0)
 		seq_printf(s, "A0 id:       0x%02x\n", a0_id);
 	seq_printf(s, "status:      0x%02x\n", status & 0xff);
+	status = gn25l95_normalize_status(priv, status);
 	seq_printf(s, "tx_disable:  %u\n",
 		   !!(status & GN25L95_STATUS_TX_DISABLE));
 	seq_printf(s, "soft_tx_dis: %u\n",
@@ -1918,6 +1940,7 @@ static int gn25l95_diag_show(struct seq_file *s, void *unused)
 		   !!(status & GN25L95_STATUS_TX_FAULT));
 	seq_printf(s, "rx_los:      %u\n",
 		   !!(status & GN25L95_STATUS_RX_LOS));
+	seq_printf(s, "rx_los_inv:  %u\n", priv->rx_los_inverted);
 	seq_printf(s, "rogue_onu:   %u\n",
 		   !!(status & GN25L95_STATUS_ROGUE_ONU));
 	seq_printf(s, "data_ready:  %u\n",
@@ -2098,6 +2121,10 @@ static int gn25l95_probe(struct i2c_client *client)
 					     ret);
 		dev_info(dev, "board BOSA calibration programmed\n");
 	}
+
+	ret = gn25l95_read_los_polarity(priv);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to read RX LOS polarity\n");
 
 read_a0:
 	priv->native_a0 = !gn25l95_read_a0(priv, 0, &a0_id, 1);
