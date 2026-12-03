@@ -142,10 +142,16 @@ void xpon_config_load_fw(struct xpon_device *xpon)
 		xpon->cfg.sw_ver_src[1] = XPON_CFG_SRC_DT;
 	}
 
-	if (np)
+	if (np) {
 		cell = of_nvmem_cell_get(np, "gpon-serial");
-	if (IS_ERR(cell) && xpon->parent)
+		if (IS_ERR(cell))
+			cell = of_nvmem_cell_get(np, "gpon-serial-number");
+	}
+	if (IS_ERR(cell) && xpon->parent) {
 		cell = nvmem_cell_get(xpon->parent, "gpon-serial");
+		if (IS_ERR(cell))
+			cell = nvmem_cell_get(xpon->parent, "gpon-serial-number");
+	}
 	if (!IS_ERR(cell)) {
 		size_t len;
 		u8 *buf = nvmem_cell_read(cell, &len);
