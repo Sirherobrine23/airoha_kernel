@@ -4254,39 +4254,50 @@ static int econet_xpon_lookup_service(struct airoha_gdm_dev *port,
 				      bool pcp_valid, u8 pcp,
 				      struct airoha_xpon_tx_info *info)
 {
-	const struct airoha_xpon_service_cfg *fallback = NULL;
+	const struct airoha_xpon_service_cfg *best = NULL;
+	int best_score = -1;
 	int i;
 
 	spin_lock_bh(&port->xpon_service_lock);
 	for (i = 0; i < AIROHA_XPON_MAX_SERVICES; i++) {
 		const struct airoha_xpon_service_cfg *service;
+		int score;
 
 		service = &port->xpon_services.rules[i];
 		if (!service->valid)
 			continue;
-		if (service->default_service)
-			fallback = service;
-		if (!service->vlan_valid && !service->pcp_valid)
+		if (!service->vlan_valid && !service->pcp_valid) {
+			if (service->default_service && best_score < 0) {
+				best = service;
+				best_score = 0;
+			}
 			continue;
+		}
 		if (service->vlan_valid &&
 		    (!vlan_valid || service->vlan_id != vlan_id))
 			continue;
 		if (service->pcp_valid &&
 		    (!pcp_valid || service->pcp != pcp))
 			continue;
-		fallback = service;
-		break;
+		score = (service->vlan_valid ? 2 : 0) +
+			(service->pcp_valid ? 1 : 0);
+		if (score > best_score) {
+			best = service;
+			best_score = score;
+			if (best_score == 3)
+				break;
+		}
 	}
 
-	if (fallback) {
-		info->gem_port_id = fallback->gem_port_id;
-		info->tcont = fallback->tcont;
-		info->queue = fallback->queue;
+	if (best) {
+		info->gem_port_id = best->gem_port_id;
+		info->tcont = best->tcont;
+		info->queue = best->queue;
 		info->oam = false;
 	}
 	spin_unlock_bh(&port->xpon_service_lock);
 
-	return fallback ? 0 : -ENOENT;
+	return best ? 0 : -ENOENT;
 }
 
 static int airoha_xpon_tx_vlan(struct airoha_gdm_dev *dev, struct sk_buff *skb,
@@ -7940,31 +7951,42 @@ airoha_eth_xpon_match_service(struct airoha_gdm_dev *dev,
 			      bool vlan_valid, u16 vlan_id,
 			      bool pcp_valid, u8 pcp)
 {
-	const struct airoha_xpon_service_cfg *fallback = NULL;
+	const struct airoha_xpon_service_cfg *best = NULL;
+	int best_score = -1;
 	int i;
 
 	lockdep_assert_held(&dev->xpon_service_lock);
 	for (i = 0; i < AIROHA_XPON_MAX_SERVICES; i++) {
 		const struct airoha_xpon_service_cfg *service;
+		int score;
 
 		service = &dev->xpon_services.rules[i];
 		if (!service->valid)
 			continue;
-		if (service->default_service)
-			fallback = service;
-		if (!service->vlan_valid && !service->pcp_valid)
+		if (!service->vlan_valid && !service->pcp_valid) {
+			if (service->default_service && best_score < 0) {
+				best = service;
+				best_score = 0;
+			}
 			continue;
+		}
 		if (service->vlan_valid &&
 		    (!vlan_valid || service->vlan_id != vlan_id))
 			continue;
 		if (service->pcp_valid &&
 		    (!pcp_valid || service->pcp != pcp))
 			continue;
-		fallback = service;
-		break;
+		score = (service->vlan_valid ? 2 : 0) +
+			(service->pcp_valid ? 1 : 0);
+		if (score > best_score) {
+			best = service;
+			best_score = score;
+			if (best_score == 3)
+				break;
+		}
 	}
 
-	return fallback;
+	return best;
 }
 
 static int

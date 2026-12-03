@@ -356,14 +356,13 @@ static bool omci_resolve_iwtp(struct xpon_omci_ctx *ctx, u16 iwtp_id,
 	return true;
 }
 
-static void omci_install_rule(struct xpon_omci_ctx *ctx, u32 *rule_seq,
+static bool omci_install_rule(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 			      u16 uni_id, u16 gem_port_id, u16 alloc_id,
 			      u16 match_vid, u8 match_pcp, bool has_rewrite,
 			      u16 treat_vid, u8 treat_pcp, bool drop)
 {
 	struct xpon_rule rule = {};
 
-	rule.id = 0x10000000U | (++(*rule_seq) & 0x0fffffffU);
 	rule.origin = XPON_UAPI_RULE_OMCI;
 	rule.dir = XPON_UAPI_RULE_BIDIR;
 	rule.priority = (match_vid < 4096) ? 100 : 200;
@@ -388,18 +387,302 @@ static void omci_install_rule(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 		rule.action.new_outer_pcp = (treat_pcp < 8) ? treat_pcp : 0xff;
 	}
 
-	if (!xpon_rule_apply(ctx->xpon, &rule))
+	if (xpon_rule_has_duplicate(ctx->xpon, &rule))
+		return true;
+
+	rule.id = 0x10000000U | (++(*rule_seq) & 0x0fffffffU);
+	if (!xpon_rule_apply(ctx->xpon, &rule)) {
 		dev_dbg(ctx->xpon->parent,
 			"xpon%u: OMCI rule GEM=%u alloc=%u vid=%u pcp=%u%s\n",
 			ctx->xpon->id, gem_port_id, alloc_id,
 			rule.match.outer_vid, rule.match.outer_pcp,
 			rule.action.push_outer ? " (rewrite)" : "");
+		return true;
+	}
+	return false;
+}
+
+static void omci_install_mcast_rule(struct xpon_omci_ctx *ctx, u32 *rule_seq,
+				    u16 gem_port_id, u16 mc_vid)
+{
+	struct xpon_rule rule = {};
+
+	rule.origin = XPON_UAPI_RULE_OMCI;
+	rule.dir = XPON_UAPI_RULE_DOWNSTREAM;
+	rule.priority = (mc_vid < 4096) ? 120 : 220;
+	rule.wire_id = gem_port_id;
+	rule.match.tag_count = (mc_vid < 4096) ? 1 : 0;
+	rule.match.outer_vid = (mc_vid < 4096) ? mc_vid : 0xffff;
+	rule.match.outer_pcp = 0xff;
+	rule.match.inner_vid = 0xffff;
+	rule.match.inner_pcp = 0xff;
+
+	if (xpon_rule_has_duplicate(ctx->xpon, &rule))
+		return;
+
+	rule.id = 0x10000000U | (++(*rule_seq) & 0x0fffffffU);
+	xpon_rule_apply(ctx->xpon, &rule);
+}
+
+/* ITU-T G.988 Table 9.3.11-1: ME 84 (VLAN Tagging Filter Data) */
+enum omci_vf_mode {
+	OMCI_VF_NONE = 0,
+	OMCI_VF_DISCARD_TAGGED,
+	OMCI_VF_POSITIVE_VID,
+	OMCI_VF_NEGATIVE_VID,
+	OMCI_VF_POSITIVE_PBIT,
+	OMCI_VF_NEGATIVE_PBIT,
+	OMCI_VF_POSITIVE_TCI,
+	OMCI_VF_NEGATIVE_TCI,
+};
+
+struct omci_vlan_filter {
+	enum omci_vf_mode mode;
+	bool allow_untagged;
+	u8 count;
+	u16 tci[12];
+};
+
+static void omci_vlan_filter_read(struct xpon_omci_ctx *ctx, u16 port_id,
+				  struct omci_vlan_filter *vf)
+{
+	struct omci_me_obj *obj;
+	u8 list[24] = {}, fwd_op = 0, num = 0, i;
+	bool have_fwd_op;
+
+	memset(vf, 0, sizeof(*vf));
+	vf->mode = OMCI_VF_NONE;
+	vf->allow_untagged = true;
+
+	if (!port_id)
+		return;
+
+	obj = omci_mib_find(ctx, OMCI_ME_VLAN_TAG_FILTER, port_id);
+	if (!obj)
+		return;
+
+	if (omci_mib_read_attr(obj, 0, list, sizeof(list)) == sizeof(list)) {
+		omci_mib_read_attr(obj, 2, &num, 1);
+		if (num > 12)
+			num = 12;
+		vf->count = num;
+		for (i = 0; i < num; i++)
+			vf->tci[i] = get_unaligned_be16(&list[i * 2]);
+	}
+
+	have_fwd_op = (omci_mib_read_attr(obj, 1, &fwd_op, 1) == 1);
+	if (!have_fwd_op)
+		fwd_op = vf->count ? 0x10 : 0x00;
+
+	switch (fwd_op) {
+	case 0x00:
+		vf->mode = OMCI_VF_NONE;
+		vf->allow_untagged = true;
+		break;
+	case 0x01:
+		vf->mode = OMCI_VF_DISCARD_TAGGED;
+		vf->allow_untagged = true;
+		break;
+	case 0x02:
+	case 0x15:
+		vf->mode = OMCI_VF_NONE;
+		vf->allow_untagged = false;
+		break;
+	case 0x03:
+	case 0x0f:
+	case 0x16:
+	case 0x1c:
+		vf->mode = OMCI_VF_POSITIVE_VID;
+		vf->allow_untagged = true;
+		break;
+	case 0x04:
+	case 0x10:
+	case 0x17:
+	case 0x1d:
+		vf->mode = OMCI_VF_POSITIVE_VID;
+		vf->allow_untagged = false;
+		break;
+	case 0x05:
+		vf->mode = OMCI_VF_NEGATIVE_VID;
+		vf->allow_untagged = true;
+		break;
+	case 0x06:
+		vf->mode = OMCI_VF_NEGATIVE_VID;
+		vf->allow_untagged = false;
+		break;
+	case 0x07:
+	case 0x11:
+	case 0x18:
+	case 0x1e:
+		vf->mode = OMCI_VF_POSITIVE_PBIT;
+		vf->allow_untagged = true;
+		break;
+	case 0x08:
+	case 0x12:
+	case 0x19:
+	case 0x1f:
+		vf->mode = OMCI_VF_POSITIVE_PBIT;
+		vf->allow_untagged = false;
+		break;
+	case 0x09:
+		vf->mode = OMCI_VF_NEGATIVE_PBIT;
+		vf->allow_untagged = true;
+		break;
+	case 0x0a:
+		vf->mode = OMCI_VF_NEGATIVE_PBIT;
+		vf->allow_untagged = false;
+		break;
+	case 0x0b:
+	case 0x13:
+	case 0x1a:
+	case 0x20:
+		vf->mode = OMCI_VF_POSITIVE_TCI;
+		vf->allow_untagged = true;
+		break;
+	case 0x0c:
+	case 0x14:
+	case 0x1b:
+	case 0x21:
+		vf->mode = OMCI_VF_POSITIVE_TCI;
+		vf->allow_untagged = false;
+		break;
+	case 0x0d:
+		vf->mode = OMCI_VF_NEGATIVE_TCI;
+		vf->allow_untagged = true;
+		break;
+	case 0x0e:
+		vf->mode = OMCI_VF_NEGATIVE_TCI;
+		vf->allow_untagged = false;
+		break;
+	default:
+		vf->mode = vf->count ? OMCI_VF_POSITIVE_VID : OMCI_VF_NONE;
+		vf->allow_untagged = true;
+		break;
+	}
+}
+
+static bool omci_vf_is_positive_vid(const struct omci_vlan_filter *vf)
+{
+	return vf->mode == OMCI_VF_POSITIVE_VID ||
+	       vf->mode == OMCI_VF_POSITIVE_TCI;
+}
+
+static bool omci_vf_allows_tagged(const struct omci_vlan_filter *vf,
+				  u16 vid, u8 pcp)
+{
+	u8 i;
+
+	switch (vf->mode) {
+	case OMCI_VF_NONE:
+		return true;
+	case OMCI_VF_DISCARD_TAGGED:
+		return false;
+	case OMCI_VF_POSITIVE_VID:
+		for (i = 0; i < vf->count; i++)
+			if ((vf->tci[i] & 0x0fff) == vid)
+				return true;
+		return false;
+	case OMCI_VF_NEGATIVE_VID:
+		for (i = 0; i < vf->count; i++)
+			if ((vf->tci[i] & 0x0fff) == vid)
+				return false;
+		return true;
+	case OMCI_VF_POSITIVE_PBIT:
+		if (pcp >= 8)
+			return vf->count > 0;
+		for (i = 0; i < vf->count; i++)
+			if (((vf->tci[i] >> 13) & 0x7) == pcp)
+				return true;
+		return false;
+	case OMCI_VF_NEGATIVE_PBIT:
+		if (pcp >= 8)
+			return true;
+		for (i = 0; i < vf->count; i++)
+			if (((vf->tci[i] >> 13) & 0x7) == pcp)
+				return false;
+		return true;
+	case OMCI_VF_POSITIVE_TCI:
+		for (i = 0; i < vf->count; i++) {
+			u16 f_vid = vf->tci[i] & 0x0fff;
+			u8 f_pcp = (vf->tci[i] >> 13) & 0x7;
+
+			if (f_vid == vid && (pcp >= 8 || f_pcp == pcp))
+				return true;
+		}
+		return false;
+	case OMCI_VF_NEGATIVE_TCI:
+		for (i = 0; i < vf->count; i++) {
+			u16 f_vid = vf->tci[i] & 0x0fff;
+			u8 f_pcp = (vf->tci[i] >> 13) & 0x7;
+
+			if (f_vid == vid && pcp < 8 && f_pcp == pcp)
+				return false;
+		}
+		return true;
+	}
+	return true;
+}
+
+/*
+ * When a MAC bridge has multiple WAN ports (e.g. one GEM per service) and this
+ * WAN port has no positive ME 84 filter, avoid stealing a VID that another
+ * unicast WAN port on the same bridge explicitly claims via ME 84.
+ */
+static bool omci_bridge_other_wan_claims_vid(struct xpon_omci_ctx *ctx,
+					     u16 bridge_id, u16 wan_port_id,
+					     u16 vid)
+{
+	struct omci_me_obj *other;
+	unsigned long idx;
+
+	if (!bridge_id || !vid || vid >= 4095)
+		return false;
+
+	xa_for_each(&ctx->mib, idx, other) {
+		struct omci_vlan_filter other_flt;
+		u16 o_bridge = 0;
+		u8 o_type = 0;
+
+		if (other->class_id != OMCI_ME_MAC_BRIDGE_PORT ||
+		    other->entity_id == wan_port_id)
+			continue;
+		if (!omci_read_be16(other, 0, &o_bridge) ||
+		    o_bridge != bridge_id ||
+		    omci_mib_read_attr(other, 2, &o_type, 1) != 1)
+			continue;
+		if (o_type != 3 && o_type != 5)
+			continue;
+
+		omci_vlan_filter_read(ctx, other->entity_id, &other_flt);
+		if (omci_vf_is_positive_vid(&other_flt) &&
+		    omci_vf_allows_tagged(&other_flt, vid, 0xff))
+			return true;
+	}
+	return false;
+}
+
+static bool omci_vid_list_has(const u16 *list, u8 count, u16 vid)
+{
+	u8 i;
+
+	for (i = 0; i < count; i++)
+		if (list[i] == vid)
+			return true;
+	return false;
+}
+
+static void omci_vid_list_add(u16 *list, u8 *count, u8 max, u16 vid)
+{
+	if (vid && vid < 4095 && *count < max &&
+	    !omci_vid_list_has(list, *count, vid))
+		list[(*count)++] = vid;
 }
 
 static bool omci_ext_vlan_matches_path(struct omci_me_obj *ev,
 				       u16 lan_port_id, u16 wan_port_id,
 				       u16 uni_id, u8 uni_tp_type,
-				       u16 mapper_id)
+				       u16 mapper_id, u16 iwtp_id,
+				       bool *is_wan_side)
 {
 	u8 assoc_type = 0;
 	u16 assoc_ptr = 0;
@@ -408,14 +691,62 @@ static bool omci_ext_vlan_matches_path(struct omci_me_obj *ev,
 	    !omci_read_be16(ev, 6, &assoc_ptr))
 		return false;
 
+	*is_wan_side = false;
 	switch (assoc_type) {
 	case 0: /* MAC bridge port */
-		return (lan_port_id && assoc_ptr == lan_port_id) ||
-		       (wan_port_id && assoc_ptr == wan_port_id);
+		if (lan_port_id && assoc_ptr == lan_port_id)
+			return true;
+		if (wan_port_id && assoc_ptr == wan_port_id) {
+			*is_wan_side = true;
+			return true;
+		}
+		return false;
+	case 1: /* IEEE 802.1p mapper (G.988 §9.3.13) */
+		if (mapper_id && assoc_ptr == mapper_id) {
+			*is_wan_side = true;
+			return true;
+		}
+		return false;
 	case 2: /* PPTP Ethernet UNI */
 		return uni_tp_type == 1 && assoc_ptr == uni_id;
-	case 3: /* IEEE 802.1p mapper */
+	case 3: /* IP host config data */
+		return uni_tp_type == 2 && assoc_ptr == uni_id;
+	case 5: /* GEM IWTP */
+		if (iwtp_id && assoc_ptr == iwtp_id) {
+			*is_wan_side = true;
+			return true;
+		}
+		return false;
+	case 10: /* VEIP */
+		return uni_tp_type == 11 && assoc_ptr == uni_id;
+	default:
+		return false;
+	}
+}
+
+static bool omci_vlan_tag_op_matches_path(struct omci_me_obj *vop,
+					  u16 lan_port_id, u16 wan_port_id,
+					  u16 uni_id, u8 uni_tp_type,
+					  u16 mapper_id, u16 iwtp_id)
+{
+	u8 assoc_type = 0;
+	u16 assoc_ptr = vop->entity_id;
+
+	if (omci_mib_read_attr(vop, 3, &assoc_type, 1) == 1)
+		omci_read_be16(vop, 4, &assoc_ptr);
+
+	switch (assoc_type) {
+	case 0: /* Default / PPTP Ethernet UNI (G.988 §9.3.12) */
+		return uni_tp_type == 1 && assoc_ptr == uni_id;
+	case 1: /* IP host config data */
+		return uni_tp_type == 2 && assoc_ptr == uni_id;
+	case 2: /* IEEE 802.1p mapper */
 		return mapper_id && assoc_ptr == mapper_id;
+	case 3: /* MAC bridge port */
+		return (lan_port_id && assoc_ptr == lan_port_id) ||
+		       (wan_port_id && assoc_ptr == wan_port_id);
+	case 5: /* GEM IWTP */
+		return iwtp_id && assoc_ptr == iwtp_id;
 	case 10: /* VEIP */
 		return uni_tp_type == 11 && assoc_ptr == uni_id;
 	default:
@@ -424,51 +755,39 @@ static bool omci_ext_vlan_matches_path(struct omci_me_obj *ev,
 }
 
 static bool omci_stage_path_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
-				  u16 lan_port_id, u16 wan_port_id,
-				  u16 uni_id, u8 uni_tp_type, u16 mapper_id,
+				  u16 bridge_id, u16 lan_port_id,
+				  u16 wan_port_id, u16 uni_id, u8 uni_tp_type,
+				  u16 mapper_id, u16 iwtp_id,
 				  u16 gem_port_id, u16 alloc_id, u8 pcp)
 {
+	struct omci_vlan_filter wan_flt, lan_flt;
 	struct omci_me_obj *obj;
 	unsigned long idx;
+	u16 covered_vids[32];
+	u16 discarded_vids[32];
+	u8 n_covered = 0, n_discarded = 0;
+	bool saw_evtocd_specific = false;
 	bool installed = false;
 
-	/* 1. VLAN Tagging Filter Data (ME 84) on WAN or LAN bridge port */
+	omci_vlan_filter_read(ctx, wan_port_id, &wan_flt);
+	omci_vlan_filter_read(ctx, lan_port_id, &lan_flt);
+
+	/*
+	 * 1. Extended VLAN Tagging Operation (ME 171) evaluated FIRST and
+	 * intersected with WAN/LAN ME 84 filters (series semantics per G.988)
+	 * so UNI-side VLAN rules only bind to the GEM/WAN port that permits
+	 * their bridge-side VID.
+	 */
 	xa_for_each(&ctx->mib, idx, obj) {
-		u8 list[24], num = 0, i;
-
-		if (obj->class_id != OMCI_ME_VLAN_TAG_FILTER)
-			continue;
-		if (obj->entity_id != wan_port_id &&
-		    obj->entity_id != lan_port_id)
-			continue;
-		if (omci_mib_read_attr(obj, 0, list, sizeof(list)) != sizeof(list))
-			continue;
-		omci_mib_read_attr(obj, 2, &num, 1);
-		if (num > 12)
-			num = 12;
-		for (i = 0; i < num; i++) {
-			u16 tci = get_unaligned_be16(&list[i * 2]);
-			u16 vid = tci & 0x0fff;
-
-			if (vid && vid < 4095) {
-				omci_install_rule(ctx, rule_seq, uni_id & 0xff,
-						  gem_port_id, alloc_id,
-						  vid, pcp, false, 0xffff, 0xff,
-						  false);
-				installed = true;
-			}
-		}
-	}
-
-	/* 2. Extended VLAN Tagging Operation (ME 171) */
-	xa_for_each(&ctx->mib, idx, obj) {
+		bool is_wan_ev = false;
 		u8 i;
 
 		if (obj->class_id != OMCI_ME_EXT_VLAN_TAG_OP ||
 		    !obj->ext_vlan_count)
 			continue;
 		if (!omci_ext_vlan_matches_path(obj, lan_port_id, wan_port_id,
-						uni_id, uni_tp_type, mapper_id))
+						uni_id, uni_tp_type, mapper_id,
+						iwtp_id, &is_wan_ev))
 			continue;
 
 		for (i = 0; i < obj->ext_vlan_count; i++) {
@@ -484,65 +803,258 @@ static bool omci_stage_path_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 			u8 t_in_p = (w3 >> 16) & 0xf;
 			u16 t_in_vid = (w3 >> 3) & 0x1fff;
 
-			if (rm == 3)
+			if (rm == 3) {
+				if (f_in_vid < 4095 &&
+				    (f_in_p == 8 || f_in_p == 14))
+					omci_vid_list_add(discarded_vids,
+							  &n_discarded,
+							  ARRAY_SIZE(discarded_vids),
+							  f_in_vid);
 				continue; /* Discard row */
+			}
 
 			if (f_out_p == 15 && f_in_p == 15) {
 				/* Untagged -> push tag: expose network VID for pon0.<VID> */
 				if (t_in_p < 15 && t_in_vid < 4095) {
-					omci_install_rule(ctx, rule_seq,
-							  uni_id & 0xff,
-							  gem_port_id, alloc_id,
-							  t_in_vid, pcp, false,
-							  0xffff, 0xff, false);
-					installed = true;
+					u8 out_pcp = (t_in_p < 8) ? t_in_p : 0xff;
+
+					saw_evtocd_specific = true;
+					if (!omci_vf_allows_tagged(&wan_flt, t_in_vid, out_pcp) ||
+					    !omci_vf_allows_tagged(&lan_flt, t_in_vid, out_pcp))
+						continue;
+					if (!omci_vf_is_positive_vid(&wan_flt) &&
+					    omci_bridge_other_wan_claims_vid(ctx, bridge_id,
+									     wan_port_id,
+									     t_in_vid))
+						continue;
+					if (pcp < 8 && out_pcp < 8 && out_pcp != pcp)
+						continue;
+
+					if (omci_install_rule(ctx, rule_seq,
+							      uni_id & 0xff,
+							      gem_port_id, alloc_id,
+							      t_in_vid, pcp, false,
+							      0xffff, 0xff, false)) {
+						installed = true;
+						omci_vid_list_add(covered_vids,
+								  &n_covered,
+								  ARRAY_SIZE(covered_vids),
+								  t_in_vid);
+					}
 				} else if ((ctx->profile_quirks &
 					    OMCI_OLT_QUIRK_ZTE_VLAN_TAG_MODE) &&
 					   rm == 0) {
-					omci_install_rule(ctx, rule_seq,
-							  uni_id & 0xff,
-							  gem_port_id, alloc_id,
-							  0xffff, pcp, false,
-							  0xffff, 0xff, false);
-					installed = true;
+					if (!wan_flt.allow_untagged ||
+					    !lan_flt.allow_untagged)
+						continue;
+					if (omci_install_rule(ctx, rule_seq,
+							      uni_id & 0xff,
+							      gem_port_id, alloc_id,
+							      0xffff, pcp, false,
+							      0xffff, 0xff, false))
+						installed = true;
 				}
 			} else if (f_in_vid < 4095) {
 				bool rw = (rm == 1 && t_in_p < 15 &&
 					   t_in_vid < 4095 &&
 					   t_in_vid != f_in_vid);
+				u16 bridge_vid = (rw && !is_wan_ev) ?
+						 t_in_vid : f_in_vid;
+				u8 in_pcp = (f_in_p < 8) ? f_in_p : 0xff;
+				u8 out_pcp = (t_in_p < 8) ? t_in_p : in_pcp;
 				u8 mpcp = (f_in_p < 8) ? f_in_p : pcp;
 
-				omci_install_rule(ctx, rule_seq, uni_id & 0xff,
-						  gem_port_id, alloc_id,
-						  f_in_vid, mpcp, rw,
-						  rw ? t_in_vid : 0xffff,
-						  (t_in_p < 8) ? t_in_p : 0xff,
-						  false);
-				installed = true;
+				saw_evtocd_specific = true;
+				if (rm == 1 && t_in_p == 15) {
+					/* Tag stripped -> untagged on bridge */
+					if (!wan_flt.allow_untagged ||
+					    !lan_flt.allow_untagged)
+						continue;
+				} else {
+					if (!omci_vf_allows_tagged(&wan_flt, bridge_vid, out_pcp))
+						continue;
+					if (!omci_vf_allows_tagged(&lan_flt, bridge_vid, out_pcp) &&
+					    !(rw && omci_vf_allows_tagged(&lan_flt, f_in_vid, in_pcp)))
+						continue;
+					if (!omci_vf_is_positive_vid(&wan_flt) &&
+					    omci_bridge_other_wan_claims_vid(ctx, bridge_id,
+									     wan_port_id,
+									     bridge_vid))
+						continue;
+				}
+				if (pcp < 8 && out_pcp < 8 && out_pcp != pcp)
+					continue;
+
+				if (omci_install_rule(ctx, rule_seq, uni_id & 0xff,
+						      gem_port_id, alloc_id,
+						      f_in_vid, mpcp, rw,
+						      rw ? t_in_vid : 0xffff,
+						      (t_in_p < 8) ? t_in_p : 0xff,
+						      false)) {
+					installed = true;
+					omci_vid_list_add(covered_vids,
+							  &n_covered,
+							  ARRAY_SIZE(covered_vids),
+							  bridge_vid);
+				}
 			} else if (t_in_p < 15 && t_in_vid < 4095) {
-				omci_install_rule(ctx, rule_seq, uni_id & 0xff,
-						  gem_port_id, alloc_id,
-						  t_in_vid, pcp, false,
-						  0xffff, 0xff, false);
-				installed = true;
+				u8 out_pcp = (t_in_p < 8) ? t_in_p :
+					     ((f_in_p < 8) ? f_in_p : 0xff);
+
+				saw_evtocd_specific = true;
+				if (!omci_vf_allows_tagged(&wan_flt, t_in_vid, out_pcp) ||
+				    !omci_vf_allows_tagged(&lan_flt, t_in_vid, out_pcp))
+					continue;
+				if (!omci_vf_is_positive_vid(&wan_flt) &&
+				    omci_bridge_other_wan_claims_vid(ctx, bridge_id,
+								     wan_port_id,
+								     t_in_vid))
+					continue;
+				if (pcp < 8 && out_pcp < 8 && out_pcp != pcp)
+					continue;
+
+				if (omci_install_rule(ctx, rule_seq, uni_id & 0xff,
+						      gem_port_id, alloc_id,
+						      t_in_vid, pcp, false,
+						      0xffff, 0xff, false)) {
+					installed = true;
+					omci_vid_list_add(covered_vids,
+							  &n_covered,
+							  ARRAY_SIZE(covered_vids),
+							  t_in_vid);
+				}
 			}
 		}
 	}
 
-	/* 3. Transparent fallback if no VLAN filter/ext-vlan was attached */
-	if (!installed) {
-		omci_install_rule(ctx, rule_seq, uni_id & 0xff,
-				  gem_port_id, alloc_id,
-				  0xffff, pcp, false, 0xffff, 0xff, false);
-		installed = true;
+	/* 1b. Legacy VLAN Tagging Operation Configuration Data (ME 78) */
+	xa_for_each(&ctx->mib, idx, obj) {
+		u8 us_mode = 0, vpcp;
+		u16 us_tci = 0, vid;
+
+		if (obj->class_id != OMCI_ME_VLAN_TAG_OP_CFG)
+			continue;
+		if (!omci_vlan_tag_op_matches_path(obj, lan_port_id,
+						   wan_port_id, uni_id,
+						   uni_tp_type, mapper_id,
+						   iwtp_id))
+			continue;
+		if (omci_mib_read_attr(obj, 0, &us_mode, 1) != 1 ||
+		    (us_mode != 1 && us_mode != 2) ||
+		    !omci_read_be16(obj, 1, &us_tci))
+			continue;
+
+		vid = us_tci & 0x0fff;
+		vpcp = (us_tci >> 13) & 0x7;
+		if (!vid || vid >= 4095)
+			continue;
+
+		saw_evtocd_specific = true;
+		if (!omci_vf_allows_tagged(&wan_flt, vid, vpcp) ||
+		    !omci_vf_allows_tagged(&lan_flt, vid, vpcp))
+			continue;
+		if (!omci_vf_is_positive_vid(&wan_flt) &&
+		    omci_bridge_other_wan_claims_vid(ctx, bridge_id,
+						     wan_port_id, vid))
+			continue;
+		if (pcp < 8 && vpcp != pcp)
+			continue;
+		if (omci_vid_list_has(covered_vids, n_covered, vid) ||
+		    omci_vid_list_has(discarded_vids, n_discarded, vid))
+			continue;
+
+		if (omci_install_rule(ctx, rule_seq, uni_id & 0xff,
+				      gem_port_id, alloc_id, vid, pcp,
+				      false, 0xffff, 0xff, false)) {
+			installed = true;
+			omci_vid_list_add(covered_vids, &n_covered,
+					  ARRAY_SIZE(covered_vids), vid);
+		}
+	}
+
+	/*
+	 * 2. VLAN Tagging Filter Data (ME 84): intersect WAN and LAN bridge
+	 * port filters instead of taking their union, and skip VIDs already
+	 * covered (or explicitly discarded) by ME 171/ME 78 above.
+	 */
+	if (omci_vf_is_positive_vid(&wan_flt)) {
+		u8 i;
+
+		for (i = 0; i < wan_flt.count; i++) {
+			u16 vid = wan_flt.tci[i] & 0x0fff;
+			u8 vpcp = (wan_flt.mode == OMCI_VF_POSITIVE_TCI) ?
+				  ((wan_flt.tci[i] >> 13) & 0x7) : 0xff;
+			u8 mpcp;
+
+			if (!vid || vid >= 4095)
+				continue;
+			if (pcp < 8 && vpcp < 8 && vpcp != pcp)
+				continue;
+			mpcp = (vpcp < 8) ? vpcp : pcp;
+			if (!omci_vf_allows_tagged(&lan_flt, vid, mpcp))
+				continue;
+			if (omci_vid_list_has(covered_vids, n_covered, vid) ||
+			    omci_vid_list_has(discarded_vids, n_discarded, vid))
+				continue;
+
+			if (omci_install_rule(ctx, rule_seq, uni_id & 0xff,
+					      gem_port_id, alloc_id,
+					      vid, mpcp, false, 0xffff, 0xff,
+					      false))
+				installed = true;
+		}
+	} else if (omci_vf_is_positive_vid(&lan_flt)) {
+		u8 i;
+
+		for (i = 0; i < lan_flt.count; i++) {
+			u16 vid = lan_flt.tci[i] & 0x0fff;
+			u8 vpcp = (lan_flt.mode == OMCI_VF_POSITIVE_TCI) ?
+				  ((lan_flt.tci[i] >> 13) & 0x7) : 0xff;
+			u8 mpcp;
+
+			if (!vid || vid >= 4095)
+				continue;
+			if (pcp < 8 && vpcp < 8 && vpcp != pcp)
+				continue;
+			mpcp = (vpcp < 8) ? vpcp : pcp;
+			if (!omci_vf_allows_tagged(&wan_flt, vid, mpcp))
+				continue;
+			if (omci_bridge_other_wan_claims_vid(ctx, bridge_id,
+							     wan_port_id, vid))
+				continue;
+			if (omci_vid_list_has(covered_vids, n_covered, vid) ||
+			    omci_vid_list_has(discarded_vids, n_discarded, vid))
+				continue;
+
+			if (omci_install_rule(ctx, rule_seq, uni_id & 0xff,
+					      gem_port_id, alloc_id,
+					      vid, mpcp, false, 0xffff, 0xff,
+					      false))
+				installed = true;
+		}
+	}
+
+	/*
+	 * 3. Transparent fallback ONLY when neither ME 84 nor specific ME 171
+	 * rules restricted tagged VLANs on this path (or both sides allow
+	 * untagged-only forwarding with no tagged VLANs).
+	 */
+	if (!installed && !saw_evtocd_specific &&
+	    ((wan_flt.mode == OMCI_VF_NONE && lan_flt.mode == OMCI_VF_NONE) ||
+	     (wan_flt.mode == OMCI_VF_DISCARD_TAGGED &&
+	      wan_flt.allow_untagged && lan_flt.allow_untagged))) {
+		if (omci_install_rule(ctx, rule_seq, uni_id & 0xff,
+				      gem_port_id, alloc_id,
+				      0xffff, pcp, false, 0xffff, 0xff, false))
+			installed = true;
 	}
 
 	return installed;
 }
 
 static void omci_stage_mapper_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
-				    u16 lan_port_id, u16 wan_port_id,
-				    u16 uni_id, u8 uni_tp_type,
+				    u16 bridge_id, u16 lan_port_id,
+				    u16 wan_port_id, u16 uni_id, u8 uni_tp_type,
 				    struct omci_me_obj *mapper,
 				    bool *any_installed)
 {
@@ -571,9 +1083,10 @@ static void omci_stage_mapper_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 		u16 gem = 0, alloc = 0;
 
 		if (omci_resolve_iwtp(ctx, unique_iwtp, false, &gem, &alloc)) {
-			if (omci_stage_path_rules(ctx, rule_seq, lan_port_id,
-						  wan_port_id, uni_id,
-						  uni_tp_type, mapper->entity_id,
+			if (omci_stage_path_rules(ctx, rule_seq, bridge_id,
+						  lan_port_id, wan_port_id,
+						  uni_id, uni_tp_type,
+						  mapper->entity_id, unique_iwtp,
 						  gem, alloc, 0xff))
 				*any_installed = true;
 		}
@@ -586,9 +1099,10 @@ static void omci_stage_mapper_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 		if (!iwtps[p])
 			continue;
 		if (omci_resolve_iwtp(ctx, iwtps[p], false, &gem, &alloc)) {
-			if (omci_stage_path_rules(ctx, rule_seq, lan_port_id,
-						  wan_port_id, uni_id,
-						  uni_tp_type, mapper->entity_id,
+			if (omci_stage_path_rules(ctx, rule_seq, bridge_id,
+						  lan_port_id, wan_port_id,
+						  uni_id, uni_tp_type,
+						  mapper->entity_id, iwtps[p],
 						  gem, alloc, (u8)p))
 				*any_installed = true;
 		}
@@ -604,7 +1118,7 @@ static void omci_mib_reconcile_services(struct xpon_omci_ctx *ctx)
 
 	xpon_rules_clear_origin(ctx->xpon, XPON_UAPI_RULE_OMCI);
 
-	/* Pass 1: MAC Bridge Port (ME 47) graphs */
+	/* Pass 1: MAC Bridge Port (ME 47) unicast graphs */
 	xa_for_each(&ctx->mib, idx1, lan_port) {
 		u16 bridge_id = 0, uni_id = 0;
 		u8 lan_type = 0;
@@ -632,17 +1146,23 @@ static void omci_mib_reconcile_services(struct xpon_omci_ctx *ctx)
 			    !omci_read_be16(wan_port, 3, &tp_ptr))
 				continue;
 
-			if (w_type == 5 || w_type == 6) {
+			/*
+			 * Only unicast GEM IWTP (5) and 802.1p Mapper (3) carry
+			 * bidirectional/upstream traffic; Multicast GEM IWTP (6)
+			 * is downstream-only and handled exclusively by Pass 4.
+			 */
+			if (w_type == 5) {
 				u16 gem = 0, alloc = 0;
-				bool mc = (w_type == 6);
 
-				if (omci_resolve_iwtp(ctx, tp_ptr, mc, &gem,
+				if (omci_resolve_iwtp(ctx, tp_ptr, false, &gem,
 						      &alloc)) {
 					if (omci_stage_path_rules(ctx, &rule_seq,
+								  bridge_id,
 								  lan_port->entity_id,
 								  wan_port->entity_id,
 								  uni_id, lan_type,
-								  0, gem, alloc, 0xff))
+								  0, tp_ptr,
+								  gem, alloc, 0xff))
 						any = true;
 				}
 			} else if (w_type == 3) {
@@ -653,6 +1173,7 @@ static void omci_mib_reconcile_services(struct xpon_omci_ctx *ctx)
 						       tp_ptr);
 				if (mapper)
 					omci_stage_mapper_rules(ctx, &rule_seq,
+								bridge_id,
 								lan_port->entity_id,
 								wan_port->entity_id,
 								uni_id, lan_type,
@@ -673,7 +1194,7 @@ static void omci_mib_reconcile_services(struct xpon_omci_ctx *ctx)
 			    !tp_ptr || tp_ptr == 0xffff)
 				continue;
 			omci_mib_read_attr(obj, 12, &tp_type, 1);
-			omci_stage_mapper_rules(ctx, &rule_seq, 0, 0, tp_ptr,
+			omci_stage_mapper_rules(ctx, &rule_seq, 0, 0, 0, tp_ptr,
 						tp_type == 10 ? 11 : 1, obj,
 						&any);
 		}
@@ -706,10 +1227,10 @@ static void omci_mib_reconcile_services(struct xpon_omci_ctx *ctx)
 
 	/* Pass 4: Downstream Multicast GEM IWTP (ME 281) + MCast Ops Profile (ME 309) */
 	xa_for_each(&ctx->mib, idx1, obj) {
-		struct omci_me_obj *mprof;
-		struct xpon_rule rule = {};
+		struct omci_me_obj *mprof, *mc_port;
 		u16 gem = 0, alloc = 0, mc_vid = 0xffff;
 		u8 ds_tci[3] = {};
+		bool emitted = false;
 
 		if (obj->class_id != OMCI_ME_MCAST_GEM_IWTP)
 			continue;
@@ -730,17 +1251,41 @@ static void omci_mib_reconcile_services(struct xpon_omci_ctx *ctx)
 			}
 		}
 
-		rule.id = 0x10000000U | (++rule_seq & 0x0fffffffU);
-		rule.origin = XPON_UAPI_RULE_OMCI;
-		rule.dir = XPON_UAPI_RULE_DOWNSTREAM;
-		rule.priority = (mc_vid < 4096) ? 120 : 220;
-		rule.wire_id = gem;
-		rule.match.tag_count = (mc_vid < 4096) ? 1 : 0;
-		rule.match.outer_vid = mc_vid;
-		rule.match.outer_pcp = 0xff;
-		rule.match.inner_vid = 0xffff;
-		rule.match.inner_pcp = 0xff;
-		xpon_rule_apply(ctx->xpon, &rule);
+		if (mc_vid < 4095) {
+			omci_install_mcast_rule(ctx, &rule_seq, gem, mc_vid);
+			continue;
+		}
+
+		/* Also honor ME 84 attached to a w_type=6 bridge port */
+		xa_for_each(&ctx->mib, idx2, mc_port) {
+			struct omci_vlan_filter mc_flt;
+			u16 tp_ptr = 0;
+			u8 w_type = 0, i;
+
+			if (mc_port->class_id != OMCI_ME_MAC_BRIDGE_PORT)
+				continue;
+			if (omci_mib_read_attr(mc_port, 2, &w_type, 1) != 1 ||
+			    w_type != 6 ||
+			    !omci_read_be16(mc_port, 3, &tp_ptr) ||
+			    tp_ptr != obj->entity_id)
+				continue;
+
+			omci_vlan_filter_read(ctx, mc_port->entity_id, &mc_flt);
+			if (!omci_vf_is_positive_vid(&mc_flt))
+				continue;
+			for (i = 0; i < mc_flt.count; i++) {
+				u16 v = mc_flt.tci[i] & 0x0fff;
+
+				if (v && v < 4095) {
+					omci_install_mcast_rule(ctx, &rule_seq,
+								gem, v);
+					emitted = true;
+				}
+			}
+		}
+
+		if (!emitted)
+			omci_install_mcast_rule(ctx, &rule_seq, gem, 0xffff);
 	}
 }
 

@@ -351,6 +351,8 @@ bool xpon_endpoint_deliver(struct xpon_device *xpon, u8 type, u16 wire_id,
 /* rule.c */
 void xpon_rules_cleanup(struct xpon_device *xpon);
 int xpon_rules_clear_origin(struct xpon_device *xpon, u8 origin);
+bool xpon_rule_has_duplicate(struct xpon_device *xpon,
+			     const struct xpon_rule *in);
 
 /* uni.c */
 int xpon_unis_init(struct xpon_device *xpon);

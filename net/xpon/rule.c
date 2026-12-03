@@ -33,6 +33,34 @@ static u32 xpon_rules_count_locked(struct xpon_device *xpon)
 	return count;
 }
 
+bool xpon_rule_has_duplicate(struct xpon_device *xpon,
+			     const struct xpon_rule *in)
+{
+	struct xpon_rule *rule;
+	unsigned long idx;
+	bool found = false;
+
+	if (!xpon || !in)
+		return false;
+
+	mutex_lock(&xpon->prov_lock);
+	xa_for_each(&xpon->rules, idx, rule) {
+		if (rule->origin == in->origin &&
+		    rule->dir == in->dir &&
+		    rule->uni_id == in->uni_id &&
+		    rule->wire_id == in->wire_id &&
+		    rule->tcont_alloc_id == in->tcont_alloc_id &&
+		    rule->queue == in->queue &&
+		    !memcmp(&rule->match, &in->match, sizeof(rule->match)) &&
+		    !memcmp(&rule->action, &in->action, sizeof(rule->action))) {
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&xpon->prov_lock);
+	return found;
+}
+
 int xpon_rule_apply(struct xpon_device *xpon, const struct xpon_rule *in)
 {
 	struct xpon_rule *rule, *existing;

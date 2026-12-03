@@ -725,6 +725,14 @@ static int airoha_xpon_ndev_offload_rule(struct net_device *netdev,
 		return 0;
 	}
 
+	/*
+	 * Downstream-only rules (e.g. Multicast GEM IWTP) do not carry
+	 * upstream TX traffic and have no T-CONT; never program them into
+	 * the upstream TX classifier where they could hijack default_service.
+	 */
+	if (rule->dir == XPON_UAPI_RULE_DOWNSTREAM)
+		return 0;
+
 	scfg.cookie = rule->id;
 	scfg.gem_port_id = rule->wire_id;
 	scfg.tcont = rule->tcont_hw_slot & 0x1f;
