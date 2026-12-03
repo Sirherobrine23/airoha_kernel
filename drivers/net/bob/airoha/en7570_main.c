@@ -239,8 +239,10 @@ void en7570_tick(struct en7570_priv *priv)
 	bool dual_cl = !priv->scl && !priv->dol;
 	bool fast = priv->fast_ddmi;
 
-	/* APD voltage tracking (GPON only) every T_APD seconds. */
-	if (priv->lddla.pon_mode == EN7570_PON_GPON &&
+	/* APD voltage tracking (GPON/XPON APD BOSA) every T_APD seconds. */
+	if ((priv->lddla.pon_mode == EN7570_PON_GPON ||
+	     priv->lddla.bob_profile == AIROHA_LDDLA_BOB_PROFILE_GPON ||
+	     priv->lddla.bob_profile == AIROHA_LDDLA_BOB_PROFILE_XPON) &&
 	    (c % priv->t_apd) == priv->t_apd - 1) {
 		/* Only retune the APD from a fresh, plausible temperature. */
 		if (!en7570_temp_update(priv))
@@ -379,6 +381,27 @@ static int en7570_op_tx_rearm(struct airoha_lddla *lddla)
 	return ret;
 }
 
+static int en7570_op_set_mode(struct airoha_lddla *lddla, int pon_mode)
+{
+	struct en7570_priv *priv =
+		container_of(lddla, struct en7570_priv, lddla);
+
+	if (pon_mode != EN7570_PON_GPON && pon_mode != EN7570_PON_EPON)
+		return -EOPNOTSUPP;
+
+	if (!lddla->bob_valid || lddla->pon_mode == EN7570_PON_UNKNOWN)
+		return 0;
+
+	if (lddla->pon_mode == pon_mode)
+		return 0;
+
+	lddla->pon_mode = pon_mode;
+	en7570_tgen(priv, pon_mode);
+	dev_info(lddla->dev, "EN7570 switched mode to %s\n",
+		 pon_mode == EN7570_PON_GPON ? "GPON" : "EPON");
+	return 0;
+}
+
 static void en7570_op_diag(struct airoha_lddla *lddla, struct seq_file *s)
 {
 	struct en7570_priv *priv = container_of(lddla, struct en7570_priv, lddla);
@@ -427,6 +450,7 @@ static const struct airoha_lddla_ops en7570_ops = {
 	.diag_show = en7570_op_diag,
 	.tx_rearm = en7570_op_tx_rearm,
 	.tx_timing_calibrate = en7570_op_tx_timing_calibrate,
+	.set_mode = en7570_op_set_mode,
 };
 
 static int en7570_lut_show(struct seq_file *s, void *unused)

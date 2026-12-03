@@ -239,7 +239,9 @@ void en7571_tick(struct en7571_priv *priv)
 		 * BOSA temperature is refreshed by the temperature DDMI sample
 		 * below, so no extra read is taken here.
 		 */
-		if (priv->lddla.pon_mode == EN7571_PON_GPON &&
+		if ((priv->lddla.pon_mode == EN7571_PON_GPON ||
+		     priv->lddla.bob_profile == AIROHA_LDDLA_BOB_PROFILE_GPON ||
+		     priv->lddla.bob_profile == AIROHA_LDDLA_BOB_PROFILE_XPON) &&
 		    (c % priv->t_apd) == priv->t_apd - 1)
 			en7571_apd_control(priv);
 
@@ -385,6 +387,29 @@ static int en7571_op_tx_rearm(struct airoha_lddla *lddla)
 	return ret;
 }
 
+static int en7571_op_set_mode(struct airoha_lddla *lddla, int pon_mode)
+{
+	struct en7571_priv *priv =
+		container_of(lddla, struct en7571_priv, lddla);
+
+	if (pon_mode != EN7571_PON_GPON && pon_mode != EN7571_PON_EPON)
+		return -EOPNOTSUPP;
+
+	if (!lddla->bob_valid || lddla->pon_mode == EN7571_PON_UNKNOWN)
+		return 0;
+
+	if (lddla->pon_mode == pon_mode)
+		return 0;
+
+	lddla->pon_mode = pon_mode;
+	en7571_set_t0t1_delay(priv, pon_mode == EN7571_PON_GPON ?
+			      EN7571_T1_T0_DELAY_GPON : EN7571_T1_T0_DELAY_EPON);
+	en7571_tgen_recall(priv);
+	dev_info(lddla->dev, "EN7571 switched mode to %s\n",
+		 pon_mode == EN7571_PON_GPON ? "GPON" : "EPON");
+	return 0;
+}
+
 /* Chip-specific debugfs lines (the shared core prints the common ones). */
 static void en7571_op_diag(struct airoha_lddla *lddla, struct seq_file *s)
 {
@@ -463,6 +488,7 @@ static const struct airoha_lddla_ops en7571_ops = {
 	.diag_show = en7571_op_diag,
 	.tx_rearm = en7571_op_tx_rearm,
 	.tx_timing_calibrate = en7571_op_tx_timing_calibrate,
+	.set_mode = en7571_op_set_mode,
 };
 
 /* ------------------------------------------------------------------ */

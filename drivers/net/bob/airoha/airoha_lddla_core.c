@@ -537,11 +537,14 @@ static int airoha_lddla_bob_set_mode(struct bob_device *bob,
 		return ret;
 
 	/*
-	 * EN757x calibration/bring-up is mode-specific for 1G word-table chips.
-	 * A0/A2 MD32 chips (EN7572/EN7573) support their declared mode table.
+	 * Per-chip runtime mode switching (e.g. EN7570/EN7571 GPON <-> EPON
+	 * T0/T1 burst delay and TGEN reconfiguration).  A0/A2 MD32 chips
+	 * (EN7572/EN7573) support their declared mode table directly.
 	 */
-	if (lddla->ops->bob_format == AIROHA_LDDLA_BOB_FORMAT_WORDS &&
-	    lddla->pon_mode != AIROHA_PON_UNKNOWN)
+	if (lddla->ops->set_mode)
+		ret = lddla->ops->set_mode(lddla, pon_mode);
+	else if (lddla->ops->bob_format == AIROHA_LDDLA_BOB_FORMAT_WORDS &&
+		 lddla->pon_mode != AIROHA_PON_UNKNOWN)
 		ret = lddla->pon_mode == pon_mode ? 0 : -EINVAL;
 	else
 		ret = 0;

@@ -602,8 +602,10 @@ static void xpon_reconcile_work(struct work_struct *work)
 
 int xpon_set_mode(struct xpon_device *xpon, const struct xpon_link_mode *mode)
 {
+	struct xpon_link_mode old_mode;
+	enum xpon_hw_readiness next_r;
 	bool supported = false;
-	bool was_started;
+	bool was_started, want_start;
 	unsigned long flags;
 	size_t i;
 	int ret = 0;
@@ -633,6 +635,10 @@ int xpon_set_mode(struct xpon_device *xpon, const struct xpon_link_mode *mode)
 		return -EOPNOTSUPP;
 	}
 
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	old_mode = xpon->state.mode;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
 	was_started = xpon->hw_started;
 	if (was_started)
 		xpon_hw_stop_locked(xpon);
@@ -642,13 +648,39 @@ int xpon_set_mode(struct xpon_device *xpon, const struct xpon_link_mode *mode)
 	spin_unlock_irqrestore(&xpon->state_lock, flags);
 	xpon->mode_selected = true;
 
-	if (was_started) {
+	next_r = xpon_compute_readiness_locked(xpon);
+	want_start = was_started ||
+		     (xpon->netlink && xpon->netlink->admin_up &&
+		      next_r >= XPON_HW_READY);
+
+	if (want_start) {
 		ret = xpon_hw_start_locked(xpon);
 		if (ret) {
-			spin_lock_irqsave(&xpon->state_lock, flags);
-			xpon->state.readiness = XPON_HW_FAULTED;
-			spin_unlock_irqrestore(&xpon->state_lock, flags);
+			dev_err(xpon->parent,
+				"xpon%u: failed to start mode %s: %d\n",
+				xpon->id, xpon_tech_name(mode->tech), ret);
+			next_r = XPON_HW_FAULTED;
+
+			/*
+			 * If the previous mode was running, roll back so a
+			 * failed mode switch does not leave the PON link dead.
+			 */
+			if (was_started && old_mode.tech != XPON_TECH_UNSPEC &&
+			    !xpon_link_mode_matches(&old_mode, mode)) {
+				spin_lock_irqsave(&xpon->state_lock, flags);
+				xpon->state.mode = old_mode;
+				spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+				if (!xpon_hw_start_locked(xpon))
+					next_r = XPON_HW_ACTIVE;
+			}
+		} else {
+			next_r = XPON_HW_ACTIVE;
 		}
+
+		spin_lock_irqsave(&xpon->state_lock, flags);
+		xpon->state.readiness = next_r;
+		spin_unlock_irqrestore(&xpon->state_lock, flags);
 	}
 	mutex_unlock(&xpon->mode_lock);
 
