@@ -9,6 +9,7 @@
 
 #include <linux/crc32.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
@@ -81,6 +82,64 @@ static void omci_note_fake_response(struct xpon_omci_ctx *ctx, u8 mt,
 			     fake, permissive);
 }
 
+static void omci_send_ani_g_test_result(struct xpon_omci_ctx *ctx,
+					u16 tid, u8 mt_byte, u8 dev_id,
+					u16 entity_id, u16 port_id,
+					bool extended)
+{
+	struct xpon_optical_telemetry t = {};
+	u8 pdu[XPON_OMCI_BASELINE_NO_MIC_LEN] = {};
+	u8 *body;
+	size_t pdu_len;
+	s16 voltage_20mv, rx_dbuw, tx_dbuw, temp_256;
+	u16 bias_2ua;
+
+	xpon_optical_get_telemetry(ctx->xpon, &t);
+
+	/*
+	 * ITU-T G.988 §9.2.1 / §A.3.39 ANI-G optical line supervision test
+	 * result: five 3-byte (type, be16 value) records using the request TID.
+	 */
+	voltage_20mv = clamp_t(s32, t.voltage_uv / 20000U, -32768, 32767);
+	rx_dbuw = omci_nw_to_dbuw_2e3(t.rx_power_nw);
+	tx_dbuw = omci_nw_to_dbuw_2e3(t.tx_power_nw);
+	bias_2ua = min_t(u32, t.bias_ua / 2U, U16_MAX);
+	temp_256 = clamp_t(s32, (s32)div_s64((s64)t.temp_mc * 256LL, 1000),
+			   -32768, 32767);
+
+	put_unaligned_be16(tid, &pdu[0]);
+	pdu[2] = (mt_byte & 0x80) | OMCI_MT_TEST_RESULT;
+	pdu[3] = dev_id;
+	put_unaligned_be16(OMCI_ME_ANI_G, &pdu[4]);
+	put_unaligned_be16(entity_id, &pdu[6]);
+
+	if (extended) {
+		put_unaligned_be16(15, &pdu[8]);
+		body = &pdu[XPON_OMCI_EXT_HDR_LEN];
+		pdu_len = XPON_OMCI_EXT_HDR_LEN + 15;
+	} else {
+		body = &pdu[8];
+		pdu[40] = 0x00;
+		pdu[41] = 0x00;
+		pdu[42] = 0x00;
+		pdu[43] = 0x28;
+		pdu_len = XPON_OMCI_BASELINE_NO_MIC_LEN;
+	}
+
+	body[0] = OMCI_ANI_G_TEST_VOLTAGE;
+	put_unaligned_be16((u16)voltage_20mv, &body[1]);
+	body[3] = OMCI_ANI_G_TEST_RX_POWER;
+	put_unaligned_be16((u16)rx_dbuw, &body[4]);
+	body[6] = OMCI_ANI_G_TEST_TX_POWER;
+	put_unaligned_be16((u16)tx_dbuw, &body[7]);
+	body[9] = OMCI_ANI_G_TEST_BIAS_CURRENT;
+	put_unaligned_be16(bias_2ua, &body[10]);
+	body[12] = OMCI_ANI_G_TEST_TEMPERATURE;
+	put_unaligned_be16((u16)temp_256, &body[13]);
+
+	omci_send_pdu(ctx, pdu, pdu_len, port_id, extended);
+}
+
 static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 			   u16 port_id, u32 flags)
 {
@@ -90,6 +149,7 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 	u16 tid, class_id, entity_id;
 	u8 mt_byte, mt, dev_id;
 	bool extended, ar, permissive, fake, became_op = false;
+	bool send_ani_g_test_res = false;
 	const u8 *content;
 	size_t content_len, rsp_max, rsp_len;
 	u8 *rsp;
@@ -146,6 +206,11 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 		rsp_len = ctx->last_rsp_len;
 		mutex_unlock(&ctx->lock);
 		omci_send_pdu(ctx, rsp, rsp_len, port_id, extended);
+		if (mt == OMCI_MT_TEST && class_id == OMCI_ME_ANI_G &&
+		    rsp[extended ? XPON_OMCI_EXT_HDR_LEN : 8] == OMCI_RC_OK)
+			omci_send_ani_g_test_result(ctx, tid, mt_byte, dev_id,
+						    entity_id, port_id,
+						    extended);
 		kfree(rsp);
 		goto out_free;
 	}
@@ -396,6 +461,51 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 			rsp_len = XPON_OMCI_EXT_HDR_LEN + 2;
 		break;
 
+	case OMCI_MT_TEST: {
+		const struct omci_me_class_desc *desc =
+			omci_find_class_profile(ctx->profile_effective, class_id);
+		struct omci_me_obj *obj = omci_mib_find(ctx, class_id, entity_id);
+		u8 test_type = content_len ? content[0] : 0;
+
+		if (!obj) {
+			u8 orig_rc = desc ? OMCI_RC_UNKNOWN_INST :
+					    OMCI_RC_UNKNOWN_ME;
+
+			if (!desc)
+				ctx->unsupported++;
+			if (omci_should_fake_result(ctx, class_id, orig_rc,
+						    permissive, fake)) {
+				omci_note_fake_response(ctx, mt, class_id,
+							entity_id, orig_rc,
+							permissive, fake);
+				*rc_out = OMCI_RC_OK;
+			} else {
+				*rc_out = orig_rc;
+			}
+			break;
+		}
+
+		if (class_id == OMCI_ME_ANI_G &&
+		    test_type == OMCI_TEST_TYPE_SELF_TEST) {
+			*rc_out = OMCI_RC_OK;
+			send_ani_g_test_res = true;
+			break;
+		}
+
+		ctx->unsupported++;
+		if (omci_should_fake_result(ctx, class_id,
+					    OMCI_RC_NOT_SUPPORTED,
+					    permissive, fake)) {
+			omci_note_fake_response(ctx, mt, class_id, entity_id,
+						OMCI_RC_NOT_SUPPORTED,
+						permissive, fake);
+			*rc_out = OMCI_RC_OK;
+		} else {
+			*rc_out = OMCI_RC_NOT_SUPPORTED;
+		}
+		break;
+	}
+
 	case OMCI_MT_REBOOT:
 		dev_warn(xpon->parent,
 			 "xpon%u: OMCI Reboot requested (class=%u inst=0x%04x)\n",
@@ -448,6 +558,9 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 		xpon_set_omci_operational(xpon, true);
 
 	omci_send_pdu(ctx, rsp, rsp_len, port_id, extended);
+	if (send_ani_g_test_res)
+		omci_send_ani_g_test_result(ctx, tid, mt_byte, dev_id,
+					    entity_id, port_id, extended);
 	kfree(rsp);
 	xpon_queue_event(xpon, XPON_EVENT_OMCI);
 out_free:

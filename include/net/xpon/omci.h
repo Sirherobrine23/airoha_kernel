@@ -31,7 +31,16 @@ struct xpon_omci_ctx;
 #define OMCI_MT_SYNC_TIME		24
 #define OMCI_MT_REBOOT			25
 #define OMCI_MT_GET_NEXT		26
+#define OMCI_MT_TEST_RESULT		27
 #define OMCI_MT_GET_CURRENT_DATA	28
+
+/* ITU-T G.988 Test types and ANI-G optical line supervision result types */
+#define OMCI_TEST_TYPE_SELF_TEST	7
+#define OMCI_ANI_G_TEST_VOLTAGE		1
+#define OMCI_ANI_G_TEST_RX_POWER	3
+#define OMCI_ANI_G_TEST_TX_POWER	5
+#define OMCI_ANI_G_TEST_BIAS_CURRENT	9
+#define OMCI_ANI_G_TEST_TEMPERATURE	12
 
 /* Standard ITU-T G.988 result codes */
 #define OMCI_RC_OK			0

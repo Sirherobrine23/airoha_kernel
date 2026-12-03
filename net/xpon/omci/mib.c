@@ -15,22 +15,21 @@
 
 #include "internal.h"
 
-/* Helper to convert optical power in nW to OMCI 0.002 dBm (2s complement s16).
- * Uses a compact integer log10 approximation so no floating point is needed.
+/* Convert optical power in nW to millidB relative to 1 mW (0.001 dBm) using
+ * a 16-segment integer LUT for 10*log10(1 + k/16), accurate to ~0.002 dB.
  */
-static s16 nw_to_omci_dbm_2e3(u32 power_nw)
+static s32 omci_nw_to_millidbm(u32 power_nw)
 {
-	/* Reference: 1 mW = 1,000,000 nW = 0 dBm.
-	 * Each factor of 2 is ~3.0103 dB = 1505 units of 0.002 dB.
-	 */
-	s32 dbm_milli;
-	u64 p = power_nw;
+	static const u16 log10_lut[17] = {
+		0, 263, 512, 746, 969, 1181, 1383, 1576,
+		1761, 1938, 2109, 2272, 2430, 2583, 2730, 2872, 3010,
+	};
+	u64 p = power_nw, scaled;
+	u32 idx, rem;
+	s32 frac_mdb;
 	int shifts = 0;
 
-	if (!power_nw)
-		return -32768; /* -inf / no signal */
-
-	/* Normalize p into [1000000, 2000000) (i.e. [1mW, 2mW)) */
+	/* Normalize p into [1000000, 2000000) (i.e. [1 mW, 2 mW)) */
 	while (p < 1000000ULL && shifts > -30) {
 		p <<= 1;
 		shifts--;
@@ -40,10 +39,35 @@ static s16 nw_to_omci_dbm_2e3(u32 power_nw)
 		shifts++;
 	}
 
-	/* Linear interpolation for 10*log10(p / 1e6) inside [1, 2): ~0..3.010 dB */
-	dbm_milli = shifts * 3010 +
-		    (s32)div_u64((p - 1000000ULL) * 3010ULL, 1000000U);
-	return clamp_t(s32, dbm_milli / 2, -32768, 32767);
+	scaled = (p - 1000000ULL) * 16ULL;
+	idx = div_u64(scaled, 1000000U);
+	rem = (u32)(scaled - (u64)idx * 1000000ULL);
+	frac_mdb = log10_lut[idx] +
+		   (s32)div_u64((u64)(log10_lut[idx + 1] - log10_lut[idx]) * rem,
+				1000000U);
+
+	return (s32)div_s64((s64)shifts * 30103LL, 10) + frac_mdb;
+}
+
+/* Convert optical power in nW to OMCI 0.002 dBm (2s complement s16). */
+s16 omci_nw_to_dbm_2e3(u32 power_nw)
+{
+	if (!power_nw)
+		return -32768; /* -inf / no signal */
+
+	return clamp_t(s32, omci_nw_to_millidbm(power_nw) / 2, -32768, 32767);
+}
+
+/* Convert optical power in nW to OMCI 0.002 dBuW (2s complement s16).
+ * 0 dBm = 1 mW = 1000 uW = +30.000 dBuW.
+ */
+s16 omci_nw_to_dbuw_2e3(u32 power_nw)
+{
+	if (!power_nw)
+		return -32768; /* -inf / no signal */
+
+	return clamp_t(s32, (omci_nw_to_millidbm(power_nw) + 30000) / 2,
+		       -32768, 32767);
 }
 
 struct omci_me_obj *omci_mib_find(struct xpon_omci_ctx *ctx,
@@ -139,8 +163,8 @@ static void omci_mib_refresh_dynamic(struct xpon_omci_ctx *ctx,
 		__be16 rx_dbm, tx_dbm;
 
 		if (!xpon_optical_get_telemetry(xpon, &t)) {
-			rx_dbm = cpu_to_be16((u16)nw_to_omci_dbm_2e3(t.rx_power_nw));
-			tx_dbm = cpu_to_be16((u16)nw_to_omci_dbm_2e3(t.tx_power_nw));
+			rx_dbm = cpu_to_be16((u16)omci_nw_to_dbm_2e3(t.rx_power_nw));
+			tx_dbm = cpu_to_be16((u16)omci_nw_to_dbm_2e3(t.tx_power_nw));
 			omci_mib_write_attr(obj, 9, &rx_dbm, 2);   /* attr 10 */
 			omci_mib_write_attr(obj, 13, &tx_dbm, 2);  /* attr 14 */
 		}
