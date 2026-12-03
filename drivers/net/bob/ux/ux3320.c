@@ -11,6 +11,7 @@
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/i2c.h>
+#include <linux/workqueue.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -48,8 +49,10 @@
 struct ux3320 {
 	struct i2c_client *client;
 	struct bob_device *bob;
+	struct delayed_work calib_work;
 	/* Also protects the bank selector shared by all register accesses. */
 	struct mutex lock;
+	unsigned int calib_retries;
 	bool calibrated;
 	bool mode_set;
 	bool tx_requested;
@@ -301,47 +304,34 @@ static int ux3320_load_calibration(struct ux3320 *priv, bool quiet)
 	return ret;
 }
 
-static void ux3320_fw_cb(const struct firmware *fw, void *context)
+static void ux3320_calib_work(struct work_struct *work)
 {
-	struct ux3320 *priv = context;
+	struct ux3320 *priv = container_of(work, struct ux3320, calib_work.work);
 	struct device *dev = &priv->client->dev;
 	bool notify = false;
 	int ret;
 
-	if (!fw) {
-		dev_warn(dev, "no calibrated register image; TX remains disabled\n");
+	mutex_lock(&priv->lock);
+	if (priv->stopping || priv->calibrated) {
+		mutex_unlock(&priv->lock);
 		return;
 	}
-
-	mutex_lock(&priv->lock);
-	if (!priv->stopping && !priv->calibrated) {
-		ret = ux3320_apply_image(priv, fw->data, fw->size);
-		if (!ret) {
-			priv->calibrated = true;
-			notify = true;
-			dev_info(dev, "calibrated register image loaded\n");
-		} else {
-			dev_err(dev, "failed to apply calibrated register image: %d\n", ret);
-		}
+	ret = ux3320_load_calibration(priv, true);
+	if (!ret && priv->calibrated) {
+		notify = true;
+		dev_info(dev, "calibrated register image loaded\n");
+	} else if (!ret && !priv->calibrated) {
+		if (++priv->calib_retries < 30)
+			schedule_delayed_work(&priv->calib_work,
+					      msecs_to_jiffies(1000));
+		else
+			dev_warn(dev, "no calibrated register image; TX remains disabled\n");
+	} else {
+		dev_err(dev, "failed to apply calibrated register image: %d\n", ret);
 	}
 	mutex_unlock(&priv->lock);
 	if (notify && priv->bob)
 		bob_notify_ready(priv->bob);
-	release_firmware(fw);
-}
-
-static int ux3320_request_calibration_nowait(struct ux3320 *priv)
-{
-	struct device *dev = &priv->client->dev;
-	const char *name = UX3320_FW_NAME;
-	int ret;
-
-	ret = device_property_read_string(dev, "firmware-name", &name);
-	if (ret && ret != -EINVAL)
-		return ret;
-
-	return request_firmware_nowait(THIS_MODULE, true, name, dev,
-				       GFP_KERNEL, priv, ux3320_fw_cb);
 }
 
 static int ux3320_set_mode(struct bob_device *bob, const struct bob_mode *mode)
@@ -524,6 +514,7 @@ static void ux3320_quiesce(void *data)
 	priv->tx_requested = false;
 	ret = ux3320_tx_gate(priv, true);
 	mutex_unlock(&priv->lock);
+	cancel_delayed_work_sync(&priv->calib_work);
 	if (ret)
 		dev_warn(&priv->client->dev, "failed to disable TX: %d\n", ret);
 }
@@ -542,6 +533,7 @@ static int ux3320_probe(struct i2c_client *client)
 		return -ENOMEM;
 	priv->client = client;
 	mutex_init(&priv->lock);
+	INIT_DELAYED_WORK(&priv->calib_work, ux3320_calib_work);
 	i2c_set_clientdata(client, priv);
 	ret = ux3320_tx_gate(priv, true);
 	if (ret)
@@ -561,7 +553,7 @@ static int ux3320_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 	dev_dbg(dev, "bank 3 chip ID: %8phN\n", id);
-	ret = ux3320_load_calibration(priv, false);
+	ret = ux3320_load_calibration(priv, true);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to load calibrated register image\n");
 	priv->bob = devm_bob_register(dev, &ux3320_desc, &ux3320_ops, priv);
@@ -571,7 +563,8 @@ static int ux3320_probe(struct i2c_client *client)
 		bob_notify_ready(priv->bob);
 		return 0;
 	}
-	return ux3320_request_calibration_nowait(priv);
+	schedule_delayed_work(&priv->calib_work, msecs_to_jiffies(1000));
+	return 0;
 }
 
 static void ux3320_shutdown(struct i2c_client *client)
