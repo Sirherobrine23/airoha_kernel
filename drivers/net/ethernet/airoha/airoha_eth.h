@@ -1256,6 +1256,7 @@ struct airoha_gdm_dev {
 	struct xpon_netdev_link *xpon_netlink;
 	void (*xpon_mac_irq)(void *priv);
 	void *xpon_mac_irq_priv;
+	enum xpon_mode xpon_mac_irq_mode;
 	const struct airoha_xpon_link_ops *xpon_ops;
 	void *xpon_priv;
 	enum xpon_mode xpon_mode;

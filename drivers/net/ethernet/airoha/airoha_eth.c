@@ -5773,6 +5773,8 @@ void econet_xpon_irq(struct airoha_eth *eth, u8 qdma_id,
 		return;
 
 	mac_irq = READ_ONCE(port->xpon_mac_irq);
+	/* Order handler read before private context read. */
+	smp_rmb();
 	priv = READ_ONCE(port->xpon_mac_irq_priv);
 	if (mac_irq)
 		mac_irq(priv);
@@ -5782,12 +5784,52 @@ int airoha_eth_register_xpon_mac_irq(struct net_device *netdev,
 				     void (*fn)(void *priv), void *priv)
 {
 	struct airoha_gdm_dev *dev = airoha_gdm_from_netdev(netdev);
+	struct airoha_qdma *qdma;
+	enum xpon_mode prev_mode, mode;
+	int ret = 0;
 
 	if (!dev)
 		return -EINVAL;
+
+	mutex_lock(&dev->xpon_lock);
+	qdma = rcu_access_pointer(dev->qdma);
+	prev_mode = dev->xpon_mac_irq_mode;
+
+	if (!fn) {
+		if (prev_mode != XPON_MODE_NONE && qdma) {
+			airoha_qdma_mips_set_xpon_irq(qdma, prev_mode, false);
+			dev->xpon_mac_irq_mode = XPON_MODE_NONE;
+		}
+		WRITE_ONCE(dev->xpon_mac_irq, NULL);
+		WRITE_ONCE(dev->xpon_mac_irq_priv, NULL);
+		goto out;
+	}
+
+	mode = READ_ONCE(dev->xpon_mode);
+	if (prev_mode != XPON_MODE_NONE && prev_mode != mode && qdma) {
+		airoha_qdma_mips_set_xpon_irq(qdma, prev_mode, false);
+		dev->xpon_mac_irq_mode = XPON_MODE_NONE;
+	}
+
 	WRITE_ONCE(dev->xpon_mac_irq_priv, priv);
+	/* Publish private context before exposing the callback to hard IRQ. */
+	smp_wmb();
 	WRITE_ONCE(dev->xpon_mac_irq, fn);
-	return 0;
+
+	if (qdma && airoha_has_legacy_qdma(dev->eth) &&
+	    airoha_is(dev->eth, econet_en751221, econet_en751627, econet_en7528)) {
+		ret = airoha_qdma_mips_set_xpon_irq(qdma, mode, true);
+		if (ret) {
+			WRITE_ONCE(dev->xpon_mac_irq, NULL);
+			WRITE_ONCE(dev->xpon_mac_irq_priv, NULL);
+			goto out;
+		}
+		dev->xpon_mac_irq_mode = mode;
+	}
+
+out:
+	mutex_unlock(&dev->xpon_lock);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(airoha_eth_register_xpon_mac_irq);
 

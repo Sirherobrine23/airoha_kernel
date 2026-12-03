@@ -1774,9 +1774,6 @@ static int airoha_mac_start(struct xpon_device *xpon)
 	memcpy(p->hw_sn, id.serial_number, XPON_SN_LEN);
 	memcpy(p->hw_reg_id, id.reg_id, XPON_REG_ID_LEN);
 
-	if (p->data->mac_irq_via_eth && ndev)
-		airoha_eth_register_xpon_mac_irq(ndev, airoha_xpon_qdma_mac_irq, p);
-
 	if (p->mode.tech == XPON_TECH_GPON)
 		ret = gpon_hw_prepare(p);
 	else if (is_xgs_mode(&p->mode))
@@ -1786,8 +1783,23 @@ static int airoha_mac_start(struct xpon_device *xpon)
 	else
 		ret = -EOPNOTSUPP;
 
-	if (!ret)
+	if (!ret) {
 		WRITE_ONCE(p->started, true);
+		if (p->data->mac_irq_via_eth && ndev) {
+			ret = airoha_eth_register_xpon_mac_irq(ndev,
+							       airoha_xpon_qdma_mac_irq,
+							       p);
+			if (ret) {
+				WRITE_ONCE(p->started, false);
+				if (p->mode.tech == XPON_TECH_GPON)
+					gpon_hw_stop(p);
+				else if (is_xgs_mode(&p->mode))
+					xgs_quiesce(p);
+				else if (xpon_tech_is_ieee(p->mode.tech))
+					epon_hw_stop(p);
+			}
+		}
+	}
 	mutex_unlock(&p->lock);
 	return ret;
 }
