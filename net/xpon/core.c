@@ -831,7 +831,7 @@ void xpon_sync_netdev_state(struct xpon_device *xpon)
 	spin_unlock_irqrestore(&xpon->state_lock, flags);
 
 	if (carrier != prev_carrier)
-		dev_info(xpon->parent,
+		dev_dbg(xpon->parent,
 			 "xpon%u: link %s (reg=%s omci=%u rules=%u)\n",
 			 xpon->id, carrier ? "up" : "down",
 			 xpon_registration_name(st.registration),

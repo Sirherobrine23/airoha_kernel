@@ -1967,7 +1967,7 @@ static int airoha_mac_set_port_crypto(struct xpon_device *xpon,
 				      cfg->port_id < GPON_MAX_GEM_ID &&
 				      test_bit(cfg->port_id, p->encrypted_gems));
 		if (!ret)
-			dev_info(p->dev, "GPON GEM crypto: port=%u enc=%u\n",
+			dev_info(p->dev, "GPON GEM crypto: port=%u encrypted=%u\n",
 				 cfg->port_id,
 				 cfg->port_id < GPON_MAX_GEM_ID &&
 				 test_bit(cfg->port_id, p->encrypted_gems));

@@ -73,7 +73,7 @@ static void omci_note_fake_response(struct xpon_omci_ctx *ctx, u8 mt,
 		omci_find_class_profile(ctx->profile_effective, class_id);
 
 	ctx->fake_responses++;
-	dev_warn_ratelimited(ctx->xpon->parent,
+	dev_dbg_ratelimited(ctx->xpon->parent,
 			     "xpon%u: OMCI fake OK: mt=%u class=%u(%s) inst=0x%04x orig_rc=%u (profile=%s fake=%u perm=%u)\n",
 			     ctx->xpon->id, mt, class_id,
 			     desc ? desc->name : "unknown", entity_id, orig_rc,
