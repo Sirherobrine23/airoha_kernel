@@ -654,6 +654,9 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 	}
 
 	case GPON_PLOAM_DOWN_DEACTIVATE_ONU_ID:
+		dev_info(xpon->parent,
+			 "xpon%u: GPON Deactivate_ONU-ID (msg_onu=%u my_onu=%u state=O%u)\n",
+			 xpon->id, msg->onu_id, p->onu_id, p->state);
 		if (p->state == GPON_O4_RANGING ||
 		    p->state == GPON_O5_OPERATION ||
 		    p->state == GPON_O6_POPUP)
@@ -667,11 +670,17 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 
 		if (mode == GPON_PLOAM_DISABLE_DENIED_ALL ||
 		    (mode == GPON_PLOAM_DISABLE_DENIED && sn_match)) {
+			dev_warn(xpon->parent,
+				 "xpon%u: GPON Disable_SN denied (mode=0x%02x match=%u)\n",
+				 xpon->id, mode, sn_match);
 			ploam_gpon_deactivate_locked(xpon,
 						     GPON_O7_EMERGENCY_STOP);
 		} else if (p->state == GPON_O7_EMERGENCY_STOP &&
 			   (mode == GPON_PLOAM_DISABLE_PARTICIPATE_ALL ||
 			    (mode == GPON_PLOAM_DISABLE_PARTICIPATE && sn_match))) {
+			dev_info(xpon->parent,
+				 "xpon%u: GPON Disable_SN participate (mode=0x%02x)\n",
+				 xpon->id, mode);
 			ploam_gpon_set_state_locked(xpon, GPON_O2_STANDBY);
 		}
 		break;
@@ -679,9 +688,20 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 
 	case GPON_PLOAM_DOWN_REQUEST_PASSWORD: {
 		struct gpon_ploam_msg rsp = {};
+		bool has_pw = false;
+		int i;
 
 		if (msg->onu_id != p->onu_id || p->state != GPON_O5_OPERATION)
 			break;
+		for (i = 0; i < XPON_PASSWORD_LEN; i++) {
+			if (id.password[i]) {
+				has_pw = true;
+				break;
+			}
+		}
+		dev_info(xpon->parent,
+			 "xpon%u: GPON Request_Password (onu=%u password=%s)\n",
+			 xpon->id, p->onu_id, has_pw ? "set" : "empty");
 		if (hops && hops->gpon_send_upstream) {
 			rsp.onu_id = p->onu_id;
 			rsp.msg_id = GPON_PLOAM_UP_PASSWORD;
@@ -725,12 +745,17 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 
 		if (msg->onu_id != p->onu_id || p->state != GPON_O5_OPERATION)
 			break;
+		dev_info(xpon->parent,
+			 "xpon%u: GPON Assign_Alloc-ID=%u type=0x%02x (onu=%u)\n",
+			 xpon->id, alloc_id, type, onu_id);
 		mutex_unlock(&p->lock);
 		if (alloc_id != onu_id) {
-			if (type == 1)
+			if (type == 1) {
 				xpon_tcont_set(xpon, alloc_id, 0, 0, true);
-			else if (type == 0xff)
+				xpon_omci_reconcile(xpon);
+			} else if (type == 0xff) {
 				xpon_tcont_set(xpon, alloc_id, 0, 0, false);
+			}
 		}
 		mutex_lock(&p->lock);
 		ploam_gpon_send_ack_locked(xpon, msg);

@@ -1107,37 +1107,14 @@ void omci_mib_init_baseline(struct xpon_omci_ctx *ctx)
 		}
 	}
 
-	/* Dynamic ONU type: HGU exposes VEIP (ME 329), SFU exposes PPTP Eth UNIs */
-	if (onu_type == XPON_ONU_TYPE_HGU) {
-		/* Cardholder + Circuit Pack for VEIP (type 48) */
-		obj = omci_mib_create_obj(ctx, OMCI_ME_CARDHOLDER, 0x010a);
-		if (obj) {
-			u8v = 48;
-			omci_mib_write_attr(obj, 0, &u8v, 1);
-			omci_mib_write_attr(obj, 1, &u8v, 1);
-			u8v = 1;
-			omci_mib_write_attr(obj, 2, &u8v, 1);
-		}
-		obj = omci_mib_create_obj(ctx, OMCI_ME_CIRCUIT_PACK, 0x010a);
-		if (obj) {
-			u8v = 48;
-			omci_mib_write_attr(obj, 0, &u8v, 1);
-			u8v = 1;
-			omci_mib_write_attr(obj, 1, &u8v, 1);
-		}
-		obj = omci_mib_create_obj(ctx, OMCI_ME_VEIP, 0x0a01);
-		if (obj) {
-			u8v = 0;
-			omci_mib_write_attr(obj, 0, &u8v, 1); /* unlocked */
-			omci_mib_write_attr(obj, 1, &u8v, 1); /* enabled */
-		}
-		obj = omci_mib_create_obj(ctx, OMCI_ME_UNI_G, 0x0a01);
-		if (obj) {
-			u8v = 0;
-			omci_mib_write_attr(obj, 1, &u8v, 1); /* unlocked */
-			omci_mib_write_attr(obj, 2, &u8v, 1); /* OMCI only */
-		}
-	} else {
+	/*
+	 * Always expose physical GbE UNIs on slot 1 (0x0101..0x010N): both SFU
+	 * and real HGU ONTs (e.g. MitraStar / TP-Link / Huawei / Nokia) carry
+	 * Cardholder 0x0101 + CircuitPack 0x0101 + PPTP-Eth-UNI 0x0101..N, and
+	 * ISP OLTs (e.g. Vivo) SET CircuitPack/PPTP-Eth-UNI 0x0101 even on HGU
+	 * profiles.  HGU additionally exposes VEIP on slot 10 (0x010a / 0x0a01).
+	 */
+	{
 		unsigned int cnt = unis ? unis : 1;
 
 		/* Cardholder + Circuit Pack for GbE UNIs (type 47) */
@@ -1176,6 +1153,37 @@ void omci_mib_init_baseline(struct xpon_omci_ctx *ctx)
 				omci_mib_write_attr(obj, 1, &u8v, 1); /* unlocked */
 				omci_mib_write_attr(obj, 2, &u8v, 1); /* OMCI only */
 			}
+		}
+	}
+
+	if (onu_type == XPON_ONU_TYPE_HGU) {
+		/* Cardholder + Circuit Pack for VEIP (type 48) */
+		obj = omci_mib_create_obj(ctx, OMCI_ME_CARDHOLDER, 0x010a);
+		if (obj) {
+			u8v = 48;
+			omci_mib_write_attr(obj, 0, &u8v, 1);
+			omci_mib_write_attr(obj, 1, &u8v, 1);
+			u8v = 1;
+			omci_mib_write_attr(obj, 2, &u8v, 1);
+		}
+		obj = omci_mib_create_obj(ctx, OMCI_ME_CIRCUIT_PACK, 0x010a);
+		if (obj) {
+			u8v = 48;
+			omci_mib_write_attr(obj, 0, &u8v, 1);
+			u8v = 1;
+			omci_mib_write_attr(obj, 1, &u8v, 1);
+		}
+		obj = omci_mib_create_obj(ctx, OMCI_ME_VEIP, 0x0a01);
+		if (obj) {
+			u8v = 0;
+			omci_mib_write_attr(obj, 0, &u8v, 1); /* unlocked */
+			omci_mib_write_attr(obj, 1, &u8v, 1); /* enabled */
+		}
+		obj = omci_mib_create_obj(ctx, OMCI_ME_UNI_G, 0x0a01);
+		if (obj) {
+			u8v = 0;
+			omci_mib_write_attr(obj, 1, &u8v, 1); /* unlocked */
+			omci_mib_write_attr(obj, 2, &u8v, 1); /* OMCI only */
 		}
 	}
 
@@ -1283,14 +1291,10 @@ static void omci_mib_seed_nokia(struct xpon_omci_ctx *ctx, u8 profile)
 	struct xpon_device *xpon = ctx->xpon;
 	struct xpon_identity id;
 	struct omci_me_obj *obj;
-	u8 onu_type, u8v, i;
-	__be16 u16v;
+	u8 u8v, i;
 	u8 sn_buf[12] = {};
 
 	xpon_device_get_identity(xpon, &id);
-	mutex_lock(&xpon->cfg_lock);
-	onu_type = xpon->cfg.onu_type;
-	mutex_unlock(&xpon->cfg_lock);
 
 	obj = omci_mib_seed_profile_obj(ctx, profile,
 					OMCI_ME_NOKIA_OPTICAL_SUP, 0x8001);
@@ -1315,105 +1319,6 @@ static void omci_mib_seed_nokia(struct xpon_omci_ctx *ctx, u8 profile)
 		omci_mib_seed_profile_obj(ctx, profile,
 					  OMCI_ME_NOKIA_UNI_SUPP_V2,
 					  0x0101 + i);
-
-	/*
-	 * Nokia GPON HGU/VEIP mode: pre-seed T-CONT 0x8000/0x8001, GEM
-	 * CTP/IWTP 256/257, 802.1p mappers 1/2 and MAC bridge 1 -> VEIP.
-	 */
-	if (onu_type == XPON_ONU_TYPE_HGU) {
-		static const u16 seed_tcont[2] = { 0x8000, 0x8001 };
-		static const u16 seed_alloc[2] = { 256, 257 };
-		static const u16 seed_mapper[2] = { 1, 2 };
-
-		for (i = 0; i < 2; i++) {
-			obj = omci_mib_seed_profile_obj(ctx, profile,
-							OMCI_ME_TCONT,
-							seed_tcont[i]);
-			if (obj) {
-				u16v = cpu_to_be16(seed_alloc[i]);
-				omci_mib_write_attr(obj, 0, &u16v, 2);
-			}
-
-			obj = omci_mib_seed_profile_obj(ctx, profile,
-							OMCI_ME_GEM_PORT_CTP,
-							seed_alloc[i]);
-			if (obj) {
-				u16v = cpu_to_be16(seed_alloc[i]);
-				omci_mib_write_attr(obj, 0, &u16v, 2);
-				u16v = cpu_to_be16(seed_tcont[i]);
-				omci_mib_write_attr(obj, 1, &u16v, 2);
-				u8v = XPON_UAPI_GEM_DIR_BIDIR;
-				omci_mib_write_attr(obj, 2, &u8v, 1);
-				u16v = cpu_to_be16(seed_tcont[i]);
-				omci_mib_write_attr(obj, 3, &u16v, 2);
-			}
-
-			obj = omci_mib_seed_profile_obj(ctx, profile,
-							OMCI_ME_GEM_IWTP,
-							seed_alloc[i]);
-			if (obj) {
-				u16v = cpu_to_be16(seed_alloc[i]);
-				omci_mib_write_attr(obj, 0, &u16v, 2);
-				u8v = 5; /* 802.1p mapper */
-				omci_mib_write_attr(obj, 1, &u8v, 1);
-				u16v = cpu_to_be16(seed_mapper[i]);
-				omci_mib_write_attr(obj, 2, &u16v, 2);
-				u16v = cpu_to_be16(0x0a01);
-				omci_mib_write_attr(obj, 3, &u16v, 2);
-			}
-
-			obj = omci_mib_seed_profile_obj(ctx, profile,
-							OMCI_ME_IEEE_8021P_MAPPER,
-							seed_mapper[i]);
-			if (obj) {
-				u8 pbit;
-
-				u16v = cpu_to_be16(0xffff);
-				omci_mib_write_attr(obj, 0, &u16v, 2);
-				u16v = cpu_to_be16(seed_alloc[i]);
-				for (pbit = 0; pbit < 8; pbit++)
-					omci_mib_write_attr(obj, 1 + pbit,
-							    &u16v, 2);
-			}
-		}
-
-		obj = omci_mib_seed_profile_obj(ctx, profile,
-						OMCI_ME_MAC_BRIDGE_SVC, 1);
-		if (obj) {
-			u8v = 1;
-			omci_mib_write_attr(obj, 0, &u8v, 1);
-			omci_mib_write_attr(obj, 1, &u8v, 1);
-			omci_mib_write_attr(obj, 2, &u8v, 1);
-		}
-
-		/* Bridge port 1 -> VEIP (TP type 11, 0x0a01) */
-		obj = omci_mib_seed_profile_obj(ctx, profile,
-						OMCI_ME_MAC_BRIDGE_PORT, 1);
-		if (obj) {
-			u16v = cpu_to_be16(1);
-			omci_mib_write_attr(obj, 0, &u16v, 2);
-			u8v = 1;
-			omci_mib_write_attr(obj, 1, &u8v, 1);
-			u8v = 11;
-			omci_mib_write_attr(obj, 2, &u8v, 1);
-			u16v = cpu_to_be16(0x0a01);
-			omci_mib_write_attr(obj, 3, &u16v, 2);
-		}
-
-		/* Bridge port 2 -> 802.1p mapper 2 (HSI) */
-		obj = omci_mib_seed_profile_obj(ctx, profile,
-						OMCI_ME_MAC_BRIDGE_PORT, 2);
-		if (obj) {
-			u16v = cpu_to_be16(1);
-			omci_mib_write_attr(obj, 0, &u16v, 2);
-			u8v = 2;
-			omci_mib_write_attr(obj, 1, &u8v, 1);
-			u8v = 3;
-			omci_mib_write_attr(obj, 2, &u8v, 1);
-			u16v = cpu_to_be16(2);
-			omci_mib_write_attr(obj, 3, &u16v, 2);
-		}
-	}
 }
 
 void omci_mib_reconcile_profile(struct xpon_omci_ctx *ctx, u8 old_profile,
@@ -1638,6 +1543,18 @@ int xpon_omci_mib_del(struct xpon_device *xpon, u16 class_id, u16 entity_id)
 	if (!ret)
 		xpon_queue_event(xpon, XPON_EVENT_OMCI);
 	return ret;
+}
+
+void omci_mib_replay_provisioning(struct xpon_omci_ctx *ctx)
+{
+	struct omci_me_obj *obj;
+	unsigned long idx;
+
+	xa_for_each(&ctx->mib, idx, obj) {
+		if (obj->class_id == OMCI_ME_GEM_PORT_CTP)
+			omci_mib_apply_provisioning(ctx, obj, false);
+	}
+	omci_mib_reconcile_services(ctx);
 }
 
 void xpon_omci_mib_reset(struct xpon_device *xpon)

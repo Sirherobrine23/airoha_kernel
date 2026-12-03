@@ -44,15 +44,23 @@ int xpon_rule_apply(struct xpon_device *xpon, const struct xpon_rule *in)
 	    in->dir > XPON_UAPI_RULE_BIDIR)
 		return -EINVAL;
 
-	/* Ensure the referenced T-CONT Alloc-ID has an allocated HW slot. */
+	/*
+	 * Only manual/non-OMCI rules may auto-allocate a T-CONT slot; OMCI
+	 * rules must bind to a T-CONT already assigned by the OLT (PLOAM
+	 * Assign_Alloc-ID or OMCI SET on ME 262) so we never program an
+	 * unassigned Alloc-ID into the GPON MAC on a shared PON port.
+	 */
 	if (in->tcont_alloc_id && in->tcont_alloc_id != 0xffff) {
-		bool need_tcont;
+		bool have_tcont;
 
 		mutex_lock(&xpon->prov_lock);
-		need_tcont = !xa_load(&xpon->tconts, in->tcont_alloc_id);
+		have_tcont = !!xa_load(&xpon->tconts, in->tcont_alloc_id);
 		mutex_unlock(&xpon->prov_lock);
-		if (need_tcont)
+		if (!have_tcont) {
+			if (in->origin == XPON_UAPI_RULE_OMCI)
+				return -ENOENT;
 			xpon_tcont_set(xpon, in->tcont_alloc_id, 0, 0, true);
+		}
 	}
 
 	mutex_lock(&xpon->prov_lock);

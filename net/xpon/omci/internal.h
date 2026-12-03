@@ -130,5 +130,6 @@ int omci_mib_delete_obj(struct xpon_omci_ctx *ctx, u16 class_id, u16 entity_id);
 u16 omci_mib_prepare_upload(struct xpon_omci_ctx *ctx);
 void omci_mib_apply_provisioning(struct xpon_omci_ctx *ctx,
 				 struct omci_me_obj *obj, bool removed);
+void omci_mib_replay_provisioning(struct xpon_omci_ctx *ctx);
 
 #endif /* _NET_XPON_OMCI_INTERNAL_H */

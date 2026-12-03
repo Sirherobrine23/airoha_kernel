@@ -73,7 +73,7 @@ static void omci_note_fake_response(struct xpon_omci_ctx *ctx, u8 mt,
 		omci_find_class_profile(ctx->profile_effective, class_id);
 
 	ctx->fake_responses++;
-	dev_dbg_ratelimited(ctx->xpon->parent,
+	dev_info_ratelimited(ctx->xpon->parent,
 			     "xpon%u: OMCI fake OK: mt=%u class=%u(%s) inst=0x%04x orig_rc=%u (profile=%s fake=%u perm=%u)\n",
 			     ctx->xpon->id, mt, class_id,
 			     desc ? desc->name : "unknown", entity_id, orig_rc,
@@ -367,6 +367,19 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 		put_unaligned_be16(out_mask, rc_out + 1);
 		if (extended)
 			rsp_len = XPON_OMCI_EXT_HDR_LEN + 3 + out_len;
+		/*
+		 * On reconnect to the same OLT (e.g. Nokia/ALCL), the OLT
+		 * queries ME 2 (ONU-Data) mib_sync and skips MIB reset/CREATE
+		 * if it still matches.  Re-apply cached GEM/VLAN rules to
+		 * hardware and restore operational state here (after PLOAM
+		 * Assign_Alloc-ID/Encrypted_Port-ID have already run).
+		 */
+		if (class_id == OMCI_ME_ONU_DATA && ctx->mib_sync &&
+		    !ctx->operational) {
+			omci_mib_replay_provisioning(ctx);
+			ctx->operational = true;
+			became_op = true;
+		}
 		break;
 	}
 
@@ -384,6 +397,9 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 		break;
 
 	case OMCI_MT_REBOOT:
+		dev_warn(xpon->parent,
+			 "xpon%u: OMCI Reboot requested (class=%u inst=0x%04x)\n",
+			 xpon->id, class_id, entity_id);
 		*rc_out = OMCI_RC_OK;
 		break;
 
@@ -400,6 +416,18 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 			*rc_out = OMCI_RC_NOT_SUPPORTED;
 		}
 		break;
+	}
+
+	if (mt != OMCI_MT_MIB_UPLOAD && mt != OMCI_MT_MIB_UPLOAD_NEXT &&
+	    mt != OMCI_MT_GET_ALL_ALARMS && *rc_out != OMCI_RC_OK) {
+		const struct omci_me_class_desc *err_desc =
+			omci_find_class_profile(ctx->profile_effective, class_id);
+
+		dev_warn_ratelimited(xpon->parent,
+				     "xpon%u: OMCI error rsp: mt=%u class=%u(%s) inst=0x%04x rc=%u\n",
+				     xpon->id, mt, class_id,
+				     err_desc ? err_desc->name : "unknown",
+				     entity_id, *rc_out);
 	}
 
 	if (extended) {
@@ -520,6 +548,19 @@ void xpon_omci_config_changed(struct xpon_device *xpon)
 	omci_mib_sync_ctc_extension(ctx);
 	mutex_unlock(&ctx->lock);
 	xpon_queue_event(xpon, XPON_EVENT_OMCI);
+}
+
+void xpon_omci_reconcile(struct xpon_device *xpon)
+{
+	struct xpon_omci_ctx *ctx = xpon->omci;
+
+	if (!ctx)
+		return;
+
+	mutex_lock(&ctx->lock);
+	if (ctx->channel_up && ctx->mib_sync)
+		omci_mib_replay_provisioning(ctx);
+	mutex_unlock(&ctx->lock);
 }
 
 void xpon_omci_get_status(struct xpon_device *xpon, struct xpon_omci_status *st)
