@@ -378,10 +378,9 @@ static int airoha_xpon_set_datapath(struct net_device *netdev,
 		hwf = EN7523_CDM2_EPON_HWF_CHN_MASK;
 		break;
 	case AIROHA_XPON_FE_IEEE_10G:
-		/* xpon_10g/epon_compile_option_wrapper.c: enable_gdma2(). */
-		tx = GENMASK(7, 0);
-		rx = GENMASK(7, 0);
-		hwf = GENMASK(7, 0);
+		/* MPCP uses the MAC directly. Its registration callback opens
+		 * TX, RX and HWF only for the assigned LLID channels.
+		 */
 		break;
 	}
 
@@ -410,7 +409,7 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 {
 	struct airoha_gdm_dev *dev;
 	enum airoha_xpon_fe_mode fe_mode;
-	bool gpon_1g, gpon_10g, setup_dba;
+	bool gpon_1g, gpon_10g, ieee_10g, setup_dba;
 	u32 mask;
 	int ret;
 
@@ -426,7 +425,8 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 
 	gpon_1g = fe_mode == AIROHA_XPON_FE_ITU_1G;
 	gpon_10g = fe_mode == AIROHA_XPON_FE_ITU_10G;
-	if (!gpon_1g && !gpon_10g)
+	ieee_10g = fe_mode == AIROHA_XPON_FE_IEEE_10G;
+	if (!gpon_1g && !gpon_10g && !ieee_10g)
 		return -EOPNOTSUPP;
 
 	setup_dba = gpon_1g && !dev->eth->soc->legacy_qdma &&
@@ -441,20 +441,23 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 	/* xpon_10g/gpon_wan.c opens/closes all eight WAN QDMA TX queues
 	 * for the T-CONT; its CDM2 HWF call is commented out in the SDK.
 	 */
-	if (gpon_10g && enable) {
+	if ((gpon_10g || ieee_10g) && enable) {
 		ret = airoha_xpon_qdma_channel_close(dev, channel, false);
 		if (ret)
 			return ret;
 	}
 
 	mask = BIT(channel);
+	if (ieee_10g)
+		airoha_fe_rmw(dev->eth, REG_GDM_RXCHN_EN(AIROHA_GDM2_IDX),
+			      mask, enable ? mask : 0);
 	airoha_fe_rmw(dev->eth, REG_GDM_TXCHN_EN(AIROHA_GDM2_IDX),
 		      mask, enable ? mask : 0);
-	if (gpon_1g)
+	if (gpon_1g || ieee_10g)
 		airoha_fe_rmw(dev->eth, REG_CDM_HWF_CHN_EN(2),
 			      mask, enable ? mask : 0);
 
-	if (gpon_10g && !enable) {
+	if ((gpon_10g || ieee_10g) && !enable) {
 		ret = airoha_xpon_qdma_channel_close(dev, channel, true);
 		if (ret)
 			return ret;
@@ -475,8 +478,8 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 		}
 	}
 
-	netdev_dbg(netdev, "%s T-CONT channel %u %s\n",
-		   gpon_10g ? "10G" : "1G", channel,
+	netdev_dbg(netdev, "%s channel %u %s\n",
+		   ieee_10g ? "LLID" : "T-CONT", channel,
 		   enable ? "enabled" : "disabled");
 	return 0;
 }
@@ -1899,8 +1902,8 @@ static const struct airoha_eth_xpon_ops *airoha_eth_get_xpon_ops(struct net_devi
 		return &econet_xpon_ops;
 	case econet_en751627:
 	case econet_en7528:
-	case econet_en7580:
 		return &en7528_xpon_ops;
+	case econet_en7580:
 	case airoha_en7523:
 	case airoha_en7581:
 	case airoha_an7583:

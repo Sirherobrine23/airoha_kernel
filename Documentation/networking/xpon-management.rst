@@ -11,10 +11,10 @@ identities and optional Ethernet endpoints. Hardware providers translate
 protocol identifiers into their own channels and queues. This interface
 is experimental and does not modify DSA or require an Ethernet switch.
 
-The Airoha v1 backend selects GPON or EPON with ``airoha,pon-mode`` at
-probe. It advertises only the selected mode: runtime engine switching is
-not implemented. This backend covers the existing 1G MAC implementation;
-it does not add an EN7580/EN7581 10G MAC implementation or XGS-PON support.
+The Airoha backend shares the management interface across its 1G and 10G
+MAC generations. Available operating modes depend on the MAC, PHY and
+optical frontend. See :doc:`device_drivers/ethernet/airoha/epon` for the
+EPON/XEPON hardware profiles and validation limits.
 
 Existing HGU aggregate forwarding is retained unless an endpoint is
 explicitly created. SFU GEM services create Ethernet endpoints through a

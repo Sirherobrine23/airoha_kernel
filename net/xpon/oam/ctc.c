@@ -3,6 +3,7 @@
 
 #include <linux/etherdevice.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/random.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
@@ -112,23 +113,28 @@ static void ctc_handle_churning(struct xpon_oam_ctx *ctx, u16 link_id,
 {
 	struct xpon_device *xpon = ctx->xpon;
 	struct oam_link_ctx *lc = &ctx->links[link_id - 1];
-	u8 rsp[9] = { 0x11, 0x11, 0x11, CTC_CHURNING, 1 };
+	struct xpon_link_mode mode;
+	u8 rsp[15] = { 0x11, 0x11, 0x11, CTC_CHURNING, 1 };
+	size_t key_len;
 	u32 generation;
 	int ret;
 
 	if (len < 2 || data[0] || data[1] > 1 || !xpon->ops->set_llid_key)
 		return;
+	xpon_device_get_mode(xpon, &mode);
+	key_len = mode.tech == XPON_TECH_XEPON ? 9 : 3;
 	rsp[5] = data[1] ^ 1;
 	mutex_lock(&ctx->lock);
 	generation = lc->generation;
-	if (lc->churn_valid && lc->churn_index == rsp[5])
-		memcpy(&rsp[6], lc->churn_key, 3);
+	if (lc->churn_valid && lc->churn_index == rsp[5] &&
+	    lc->churn_key_len == key_len)
+		memcpy(&rsp[6], lc->churn_key, key_len);
 	else
-		get_random_bytes(&rsp[6], 3);
+		get_random_bytes(&rsp[6], key_len);
 	mutex_unlock(&ctx->lock);
 
 	/* Program the inactive key before exposing it to the OLT. */
-	ret = xpon->ops->set_llid_key(xpon, link_id, rsp[5], &rsp[6], 3);
+	ret = xpon->ops->set_llid_key(xpon, link_id, rsp[5], &rsp[6], key_len);
 	if (ret)
 		goto out;
 	mutex_lock(&ctx->lock);
@@ -136,11 +142,12 @@ static void ctc_handle_churning(struct xpon_oam_ctx *ctx, u16 link_id,
 		mutex_unlock(&ctx->lock);
 		goto out;
 	}
-	memcpy(lc->churn_key, &rsp[6], 3);
+	memcpy(lc->churn_key, &rsp[6], key_len);
+	lc->churn_key_len = key_len;
 	lc->churn_index = rsp[5];
 	lc->churn_valid = true;
 	mutex_unlock(&ctx->lock);
-	ctc_reply(ctx, link_id, rsp, sizeof(rsp));
+	ctc_reply(ctx, link_id, rsp, 6 + key_len);
 out:
 	memzero_explicit(rsp, sizeof(rsp));
 }
@@ -158,7 +165,8 @@ static u8 ctc_get_variable(struct xpon_device *xpon, u16 uni, u8 branch,
 		if (ndev)
 			ether_addr_copy(value + 8, ndev->dev_addr);
 		memcpy(value + 14, id.hw_version, strnlen(id.hw_version, 8));
-		memcpy(value + 22, id.sw_version[0], strnlen(id.sw_version[0], 16));
+		memcpy(value + 22, id.sw_version[0],
+		       strnlen(id.sw_version[0], sizeof(id.sw_version[0])));
 		memzero_explicit(&id, sizeof(id));
 		return 38;
 	}
@@ -167,7 +175,7 @@ static u8 ctc_get_variable(struct xpon_device *xpon, u16 uni, u8 branch,
 
 		if (xpon_optical_get_telemetry(xpon, &t))
 			return CTC_NO_RESOURCE;
-		put_unaligned_be16((s16)clamp_t(s64, (s64)t.temp_mc * 256 / 1000,
+		put_unaligned_be16((s16)clamp_t(s64, div_s64((s64)t.temp_mc * 256, 1000),
 						-32768, 32767), value);
 		put_unaligned_be16(min_t(u32, t.voltage_uv / 100, 65535), value + 2);
 		put_unaligned_be16(min_t(u32, t.bias_ua / 2, 65535), value + 4);

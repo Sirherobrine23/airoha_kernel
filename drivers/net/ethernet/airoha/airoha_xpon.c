@@ -49,6 +49,7 @@ struct airoha_xpon_match_data {
 	u8 gpon_guard_bits_override;
 	u8 gpon_sn_tx_power_mode;
 	bool has_10g;
+	bool ieee_v2;
 	bool gpon_dbru_48b;
 	bool gpon_disable_bwm_len_check;
 	bool gpon_has_del_rx_stop;
@@ -200,14 +201,96 @@ static inline void xgs_wr(struct airoha_xpon *p, u32 reg, u32 val)
 	writel(val, p->xgspon_reg + reg);
 }
 
+/* AN7581/AN7583 expand the IEEE block; logical offsets retain the EN7580
+ * layout so the MPCP state machine can be shared without sharing MMIO maps.
+ */
+static u32 epon_reg_offset(struct airoha_xpon *p, u32 reg)
+{
+	if (!p->data->ieee_v2)
+		return reg;
+	if (reg >= EPON_LLID0_DSCVRY_STS && reg < EPON_LLID0_DSCVRY_STS + 8 * 4)
+		return 0x080 + reg - EPON_LLID0_DSCVRY_STS;
+	if (reg >= XEPON_EN7580_LLID8_STS && reg < XEPON_EN7580_LLID8_STS + 24 * 4)
+		return 0x0a0 + reg - XEPON_EN7580_LLID8_STS;
+	if (reg >= XEPON_EN7580_LLID8_11_CFG && reg < XEPON_EN7580_LLID8_11_CFG + 6 * 4)
+		return 0x058 + reg - XEPON_EN7580_LLID8_11_CFG;
+
+	switch (reg) {
+	case EPON_LLID0_3_CFG:
+		return 0x050;
+	case EPON_LLID4_7_CFG:
+		return 0x054;
+	case EPON_INT_STATUS:
+		return 0x010;
+	case EPON_INT_EN:
+		return 0x014;
+	case EPON_DYINGGSP_CFG:
+		return 0x2ac;
+	case EPON_PENDING_GNT_NUM:
+		return 0x100;
+	case EPON_LLID_DSCVRY_CTRL:
+		return 0x07c;
+	case EPON_MAC_ADDR_CFG:
+		return 0x104;
+	case EPON_MAC_ADDR_VALUE:
+		return 0x108;
+	case EPON_SECURITY_KEY_CFG:
+		return 0x10c;
+	case EPON_SECURITY_KEY_DATA:
+		return 0x110;
+	case EPON_RPT_CFG:
+		return 0x124;
+	case EPON_RPT_QTHLD_CFG:
+		return 0x12c;
+	case EPON_LOCAL_TIME:
+		return 0x6cc;
+	case EPON_TXFETCH_CFG:
+		return 0x200;
+	case EPON_SYNC_TIME:
+		return 0x1c4;
+	case EPON_TX_CAL_CNST:
+		return 0x204;
+	case EPON_LASER_ONOFF_TIME:
+		return 0x1c0;
+	case EPON_GRD_THRSHLD:
+		return 0x1d4;
+	case EPON_MPCP_TIMEOUT_INTVL:
+		return 0x1d8;
+	case EPON_RPT_TIMEOUT_INTVL:
+		return 0x1dc;
+	case EPON_MAX_FUTURE_GNT:
+		return 0x1e0;
+	case EPON_MIN_PROC_TIME:
+		return 0x1e4;
+	case EPON_TRX_ADJUST_TIME1:
+		return 0x1e8;
+	case EPON_TRX_ADJUST_TIME2:
+		return 0x1ec;
+	case EPON_TIME_DRFT_STAT:
+		return 0x6d0;
+	case XEPON_EN7580_TRX_ADJTIME3:
+		return 0x1f0;
+	case XEPON_EN7580_TRX_ADJTIME4:
+		return 0x1f4;
+	case XEPON_EN7580_INT_STATUS3:
+		return 0x020;
+	case XEPON_EN7580_INT_EN3:
+		return 0x024;
+	case XEPON_EN7580_RPT_CFG2:
+		return 0x128;
+	default:
+		return reg;
+	}
+}
+
 static inline u32 epon_rr(struct airoha_xpon *p, u32 reg)
 {
-	return readl(p->epon_reg + reg);
+	return readl(p->epon_reg + epon_reg_offset(p, reg));
 }
 
 static inline void epon_wr(struct airoha_xpon *p, u32 reg, u32 val)
 {
-	writel(val, p->epon_reg + reg);
+	writel(val, p->epon_reg + epon_reg_offset(p, reg));
 }
 
 static inline bool is_xgs_mode(const struct xpon_link_mode *m)
@@ -223,7 +306,7 @@ static inline bool is_xepon_mode(const struct xpon_link_mode *m)
 
 static inline unsigned int ieee_llid_count(const struct airoha_xpon *p)
 {
-	return is_xepon_mode(&p->mode) ? XEPON_MAX_LLID : EPON_MAX_LLID;
+	return p->data->has_10g ? XEPON_MAX_LLID : EPON_MAX_LLID;
 }
 
 /* ---------------- SCU WAN Mux & MAC Reset ---------------- */
@@ -242,7 +325,8 @@ static int airoha_xpon_select_wan(struct airoha_xpon *p,
 						  XPON_SCU_WAN_MODE_GPON;
 		break;
 	case XPON_TECH_EPON:
-		val = XPON_SCU_WAN_MODE_EPON;
+		val = p->data->version == econet_en7580 ?
+			XPON_SCU_WAN_MODE_XEPON_1G_1G : XPON_SCU_WAN_MODE_EPON;
 		break;
 	case XPON_TECH_XGPON:
 		val = XPON_SCU_WAN_MODE_XGPON;
@@ -1160,16 +1244,30 @@ static void xgs_irq_work_fn(struct work_struct *work)
 
 static u32 epon_llid_off(struct airoha_xpon *p, int idx)
 {
-	if (is_xepon_mode(&p->mode) && idx >= 8)
+	if (p->data->has_10g && idx >= 8)
 		return XEPON_EN7580_LLID8_STS + (idx - 8) * 4;
 	return EPON_LLID0_DSCVRY_STS + idx * 4;
+}
+
+static void epon_llid_decrypt(struct airoha_xpon *p, unsigned int idx, bool enable)
+{
+	u32 reg = idx < 8 ? EPON_LLID0_3_CFG + (idx / 4) * 4 :
+		XEPON_EN7580_LLID8_11_CFG + ((idx - 8) / 4) * 4;
+	u32 shift = (idx % 4) * 8;
+	u32 value = epon_rr(p, reg);
+
+	/* Select triple churning rather than AES, then enable after key loading. */
+	value &= ~(GENMASK(2, 1) << shift);
+	if (enable)
+		value |= BIT(2) << shift;
+	epon_wr(p, reg, value);
 }
 
 static int epon_program_mac(struct airoha_xpon *p, int idx, const u8 mac[ETH_ALEN])
 {
 	u32 lo = get_unaligned_be32(&mac[2]);
 	u32 hi = get_unaligned_be16(&mac[0]);
-	u32 mask = is_xepon_mode(&p->mode) ? 31 : 7;
+	u32 mask = ieee_llid_count(p) - 1;
 	u32 cfg = MAC_ADDR_RWCMD | ((idx & mask) << MAC_ADDR_LLID_SHIFT);
 	u32 val;
 
@@ -1237,7 +1335,7 @@ static void epon_recover(struct airoha_xpon *p)
 	p->epon_reset_pending = true;
 	/* SDK recovery resets the MAC after draining its QDMA channels. */
 	epon_wr(p, EPON_INT_EN, 0);
-	if (is_xepon_mode(&p->mode))
+	if (p->data->has_10g)
 		epon_wr(p, XEPON_EN7580_INT_EN3, 0);
 	for (i = 0; i < ieee_llid_count(p); i++)
 		epon_invalidate_llid(p, i, false);
@@ -1247,7 +1345,7 @@ static void epon_update_sync_time(struct airoha_xpon *p)
 {
 	u32 sync;
 
-	if (is_xepon_mode(&p->mode))
+	if (p->data->has_10g)
 		return;
 	/* SDK MPCP_SYNC_TIME_HANDLER(): retain the last nonzero OLT value. */
 	sync = epon_rr(p, EPON_SYNC_TIME) & 0xffff;
@@ -1266,20 +1364,35 @@ static int epon_hw_prepare(struct airoha_xpon *p)
 	int i, ret;
 
 	epon_wr(p, EPON_INT_EN, 0);
-	if (is_xepon_mode(&p->mode))
+	if (p->data->has_10g)
 		epon_wr(p, XEPON_EN7580_INT_EN3, 0);
-	cfg = epon_rr(p, EPON_GLB_CFG);
-	epon_wr(p, EPON_GLB_CFG, cfg | GLB_CFG_EPON_MAC_SW_RST);
-	udelay(EPON_RESET_DELAY_US);
-	cfg &= ~GLB_CFG_EPON_MAC_SW_RST;
+	if (p->data->has_10g) {
+		ret = airoha_xpon_reset_mac(p);
+		if (ret)
+			return ret;
+		if (p->scu) {
+			ret = regmap_set_bits(p->scu, XPON_SCU_SSR3,
+					      XPON_SCU_EPON_LOGIC_RESET);
+			if (ret)
+				return ret;
+		}
+		cfg = epon_rr(p, EPON_GLB_CFG);
+	} else {
+		cfg = epon_rr(p, EPON_GLB_CFG);
+		epon_wr(p, EPON_GLB_CFG, cfg | GLB_CFG_EPON_MAC_SW_RST);
+		udelay(EPON_RESET_DELAY_US);
+		cfg &= ~GLB_CFG_EPON_MAC_SW_RST;
+	}
 	epon_wr(p, EPON_GLB_CFG, cfg | GLB_CFG_RPT_TXPRI_CTRL);
 	udelay(EPON_RESET_DELAY_US);
 
-	epon_wr(p, EPON_GRD_THRSHLD, EPON_TIMEDRIFT_THRSHLD);
-	if (is_xepon_mode(&p->mode)) {
+	epon_wr(p, EPON_GRD_THRSHLD,
+		p->data->has_10g ? 8 : EPON_TIMEDRIFT_THRSHLD);
+	if (p->data->has_10g) {
 		u32 v;
 
 		epon_wr(p, EPON_TRX_ADJUST_TIME1, 0xfff6);
+		epon_wr(p, EPON_TRX_ADJUST_TIME2, EPON_TRX_ADJUST_TIME2_DEF);
 		epon_wr(p, EPON_TXFETCH_CFG, 0x002a03e8);
 		v = epon_rr(p, XEPON_EN7580_TRX_ADJTIME4);
 		epon_wr(p, XEPON_EN7580_TRX_ADJTIME4, (v & 0xffff) | (0xff90U << 16));
@@ -1293,6 +1406,14 @@ static int epon_hw_prepare(struct airoha_xpon *p)
 		epon_wr(p, EPON_TXFETCH_CFG, EPON_TXFETCH_DEFAULT);
 	}
 
+	if (p->data->has_10g && p->scu) {
+		ret = regmap_clear_bits(p->scu, XPON_SCU_SSR3,
+					XPON_SCU_EPON_LOGIC_RESET);
+		if (ret)
+			return ret;
+		udelay(1);
+	}
+
 	cfg = epon_rr(p, EPON_GLB_CFG);
 	cfg |= GLB_CFG_MPCP_FWD | GLB_CFG_FCS_ERR_FWD | GLB_CFG_DISCV_BURST_EN;
 	cfg &= ~(GLB_CFG_TXMBI_STOP | GLB_CFG_RXMBI_STOP);
@@ -1300,14 +1421,17 @@ static int epon_hw_prepare(struct airoha_xpon *p)
 
 	epon_wr(p, EPON_PENDING_GNT_NUM, EPON_PENDING_GNT_DEFAULT);
 	epon_wr(p, EPON_MPCP_TIMEOUT_INTVL,
-		is_xepon_mode(&p->mode) ?
-		((EPON_MPCP_TIMEOUT_DEFAULT & ~GENMASK(9, 0)) | 0x1f4) :
+		p->data->has_10g ?
+		0x010001f4 :
 		EPON_MPCP_TIMEOUT_DEFAULT);
-	epon_wr(p, EPON_RPT_TIMEOUT_INTVL, EPON_RPT_TIMEOUT_DEFAULT);
+	epon_wr(p, EPON_RPT_TIMEOUT_INTVL,
+		p->data->has_10g ? 0x10 : EPON_RPT_TIMEOUT_DEFAULT);
 	epon_wr(p, EPON_MAX_FUTURE_GNT, EPON_MAX_FUTURE_GNT_DEFAULT);
 	epon_wr(p, EPON_MIN_PROC_TIME, EPON_MIN_PROC_TIME_DEFAULT);
-	epon_wr(p, EPON_LASER_ONOFF_TIME, EPON_LASER_ONOFF_DEFAULT);
-	epon_wr(p, EPON_TX_CAL_CNST, EPON_TX_CAL_CNST_DEFAULT);
+	if (!p->data->has_10g) {
+		epon_wr(p, EPON_LASER_ONOFF_TIME, EPON_LASER_ONOFF_DEFAULT);
+		epon_wr(p, EPON_TX_CAL_CNST, EPON_TX_CAL_CNST_DEFAULT);
+	}
 	epon_wr(p, EPON_DYINGGSP_CFG, DYINGGSP_CFG_HW_ENABLE);
 	p->registered_llids = 0;
 	p->epon_cmd_llid = -1;
@@ -1319,6 +1443,7 @@ static int epon_hw_prepare(struct airoha_xpon *p)
 	p->epon_report_mask = 0;
 
 	for (i = 0; i < ieee_llid_count(p); i++) {
+		epon_llid_decrypt(p, i, false);
 		p->llid[i].valid = false;
 		p->llid[i].value = 0;
 		p->llid[i].phase = AIROHA_EPON_WAIT;
@@ -1349,7 +1474,7 @@ static int epon_hw_prepare(struct airoha_xpon *p)
 		 EPON_INT_REG_REQ_DONE | EPON_INT_REG_ACK_DONE;
 	epon_wr(p, EPON_INT_STATUS, U32_MAX);
 	epon_wr(p, EPON_INT_EN, int_en);
-	if (is_xepon_mode(&p->mode)) {
+	if (p->data->has_10g) {
 		epon_wr(p, XEPON_EN7580_INT_STATUS3, GENMASK(23, 0));
 		epon_wr(p, XEPON_EN7580_INT_EN3, GENMASK(23, 0));
 	}
@@ -1363,7 +1488,7 @@ static void epon_hw_stop(struct airoha_xpon *p)
 	int i;
 
 	epon_wr(p, EPON_INT_EN, 0);
-	if (is_xepon_mode(&p->mode))
+	if (p->data->has_10g)
 		epon_wr(p, XEPON_EN7580_INT_EN3, 0);
 	epon_wr(p, EPON_INT_STATUS, U32_MAX);
 	epon_wr(p, EPON_GLB_CFG,
@@ -1372,6 +1497,7 @@ static void epon_hw_stop(struct airoha_xpon *p)
 	p->registered_llids = 0;
 	p->epon_cmd_llid = -1;
 	for (i = 0; i < ieee_llid_count(p); i++) {
+		epon_llid_decrypt(p, i, false);
 		p->llid[i].valid = false;
 		p->llid[i].value = 0;
 		p->llid[i].phase = AIROHA_EPON_WAIT;
@@ -1407,7 +1533,11 @@ static void epon_retire_work_fn(struct work_struct *work)
 						 snap.state, snap.admin_enabled, idx);
 				any_reported = true;
 			}
-			ret = ndev ? airoha_eth_xpon_retire_channel(ndev, idx) : -ENODEV;
+			ret = ndev ? 0 : -ENODEV;
+			if (!ret && p->data->has_10g)
+				ret = airoha_eth_set_xpon_tcont_channel(ndev, idx, false);
+			if (!ret)
+				ret = airoha_eth_xpon_retire_channel(ndev, idx);
 			if (ret && p->started) {
 				set_bit(idx, &p->epon_retire_mask);
 				dev_warn_ratelimited(p->dev,
@@ -1418,6 +1548,8 @@ static void epon_retire_work_fn(struct work_struct *work)
 		}
 		if (!p->started)
 			continue;
+		if (retire)
+			epon_llid_decrypt(p, idx, false);
 
 		spin_lock_irqsave(&p->epon_lock, flags);
 		if (test_bit(idx, &p->epon_retire_mask)) {
@@ -1439,6 +1571,14 @@ static void epon_retire_work_fn(struct work_struct *work)
 		spin_unlock_irqrestore(&p->epon_lock, flags);
 		if (!report)
 			continue;
+		if (snap.valid && p->data->has_10g) {
+			int ret = airoha_eth_set_xpon_tcont_channel(ndev, idx, true);
+
+			if (ret) {
+				set_bit(idx, &p->epon_report_mask);
+				continue;
+			}
+		}
 		xpon_report_llid(p->xpon, idx + 1, snap.valid ? snap.value : 0,
 				 snap.mac_addr, snap.state, snap.admin_enabled, idx);
 		any_reported = true;
@@ -1498,7 +1638,7 @@ static void epon_watchdog_fn(struct work_struct *work)
 	epon_send_ack(p);
 unlock:
 	spin_unlock_irqrestore(&p->epon_lock, flags);
-	if (READ_ONCE(p->epon_retire_mask))
+	if (READ_ONCE(p->epon_retire_mask) || READ_ONCE(p->epon_report_mask))
 		schedule_work(&p->epon_retire_work);
 	schedule_delayed_work(&p->epon_watchdog, msecs_to_jiffies(100));
 out:
@@ -1517,7 +1657,7 @@ static void epon_handle_irq(struct airoha_xpon *p)
 	status = epon_rr(p, EPON_INT_STATUS) & epon_rr(p, EPON_INT_EN);
 	llid_irqs = (status >> 1) & 0xff;
 	epon_wr(p, EPON_INT_STATUS, status);
-	if (is_xepon_mode(&p->mode)) {
+	if (p->data->has_10g) {
 		u32 extra = epon_rr(p, XEPON_EN7580_INT_STATUS3) &
 			    epon_rr(p, XEPON_EN7580_INT_EN3);
 
@@ -1528,8 +1668,9 @@ static void epon_handle_irq(struct airoha_xpon *p)
 		epon_update_sync_time(p);
 
 	if (status & EPON_INT_MPCP_TIMEOUT) {
-		epon_wr(p, EPON_RPT_MPCP_TIMEOUT_LLID,
-			epon_rr(p, EPON_RPT_MPCP_TIMEOUT_LLID));
+		if (!p->data->ieee_v2)
+			epon_wr(p, EPON_RPT_MPCP_TIMEOUT_LLID,
+				epon_rr(p, EPON_RPT_MPCP_TIMEOUT_LLID));
 		epon_recover(p);
 		goto out;
 	}
@@ -1547,7 +1688,7 @@ static void epon_handle_irq(struct airoha_xpon *p)
 	ctrl = epon_rr(p, EPON_LLID_DSCVRY_CTRL);
 	i = p->epon_cmd_llid;
 	if (i >= 0 && (ctrl & DSCVRY_MPCP_CMD_DONE) &&
-	    (ctrl & (is_xepon_mode(&p->mode) ? 31 : 7)) == i) {
+	    (ctrl & (ieee_llid_count(p) - 1)) == i) {
 		struct airoha_xpon_llid *l = &p->llid[i];
 
 		if (status & EPON_INT_REG_ACK_DONE) {
@@ -2304,29 +2445,41 @@ static int airoha_mac_set_llid_key(struct xpon_device *xpon, u16 link_id,
 		.key_index = index,
 	};
 	u32 val, cmd;
+	size_t words, i;
 	int ret;
 
-	if (!key || len != 3 || index > 1 || !link_id || link_id > EPON_MAX_LLID)
+	if (!key || index > 1 || !link_id)
 		return -EINVAL;
 	mutex_lock(&p->lock);
-	if (p->mode.tech != XPON_TECH_EPON) {
+	if (!xpon_tech_is_ieee(p->mode.tech)) {
 		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	words = is_xepon_mode(&p->mode) ? 3 : 1;
+	if (len != words * 3 || link_id > ieee_llid_count(p)) {
+		ret = -EINVAL;
 		goto out;
 	}
 	if (!p->started || !READ_ONCE(p->llid[link_id - 1].valid)) {
 		ret = -ENOLINK;
 		goto out;
 	}
-	/* SDK eponSetLlidKey(): a network-order 24-bit triple-churning key. */
-	val = ((u32)key[0] << 16) | ((u32)key[1] << 8) | key[2];
-	cmd = SEC_KEY_WRITE_CMD | ((link_id - 1) << SEC_KEY_LLID_SHIFT) |
-	      (index << SEC_KEY_IDX_SHIFT);
-	epon_wr(p, EPON_SECURITY_KEY_DATA, val);
-	epon_wr(p, EPON_SECURITY_KEY_CFG, cmd);
-	ret = read_poll_timeout(epon_rr, val, val & SEC_KEY_DONE, 1, 1000,
-				false, p, EPON_SECURITY_KEY_CFG);
-	if (!ret)
-		xpon_report_port_crypto(xpon, &info);
+	cmd = SEC_KEY_WRITE_CMD |
+	      ((link_id - 1) << (p->data->ieee_v2 ? 8 : SEC_KEY_LLID_SHIFT)) |
+	      (index << (p->data->ieee_v2 ? 4 : SEC_KEY_IDX_SHIFT));
+	/* XEPON has three network-order 24-bit keys per inactive index. */
+	for (i = 0; i < words; i++) {
+		val = ((u32)key[i * 3] << 16) | ((u32)key[i * 3 + 1] << 8) |
+		      key[i * 3 + 2];
+		epon_wr(p, EPON_SECURITY_KEY_DATA, val);
+		epon_wr(p, EPON_SECURITY_KEY_CFG, cmd | i);
+		ret = read_poll_timeout(epon_rr, val, val & SEC_KEY_DONE, 1, 1000,
+					false, p, EPON_SECURITY_KEY_CFG);
+		if (ret)
+			goto out;
+	}
+	epon_llid_decrypt(p, link_id - 1, true);
+	xpon_report_port_crypto(xpon, &info);
 out:
 	mutex_unlock(&p->lock);
 	return ret;
@@ -2371,7 +2524,10 @@ static int airoha_epon_report_rw(struct airoha_xpon *p, u16 link_id,
 		return -EINVAL;
 	if (!READ_ONCE(p->started))
 		return -EHOSTDOWN;
-	if (is_xepon_mode(&p->mode)) {
+	if (p->data->ieee_v2) {
+		reg = slot >= 16 ? XEPON_EN7580_RPT_CFG2 : EPON_RPT_CFG;
+		shift = (slot % 16) * 2;
+	} else if (p->data->has_10g) {
 		if (slot >= 16) {
 			reg = XEPON_EN7580_RPT_CFG3;
 			shift = (slot - 16) * 2;
@@ -2382,9 +2538,10 @@ static int airoha_epon_report_rw(struct airoha_xpon *p, u16 link_id,
 	}
 
 	mutex_lock(&p->epon_dba_lock);
-	if (is_xepon_mode(&p->mode))
+	if (!p->data->ieee_v2 && p->data->has_10g)
 		epon_wr(p, XEPON_EN7580_RPT_QTHLD_CFG2, slot / 8);
-	cmd = ((slot & 7) << 3) | (cfg->set << 6) | cfg->queue;
+	cmd = (p->data->ieee_v2 ? slot << 24 : (slot & 7) << 3) |
+	      (cfg->set << 6) | cfg->queue;
 	if (write)
 		cmd |= BIT(31) | ((cfg->threshold_tq & 0xffff) << 8);
 	epon_wr(p, EPON_RPT_QTHLD_CFG, cmd);
@@ -2606,13 +2763,15 @@ static const struct xpon_link_mode airoha_10g_modes[] = {
 	{ .tech = XPON_TECH_EPON, .rx_rate_mbps = 1250, .tx_rate_mbps = 1250 },
 	{ .tech = XPON_TECH_XGPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 2488 },
 	{ .tech = XPON_TECH_XGSPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 9953 },
+	{ .tech = XPON_TECH_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 1250 },
+	{ .tech = XPON_TECH_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 10312 },
 };
 
 static const struct xpon_link_mode en7580_modes[] = {
+	{ .tech = XPON_TECH_XGSPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 9953 },
 	{ .tech = XPON_TECH_GPON, .rx_rate_mbps = 2488, .tx_rate_mbps = 1244 },
 	{ .tech = XPON_TECH_EPON, .rx_rate_mbps = 1250, .tx_rate_mbps = 1250 },
 	{ .tech = XPON_TECH_XGPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 2488 },
-	{ .tech = XPON_TECH_XGSPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 9953 },
 	{ .tech = XPON_TECH_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 1250 },
 	{ .tech = XPON_TECH_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 10312 },
 };
@@ -2625,15 +2784,15 @@ static int airoha_mac_get_limits(struct xpon_device *xpon,
 
 	lim->max_tconts = GPON_MAX_TCONT;
 	lim->max_gems = is_xgs_mode(mode) ? 4096 : GPON_MAX_GEM_ID;
-	lim->max_llids = is_xepon_mode(mode) ? XEPON_MAX_LLID : EPON_MAX_LLID;
+	lim->max_llids = p->data->has_10g ?
+			 XEPON_MAX_LLID : EPON_MAX_LLID;
 	lim->max_endpoints = 32;
 	lim->max_queues = 8;
 	lim->max_report_sets = 4;
 	lim->capabilities = XPON_MAC_CAP_DYING_GASP |
 			    XPON_MAC_CAP_ENDPOINTS | XPON_MAC_CAP_REPORT |
 			    XPON_MAC_CAP_LINK_ADMIN | XPON_MAC_CAP_SUPERFRAME;
-	if (!is_xepon_mode(mode))
-		lim->capabilities |= XPON_MAC_CAP_CRYPTO;
+	lim->capabilities |= XPON_MAC_CAP_CRYPTO;
 	if (p->tod)
 		lim->capabilities |= XPON_MAC_CAP_TOD;
 	if (is_xgs_mode(mode))
@@ -2720,6 +2879,7 @@ static const struct airoha_xpon_match_data an7552_xpon_data = {
 };
 
 static const struct airoha_xpon_match_data an7581_xpon_data = {
+	.ieee_v2 = true,
 	.version = airoha_en7581,
 	.has_10g = true,
 	.gpon_fine_delay = DBG_DLY_FINE_INT_DEFAULT,
@@ -2733,6 +2893,7 @@ static const struct airoha_xpon_match_data an7581_xpon_data = {
 };
 
 static const struct airoha_xpon_match_data an7583_xpon_data = {
+	.ieee_v2 = true,
 	.version = airoha_an7583,
 	.has_10g = true,
 	.gpon_fine_delay = DBG_DLY_FINE_INT_DEFAULT,

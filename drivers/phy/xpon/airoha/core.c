@@ -386,6 +386,9 @@ static int airoha_xpon_phy_op_set_tx_mode(struct xpon_phy *xphy,
 	enable = (mode == XPON_PHY_TX_CALIB_PRBS);
 	if (priv->soc->set_tx_calibration_mode)
 		return priv->soc->set_tx_calibration_mode(priv, enable);
+	if (priv->soc->has_xgspon_profiles &&
+	    priv->submode != AIROHA_XPON_PHY_SUBMODE_GPON)
+		return -EOPNOTSUPP;
 
 	if (enable) {
 		airoha_xpon_phy_rmw(priv, XPON_PHYSET1,

@@ -28,7 +28,8 @@ struct oam_link_ctx {
 	u16 remote_flags;
 	bool churn_valid;
 	u8 churn_index;
-	u8 churn_key[3];
+	u8 churn_key[9];
+	u8 churn_key_len;
 	u32 generation;
 	u8 ctc_info[11];
 	u8 ctc_info_len;

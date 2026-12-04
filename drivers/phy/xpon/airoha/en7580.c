@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* EN7580 XGS-PON xPON PHY backend. */
+/* EN7580 XGS-PON and EPON/XEPON PHY backend. */
 
 #include <linux/bitfield.h>
 #include <linux/debugfs.h>
@@ -18,7 +18,7 @@
 #include "xpon.h"
 
 /* EN7580 PCS and PON PMA; offsets are relative to 0x1faf0000. */
-#define EN7580_XPON_PHY_PCS_MIN_SIZE		0x1000
+#define EN7580_XPON_PHY_PCS_MIN_SIZE		0x2000
 #define EN7580_XPON_PHY_PMA_MIN_SIZE		0x1000
 #define EN7580_XPON_PHY_PMA_OFFSET		0x3000
 #define EN7580_PHY_RX_CTRL			0x0a04
@@ -63,7 +63,10 @@
 #define EN7580_PHY_DELAY			0xffff
 #define EN7580_PHY_EYE_VALID			(BIT(16) | BIT(24))
 
+struct en7580_phy_profile;
+
 struct en7580_xpon_phy {
+	const struct en7580_phy_profile *profile;
 	/* Serializes the EN7580 calibration, LOS recovery and TX requests. */
 	struct mutex xgspon_lock;
 	bool xgspon_configured;
@@ -87,6 +90,21 @@ struct en7580_phy_step {
 	u16 reg;
 	u32 mask;
 	u32 value;
+};
+
+struct en7580_phy_sequence {
+	const struct en7580_phy_step *steps;
+	size_t count;
+};
+
+struct en7580_phy_profile {
+	struct en7580_phy_sequence init;
+	struct en7580_phy_sequence rx_cal;
+	struct en7580_phy_sequence rx_finish;
+	struct en7580_phy_sequence rx_connect;
+	struct en7580_phy_sequence rx_disconnect;
+	struct en7580_phy_sequence eye_setup;
+	struct en7580_phy_sequence eye_cal;
 };
 
 static const struct en7580_phy_step en7580_init_seq[] = {
@@ -581,19 +599,50 @@ static const struct en7580_phy_step en7580_rx_disconnect_seq[] = {
 	{ 0x346c, 0x00000100, 0x00000100 },
 };
 
+#include "en7580-epon.h"
+
+#define EN7580_XEPON_RX_CTRL	0x101c
+#define EN7580_XEPON_INT_ENABLE	0x1024
+#define EN7580_XEPON_RESET	0x1034
+#define EN7580_XEPON_SYNC	0x106c
+#define EN7580_XEPON_SFP_STATUS	0x1224
+
+static bool en7580_phy_is_ieee(struct airoha_xpon_phy *priv)
+{
+	return priv->submode != AIROHA_XPON_PHY_SUBMODE_XGSPON;
+}
+
+static u32 en7580_phy_reset_reg(struct airoha_xpon_phy *priv)
+{
+	return en7580_phy_is_ieee(priv) ? EN7580_XEPON_RESET : EN7580_PHY_PCS_RESET;
+}
+
+static void en7580_phy_rx_enable(struct airoha_xpon_phy *priv, bool enable)
+{
+	u32 reg = en7580_phy_is_ieee(priv) ? EN7580_XEPON_RX_CTRL : EN7580_PHY_RX_CTRL;
+	u32 mask = en7580_phy_is_ieee(priv) ? BIT(1) : BIT(16);
+
+	airoha_xpon_phy_rmw(priv, reg, mask, enable ? mask : 0);
+}
+
 static bool en7580_phy_ready(struct airoha_xpon_phy *priv)
 {
 	struct en7580_xpon_phy *soc = priv->soc_priv;
 
 	return soc->xgspon_calibrated && !soc->xgspon_rx_parked &&
-		(airoha_xpon_phy_read(priv, EN7580_PHY_PHYA_READY) & BIT(0)) &&
+		(en7580_phy_is_ieee(priv) ||
+		 (airoha_xpon_phy_read(priv, EN7580_PHY_PHYA_READY) & BIT(0))) &&
 		(airoha_xpon_phy_read(priv, EN7580_PHY_RX_FREQ_STATUS) & BIT(0)) &&
 		(airoha_xpon_phy_read(priv, EN7580_PHY_TX_PLL_STATUS) & BIT(16)) &&
-		(airoha_xpon_phy_read(priv, EN7580_PHY_PCS_SYNC) & BIT(1));
+		(airoha_xpon_phy_read(priv, en7580_phy_is_ieee(priv) ?
+				     EN7580_XEPON_SYNC : EN7580_PHY_PCS_SYNC) &
+		 (en7580_phy_is_ieee(priv) ? BIT(31) : BIT(1)));
 }
 
 static bool en7580_phy_los(struct airoha_xpon_phy *priv)
 {
+	if (en7580_phy_is_ieee(priv))
+		return airoha_xpon_phy_read(priv, EN7580_XEPON_SFP_STATUS) & BIT(28);
 	return airoha_xpon_phy_read(priv, EN7580_PHY_SFP_STATUS) & BIT(0);
 }
 
@@ -632,7 +681,7 @@ static int en7580_phy_set_tx_enable(struct airoha_xpon_phy *priv, bool enable)
 	return 0;
 }
 
-/* EN7580 XGS-PON uses its own PCS/PMA lifecycle and never the 1G registers. */
+/* EN7580 uses its own PCS/PMA lifecycle, including its 1G EPON profile. */
 static void en7580_phy_sequence(struct airoha_xpon_phy *priv,
 				const struct en7580_phy_step *seq, size_t count)
 {
@@ -654,23 +703,28 @@ static void en7580_phy_sequence(struct airoha_xpon_phy *priv,
 }
 
 #define en7580_phy_run(priv, name) \
-	en7580_phy_sequence(priv, en7580_##name##_seq, \
-			    ARRAY_SIZE(en7580_##name##_seq))
+	en7580_phy_sequence(priv, ((struct en7580_xpon_phy *)priv->soc_priv)->profile->name.steps, \
+			    ((struct en7580_xpon_phy *)priv->soc_priv)->profile->name.count)
 
 static void en7580_phy_pcs_reset(struct airoha_xpon_phy *priv)
 {
-	airoha_xpon_phy_write(priv, EN7580_PHY_PCS_RESET, 0);
-	airoha_xpon_phy_read(priv, EN7580_PHY_PCS_RESET);
+	airoha_xpon_phy_write(priv, en7580_phy_reset_reg(priv), 0);
+	airoha_xpon_phy_read(priv, en7580_phy_reset_reg(priv));
 	usleep_range(1000, 1100);
-	airoha_xpon_phy_write(priv, EN7580_PHY_PCS_RESET, 3);
-	airoha_xpon_phy_read(priv, EN7580_PHY_PCS_RESET);
+	airoha_xpon_phy_write(priv, en7580_phy_reset_reg(priv),
+			      en7580_phy_is_ieee(priv) ? 1 : 3);
+	airoha_xpon_phy_read(priv, en7580_phy_reset_reg(priv));
 	usleep_range(1000, 1100);
 }
 
 static void en7580_phy_mask_interrupts(struct airoha_xpon_phy *priv)
 {
-	airoha_xpon_phy_write(priv, EN7580_PHY_PCS_INT_ENABLE, 0);
-	airoha_xpon_phy_write(priv, EN7580_PHY_PHYA_INT_ENABLE, 0);
+	if (en7580_phy_is_ieee(priv)) {
+		airoha_xpon_phy_write(priv, EN7580_XEPON_INT_ENABLE, 0);
+	} else {
+		airoha_xpon_phy_write(priv, EN7580_PHY_PCS_INT_ENABLE, 0);
+		airoha_xpon_phy_write(priv, EN7580_PHY_PHYA_INT_ENABLE, 0);
+	}
 	airoha_xpon_phy_write(priv, EN7580_PHY_PMA_INT_ENABLE0, 0);
 	airoha_xpon_phy_write(priv, EN7580_PHY_PMA_INT_ENABLE1, 0);
 }
@@ -678,8 +732,8 @@ static void en7580_phy_mask_interrupts(struct airoha_xpon_phy *priv)
 static void en7580_phy_quiesce(struct airoha_xpon_phy *priv)
 {
 	en7580_phy_mask_interrupts(priv);
-	airoha_xpon_phy_rmw(priv, EN7580_PHY_RX_CTRL, BIT(16), 0);
-	airoha_xpon_phy_write(priv, EN7580_PHY_PCS_RESET, 0);
+	en7580_phy_rx_enable(priv, false);
+	airoha_xpon_phy_write(priv, en7580_phy_reset_reg(priv), 0);
 	airoha_xpon_phy_rmw(priv, EN7580_PHY_PMA_RESET, GENMASK(4, 0), 0);
 	airoha_xpon_phy_read(priv, EN7580_PHY_PMA_RESET);
 }
@@ -796,9 +850,11 @@ static int en7580_phy_connect(struct airoha_xpon_phy *priv)
 	if (!soc->xgspon_calibrated) {
 		/* Re-run the complete RX calibration after an interrupted eye scan. */
 		en7580_phy_run(priv, rx_cal);
-		airoha_xpon_phy_rmw(priv, EN7580_PHY_RX_FORCE0,
-				    BIT(24) | BIT(16), BIT(24) | BIT(16));
-		usleep_range(200, 250);
+		if (!en7580_phy_is_ieee(priv)) {
+			airoha_xpon_phy_rmw(priv, EN7580_PHY_RX_FORCE0,
+					    BIT(24) | BIT(16), BIT(24) | BIT(16));
+			usleep_range(200, 250);
+		}
 		ret = en7580_phy_eye_scan(priv);
 		if (ret)
 			return ret;
@@ -812,7 +868,7 @@ static int en7580_phy_connect(struct airoha_xpon_phy *priv)
 	/* Normal PMA data, with loopback and BIST paths disabled. */
 	airoha_xpon_phy_rmw(priv, EN7580_PHY_PMA_MODE, BIT(16) | BIT(8), 0);
 	en7580_phy_pcs_reset(priv);
-	airoha_xpon_phy_rmw(priv, EN7580_PHY_RX_CTRL, BIT(16), BIT(16));
+	en7580_phy_rx_enable(priv, true);
 	usleep_range(8000, 9000);
 	return 0;
 }
@@ -834,7 +890,7 @@ static void en7580_phy_ready_work(struct work_struct *work)
 		airoha_xpon_phy_set_tx_gpio(priv, false);
 		if (!soc->xgspon_rx_parked) {
 			en7580_phy_run(priv, rx_disconnect);
-			airoha_xpon_phy_rmw(priv, EN7580_PHY_RX_CTRL, BIT(16), 0);
+			en7580_phy_rx_enable(priv, false);
 			soc->xgspon_rx_parked = true;
 		}
 	} else if (soc->xgspon_rx_parked || !ready) {
@@ -842,9 +898,9 @@ static void en7580_phy_ready_work(struct work_struct *work)
 		soc->last_rx_error = ret;
 		if (ret) {
 			dev_warn_ratelimited(priv->dev,
-					     "XGS-PON RX recovery failed: %d\n", ret);
+					     "PON RX recovery failed: %d\n", ret);
 			en7580_phy_run(priv, rx_disconnect);
-			airoha_xpon_phy_rmw(priv, EN7580_PHY_RX_CTRL, BIT(16), 0);
+			en7580_phy_rx_enable(priv, false);
 			soc->xgspon_rx_parked = true;
 		} else {
 			soc->xgspon_rx_parked = false;
@@ -853,7 +909,7 @@ static void en7580_phy_ready_work(struct work_struct *work)
 	ready = !en7580_phy_los(priv) && en7580_phy_ready(priv);
 	if (ready != priv->ready_reported) {
 		priv->ready_reported = ready;
-		dev_info(priv->dev, "XGS-PON receiver %s\n", ready ? "ready" : "not ready");
+		dev_info(priv->dev, "PON receiver %s\n", ready ? "ready" : "not ready");
 	}
 	airoha_xpon_phy_set_tx_gpio(priv, ready && soc->xgspon_tx_requested);
 	mod_delayed_work(system_wq, &priv->ready_work, msecs_to_jiffies(1000));
@@ -917,7 +973,8 @@ static void en7580_phy_exit(struct airoha_xpon_phy *priv)
 static int en7580_phy_set_submode(struct airoha_xpon_phy *priv,
 				  enum airoha_xpon_phy_submode submode)
 {
-	if (submode != AIROHA_XPON_PHY_SUBMODE_XGSPON &&
+	if (submode != AIROHA_XPON_PHY_SUBMODE_EPON &&
+	    submode != AIROHA_XPON_PHY_SUBMODE_XGSPON &&
 	    submode != AIROHA_XPON_PHY_SUBMODE_XEPON_10G_10G &&
 	    submode != AIROHA_XPON_PHY_SUBMODE_XEPON_10G_1G)
 		return -EOPNOTSUPP;
@@ -925,37 +982,6 @@ static int en7580_phy_set_submode(struct airoha_xpon_phy *priv,
 		return -EBUSY;
 	priv->submode = submode;
 	return 0;
-}
-
-/* Rate-dependent subset of the vendor en7580_pma.c TXPLL/TX/RX modes.
- * Common 10G receiver setup is shared with the XGS sequence. The transmitter
- * remains disabled until an IEEE 802.3av MPCP backend authorizes bursts.
- */
-static void en7580_xepon_set_rate(struct airoha_xpon_phy *priv)
-{
-	bool asymmetric = priv->submode ==
-		AIROHA_XPON_PHY_SUBMODE_XEPON_10G_1G;
-
-	/* LCPLL 10.3125G: setting_mode_XPON_TXPLL(10) for symmetric,
-	 * setting_mode_XPON_TXPLL(1) for the 1.25G upstream profile.
-	 */
-	airoha_xpon_phy_write(priv, 0x3230,
-			       asymmetric ? 0x08000000 : 0x08400000);
-	airoha_xpon_phy_write(priv, 0x3248,
-			       asymmetric ? 0x20000000 : 0x21000000);
-	airoha_xpon_phy_write(priv, 0x324c,
-			       asymmetric ? 0x20000000 : 0x21000000);
-	airoha_xpon_phy_rmw(priv, 0x3234, BIT(8), BIT(8));
-	/* RX always runs at 10.3125G. 1G upstream uses a narrower TX bus. */
-	airoha_xpon_phy_rmw(priv, 0x3118, GENMASK(25, 24), 0);
-	airoha_xpon_phy_rmw(priv, 0x3714, GENMASK(1, 0), 2);
-	airoha_xpon_phy_rmw(priv, 0x3754, GENMASK(2, 0), 0);
-	airoha_xpon_phy_rmw(priv, 0x3150, GENMASK(12, 10),
-			      (asymmetric ? 1 : 5) << 10);
-	airoha_xpon_phy_rmw(priv, 0x3150, GENMASK(5, 4),
-			      (asymmetric ? 1 : 2) << 4);
-	airoha_xpon_phy_rmw(priv, 0x3874, GENMASK(1, 0),
-			      asymmetric ? 1 : 2);
 }
 
 static int en7580_phy_power_on(struct airoha_xpon_phy *priv)
@@ -988,13 +1014,25 @@ static int en7580_phy_power_on(struct airoha_xpon_phy *priv)
 				ECONET_SCU_PHY_CTRL1_DIS);
 	if (ret)
 		goto err_power;
+	switch (priv->submode) {
+	case AIROHA_XPON_PHY_SUBMODE_EPON:
+		soc->profile = &en7580_epon_profile;
+		break;
+	case AIROHA_XPON_PHY_SUBMODE_XEPON_10G_1G:
+		soc->profile = &en7580_xepon_asym_profile;
+		break;
+	case AIROHA_XPON_PHY_SUBMODE_XEPON_10G_10G:
+		soc->profile = &en7580_xepon_sym_profile;
+		break;
+	default:
+		soc->profile = &en7580_xgspon_profile;
+		break;
+	}
 	en7580_phy_run(priv, init);
-	if (priv->submode != AIROHA_XPON_PHY_SUBMODE_XGSPON)
-		en7580_xepon_set_rate(priv);
 	soc->xgspon_configured = true;
 	en7580_phy_mask_interrupts(priv);
-	airoha_xpon_phy_rmw(priv, EN7580_PHY_RX_CTRL, BIT(16), 0);
-	airoha_xpon_phy_write(priv, EN7580_PHY_PCS_RESET, 0);
+	en7580_phy_rx_enable(priv, false);
+	airoha_xpon_phy_write(priv, en7580_phy_reset_reg(priv), 0);
 	airoha_xpon_phy_rmw(priv, EN7580_PHY_TX_CALIB0,
 			    GENMASK(25, 24) | BIT(16),
 			     (soc->txp_impedance << 24) | BIT(16));
@@ -1015,15 +1053,29 @@ static int en7580_phy_power_on(struct airoha_xpon_phy *priv)
 			"XGS-PON TX PLL did not lock (status %#08x)\n", value);
 		goto err_power;
 	}
-	airoha_xpon_phy_rmw(priv, EN7580_PHY_PCS_DEBUG, BIT(0) | BIT(1), 0);
-	airoha_xpon_phy_write(priv, EN7580_PHY_TX_FIR, 0xc11a5c20);
+	if (!en7580_phy_is_ieee(priv))
+		airoha_xpon_phy_rmw(priv, EN7580_PHY_PCS_DEBUG, BIT(0) | BIT(1), 0);
+	airoha_xpon_phy_write(priv, EN7580_PHY_TX_FIR,
+			      priv->submode == AIROHA_XPON_PHY_SUBMODE_EPON ||
+			      priv->submode == AIROHA_XPON_PHY_SUBMODE_XEPON_10G_1G ?
+			      0xc0000420 : 0xc11a5c20);
 	airoha_xpon_phy_rmw(priv, EN7580_PHY_MEM_CLK, GENMASK(1, 0), 3);
 	airoha_xpon_phy_rmw(priv, EN7580_PHY_TX_DELAY, GENMASK(30, 28), BIT(28));
 	/* Map the existing board polarity properties onto the 10G status inputs. */
 	value = !(priv->trans_invert & XPON_SETTING_RX_SD_INV) * BIT(0) |
 		!!(priv->trans_invert & XPON_SETTING_TX_SD_INV) * BIT(1) |
 		!!(priv->trans_invert & XPON_SETTING_TX_FAULT_INV) * BIT(2);
-	airoha_xpon_phy_rmw(priv, EN7580_PHY_SFP_LEVEL, GENMASK(2, 0), value);
+	if (en7580_phy_is_ieee(priv)) {
+		airoha_xpon_phy_rmw(priv, EN7580_XEPON_SFP_STATUS,
+				    BIT(29) | BIT(27) | BIT(31) | BIT(23),
+				    !!(priv->trans_invert & XPON_SETTING_RX_SD_INV) * BIT(29) |
+				    !!(priv->trans_invert & XPON_SETTING_TX_SD_INV) * BIT(27) |
+				    !!(priv->trans_invert & XPON_SETTING_TX_FAULT_INV) * BIT(31) |
+				    !!(priv->trans_invert & XPON_SETTING_BURST_EN_INV) * BIT(23));
+		airoha_xpon_phy_write(priv, EN7580_XEPON_RX_CTRL, 0x80810300);
+	} else {
+		airoha_xpon_phy_rmw(priv, EN7580_PHY_SFP_LEVEL, GENMASK(2, 0), value);
+	}
 	value = !!(priv->trans_invert & XPON_SETTING_BURST_EN_INV) * BIT(8) |
 		!!(priv->trans_invert & XPON_SETTING_TX_FAULT_INV) * BIT(24);
 	airoha_xpon_phy_rmw(priv, EN7580_PHY_PMA_SETTING0, BIT(8) | BIT(24), value);
@@ -1041,7 +1093,7 @@ static int en7580_phy_power_on(struct airoha_xpon_phy *priv)
 	mutex_unlock(&soc->xgspon_lock);
 	dev_info(priv->dev, "EN7580 %s PHY powered; optical TX remains disabled\n",
 		 priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON ?
-		 "XGS-PON" : "XEPON bring-up");
+		 "XGS-PON" : "EPON/XEPON");
 	return 0;
 
 err_power:
@@ -1143,6 +1195,7 @@ static void en7580_phy_debugfs_init(struct airoha_xpon_phy *priv)
 
 static const struct xpon_link_mode en7580_modes[] = {
 	{ .tech = XPON_TECH_XGSPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 9953 },
+	{ .tech = XPON_TECH_EPON, .rx_rate_mbps = 1250, .tx_rate_mbps = 1250 },
 	{ .tech = XPON_TECH_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 10312 },
 	{ .tech = XPON_TECH_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 1250 },
 };

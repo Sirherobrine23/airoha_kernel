@@ -23,7 +23,7 @@ config XPON_PHY_AIROHA_EN7528
 	depends on ECONET || COMPILE_TEST
 
 config XPON_PHY_AIROHA_EN7580
-	tristate "EcoNet EN7580 XGS-PON/XEPON PHY"
+	tristate "EcoNet EN7580 EPON/XGS-PON/XEPON PHY"
 	default y
 	depends on ECONET || COMPILE_TEST
 
@@ -41,13 +41,13 @@ config XPON_PHY_AIROHA_AN758X
 	tristate
 
 config XPON_PHY_AIROHA_AN7581
-	tristate "Airoha AN7581 GPON/XGS-PON PHY"
+	tristate "Airoha AN7581 GPON/EPON/XGS-PON/XEPON PHY"
 	select XPON_PHY_AIROHA_AN758X
 	default y
 	depends on ARCH_AIROHA || COMPILE_TEST
 
 config XPON_PHY_AIROHA_AN7583
-	tristate "Airoha AN7583 GPON/XGS-PON PHY"
+	tristate "Airoha AN7583 GPON/EPON/XGS-PON/XEPON PHY"
 	select XPON_PHY_AIROHA_AN758X
 	default y
 	depends on ARCH_AIROHA || COMPILE_TEST

@@ -13,6 +13,10 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import sys
+
+sys.dont_write_bytecode = True
+import epon_hw
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -67,7 +71,10 @@ static bool xpon_tech_is_ieee(int tech) {return tech==2||tech==5;}
 '''
 
 MPCP_DEVICE = r'''
+struct airoha_xpon_match_data {bool has_10g,ieee_v2;};
+static const struct airoha_xpon_match_data legacy_data={},en7580_data={.has_10g=true},v2_data={.has_10g=true,.ieee_v2=true};
 struct airoha_xpon {
+ const struct airoha_xpon_match_data *data;
  bool started; struct xpon_link_mode mode; int lock, epon_lock;
  struct airoha_xpon_llid llid[32]; unsigned int registered_llids;
  unsigned long epon_retire_mask,epon_report_mask,epon_rearm_mask;
@@ -75,8 +82,7 @@ struct airoha_xpon {
  int epon_cmd_llid; unsigned long epon_cmd_deadline; void *dev; u8 epon_next_llid; bool epon_reset_pending;u16 epon_sync_time; void *xpon;
  u32 regs[512]; unsigned long retired; int last_registration, reports[32];
 };
-static bool is_xepon_mode(const struct xpon_link_mode *m) {return m->tech==5;}
-static unsigned ieee_llid_count(struct airoha_xpon *p) {return is_xepon_mode(&p->mode)?32:8;}
+static unsigned ieee_llid_count(const struct airoha_xpon *p) {return p->data->has_10g?32:8;}
 static u32 epon_rr(struct airoha_xpon *p,u32 off) {return p->regs[off/4];}
 static void epon_wr(struct airoha_xpon *p,u32 off,u32 v) {
  if(off==EPON_INT_STATUS || off==XEPON_EN7580_INT_STATUS3) p->regs[off/4]&=~v;
@@ -85,6 +91,7 @@ static void epon_wr(struct airoha_xpon *p,u32 off,u32 v) {
 }
 static struct net_device *xpon_device_netdev(void *p) {return (struct net_device *)p;}
 static int retire_failure=-1,reset_calls;
+static int airoha_eth_set_xpon_tcont_channel(struct net_device *n,unsigned c,bool en) {(void)n;(void)c;(void)en;return 0;}
 static int airoha_eth_xpon_retire_channel(struct net_device *ndev, int i) {if(i==retire_failure)return -5;((struct airoha_xpon*)ndev)->retired|=BIT(i);return 0;}
 static void xpon_report_llid(void *p,int id,int v,const u8 *mac,int state,bool admin,int channel) {(void)v;(void)mac;(void)admin;(void)channel;((struct airoha_xpon*)p)->reports[id-1]=state;}
 static void xpon_report_registration(void *p,int state) {((struct airoha_xpon*)p)->last_registration=state;}
@@ -99,7 +106,7 @@ static void epon_hw_stop(struct airoha_xpon *p) {(void)p;}
 
 MPCP_TESTS = r'''
 static void init(struct airoha_xpon *p,int tech) {
- memset(p,0,sizeof(*p));p->mode.tech=tech;p->started=true;p->epon_cmd_llid=-1;p->epon_sync_time=EPON_SYNC_TIME_DEFAULT;p->xpon=p;
+ memset(p,0,sizeof(*p));p->data=tech==5?&en7580_data:&legacy_data;p->mode.tech=tech;p->started=true;p->epon_cmd_llid=-1;p->epon_sync_time=EPON_SYNC_TIME_DEFAULT;p->xpon=p;
  p->regs[EPON_LLID_DSCVRY_CTRL/4]=DSCVRY_MPCP_CMD_DONE;
  p->regs[EPON_INT_EN/4]=0xffffffff;p->regs[XEPON_EN7580_INT_EN3/4]=0xffffff;
 }
@@ -163,7 +170,10 @@ int main(void) {
  assert(p.reports[0]==XPON_LINK_REGISTERING && p.last_registration==0);
  retire_failure=-1;epon_retire_work_fn(&p.epon_retire_work);
  assert(!p.epon_reset_pending && reset_calls==resets+1 && p.retired==0xff);
- puts("MPCP: failed channel retirement blocks reset/rearm until successful retry PASS");return 0;
+ puts("MPCP: failed channel retirement blocks reset/rearm until successful retry PASS");
+ init(&p,2);p.data=&v2_data;request(&p,31);registration(&p,31,MPCP_REG_ACK,true);complete(&p,EPON_INT_REG_ACK_DONE);
+ assert(p.llid[31].valid);irq(&p,EPON_INT_MPCP_TIMEOUT);epon_retire_work_fn(&p.epon_retire_work);
+ assert(p.retired==0xffffffffUL);puts("MPCP: AN7581/AN7583 1G supports 32 LLIDs and full-channel recovery PASS");return 0;
 }
 '''
 
@@ -185,6 +195,7 @@ OAM_SHIM = r'''
 #include <stdlib.h>
 #include <string.h>
 typedef uint8_t u8;typedef uint16_t u16;typedef uint32_t u32;typedef uint64_t u64;typedef int16_t s16;typedef int64_t s64;
+static s64 div_s64(s64 dividend,int32_t divisor) {return dividend/divisor;}
 #define BIT(n) (1UL<<(n))
 #define min_t(t,a,b) ((t)(a)<(t)(b)?(t)(a):(t)(b))
 #define max_t(t,a,b) ((t)(a)>(t)(b)?(t)(a):(t)(b))
@@ -245,15 +256,19 @@ struct xpon_mac_ops {
  int (*get_report)(struct xpon_device*,u16,struct xpon_report_config*);
  int (*set_report)(struct xpon_device*,u16,const struct xpon_report_config*);
 };
-struct xpon_device {struct {bool ctc_extension;} cfg;struct net_device netdev;struct {u8 mac_addr[6];} llids[32];
+struct xpon_link_mode {int tech;};
+#define XPON_TECH_XEPON 5
+struct xpon_device {int tech;struct {bool ctc_extension;} cfg;struct net_device netdev;struct {u8 mac_addr[6];} llids[32];
  struct {bool admin_enabled;} unis[4];int uni_count;struct {int owner;} oam_chan;const struct xpon_mac_ops *ops;};
 static struct net_device *xpon_device_netdev(struct xpon_device *p) {return &p->netdev;}
+static void xpon_device_get_mode(struct xpon_device *p,struct xpon_link_mode *m) {m->tech=p->tech;}
 static struct xpon_identity identity={.loid="example-loid",.loid_password="pw"};
 static void xpon_device_get_identity(struct xpon_device *p,struct xpon_identity *id) {(void)p;*id=identity;}
-static int xpon_optical_get_telemetry(struct xpon_device *p,struct xpon_optical_telemetry *t) {(void)p;t->temp_mc=-1000;return 0;}
+static struct xpon_optical_telemetry telemetry={.temp_mc=-1000};
+static int xpon_optical_get_telemetry(struct xpon_device *p,struct xpon_optical_telemetry *t) {(void)p;*t=telemetry;return 0;}
 static int xpon_uni_set_admin(struct xpon_device *p,u16 id,bool en) {if(!id||id>p->uni_count)return -1;p->unis[id-1].admin_enabled=en;return 0;}
 static void xpon_queue_event(struct xpon_device *p,int event) {(void)p;(void)event;}
-static u8 sent[256];static size_t sent_len;static int sent_count,key_calls;static u8 key_value[3],key_index;
+static u8 sent[256];static size_t sent_len;static int sent_count,key_calls;static u8 key_value[9],key_index;static size_t key_length;
 static int xpon_ctrl_tx(void *ch,const void *data,size_t n,u16 id,u32 flags) {(void)ch;(void)id;(void)flags;memcpy(sent,data,n);sent_len=n;sent_count++;return 0;}
 static void get_random_bytes(void *p,size_t n) {static u8 seq=1;memset(p,seq++,n);}
 struct oam_link_ctx;
@@ -265,10 +280,21 @@ OAM_TESTS = r'''
 static struct xpon_report_config db[3][8];static int set_calls,fail_at;
 static int get_report(struct xpon_device *p,u16 id,struct xpon_report_config *c) {(void)p;(void)id;*c=db[c->set][c->queue];return 0;}
 static int set_report(struct xpon_device *p,u16 id,const struct xpon_report_config *c) {(void)p;(void)id;if(++set_calls==fail_at)return -1;db[c->set][c->queue]=*c;return 0;}
-static int set_key(struct xpon_device *p,u16 id,u8 idx,const u8 *key,size_t n) {(void)p;assert(id==2&&n==3);key_calls++;key_index=idx;memcpy(key_value,key,3);return 0;}
+static int set_key(struct xpon_device *p,u16 id,u8 idx,const u8 *key,size_t n) {(void)p;assert(id==2&&(n==3||n==9));key_calls++;key_index=idx;key_length=n;memcpy(key_value,key,n);return 0;}
 int main(void) {
  struct xpon_mac_ops ops={set_key,get_report,set_report};struct xpon_device xp={.cfg.ctc_extension=true,.uni_count=2,.ops=&ops};
  struct xpon_oam_ctx ctx={.xpon=&xp};struct oam_link_ctx *lc=&ctx.links[1];u8 info[44]={0};
+ const struct {int temp_mc;u16 encoded;} temperatures[]={
+  {0,0},{1000,0x100},{-1000,0xff00},{1250,0x140},{-1250,0xfec0},
+  {1,0},{-1,0},{3907,1000},{-3907,0xfc18},
+  {127999,0x7fff},{128000,0x7fff},{-128000,0x8000},{-128001,0x8000},
+  {INT32_MAX,0x7fff},{INT32_MIN,0x8000}};
+ for(size_t i=0;i<sizeof(temperatures)/sizeof(temperatures[0]);i++) {
+  u8 ddm[10]={};telemetry.temp_mc=temperatures[i].temp_mc;
+  assert(ctc_get_variable(&xp,0,CTC_EXT_ATTR,CTC_LEAF_OPTICAL_DDM,ddm)==10);
+  assert(get_unaligned_be16(ddm)==temperatures[i].encoded);
+ }
+ puts("CTC DDM: signed temperature scaling, truncation and saturation PASS");
  lc->local_rev=1;lc->up=true;memcpy(xp.llids[1].mac_addr,"abcdef",6);oam_build_local_info(&ctx,lc);
  memcpy(info,lc->local_info,16);info[9]=0x22;
  assert(oam_parse_info(&ctx,lc,info,17,OAM_FLAG_LOCAL_STABLE));assert(lc->state!=XPON_OAM_DISC_SEND_ANY);
@@ -287,9 +313,13 @@ int main(void) {
  assert(get_unaligned_be16(sent+23)==37);assert(!memcmp(sent+26,"example-loid",12));assert(!memcmp(sent+50,"pw",2));
  u8 success[]={CTC_AUTH,3,0,0};xpon_oam_ctc_handle(&ctx,2,success,sizeof(success));assert(lc->loid_authenticated);
  u8 failure[]={CTC_AUTH,4,0,1,2};xpon_oam_ctc_handle(&ctx,2,failure,sizeof(failure));assert(!lc->loid_authenticated);
- u8 churn[]={CTC_CHURNING,0,0};xpon_oam_ctc_handle(&ctx,2,churn,sizeof(churn));assert(key_calls==1&&key_index==1);
+ u8 churn[]={CTC_CHURNING,0,0};xpon_oam_ctc_handle(&ctx,2,churn,sizeof(churn));assert(key_calls==1&&key_index==1&&key_length==3);
  u8 original[3];memcpy(original,key_value,3);xpon_oam_ctc_handle(&ctx,2,churn,sizeof(churn));assert(key_calls==2&&!memcmp(original,key_value,3));
  churn[2]=1;xpon_oam_ctc_handle(&ctx,2,churn,sizeof(churn));assert(key_index==0&&memcmp(original,key_value,3));
+ xp.tech=XPON_TECH_XEPON;churn[2]=0;xpon_oam_ctc_handle(&ctx,2,churn,sizeof(churn));
+ assert(key_length==9&&sent_len==60&&key_index==1&&!memcmp(sent+24,key_value,9));u8 xepon_key[9];memcpy(xepon_key,key_value,9);
+ xpon_oam_ctc_handle(&ctx,2,churn,sizeof(churn));assert(!memcmp(xepon_key,key_value,9));xp.tech=0;
+ puts("CTC: XEPON nine-byte key loading, reply length and retry idempotence PASS");
  puts("CTC: LOID length, auth success/failure, inactive key and retry idempotence PASS");
  u8 badset[]={CTC_SET_REQ,CTC_EXT_ATTR,0,0x99,1,1,0};xpon_oam_ctc_handle(&ctx,2,badset,sizeof(badset));assert(sent[25]==CTC_BAD_PARAMETER);
  u8 set[]={CTC_SET_REQ,CTC_OBJECT_V1,0,1,1,2,CTC_STD_ACTION,0,5,4,0,0,0,1,0};
@@ -375,6 +405,10 @@ def sources():
     regs = (ROOT / "drivers/net/ethernet/airoha/airoha_xpon.h").read_text()
     header = section(regs, "/* EPON / XEPON MAC registers", "#define XEPON_MAX_LLID")
     header += "#define XEPON_MAX_LLID 32\n"
+    yield "registers", epon_hw.source(mac, header)
+    yield "phy", epon_hw.phy_source(ROOT)
+    yield "en7580", epon_hw.en7580_source(ROOT)
+    yield "fe", epon_hw.fe_source(ROOT)
     phase = section(mac, "enum airoha_epon_phase", "struct airoha_xpon {")
     funcs = section(mac, "static u32 epon_llid_off", "static int epon_program_mac")
     funcs += section(mac, "/* All MPCP commands", "static int epon_hw_prepare")
