@@ -8,6 +8,44 @@
 
 #include "airoha_eth.h"
 
+const struct airoha_xpon_service_cfg *
+airoha_xpon_match_service(const struct airoha_xpon_service_table *table, bool vlan_valid,
+			  u16 vlan_id, bool pcp_valid, u8 pcp)
+{
+	const struct airoha_xpon_service_cfg *best = NULL;
+	int best_score = -1;
+	int i;
+
+	for (i = 0; i < AIROHA_XPON_MAX_SERVICES; i++) {
+		const struct airoha_xpon_service_cfg *service;
+		int score;
+
+		service = &table->rules[i];
+		if (!service->valid)
+			continue;
+		if (!service->vlan_valid && !service->pcp_valid) {
+			if (service->default_service && best_score < 0) {
+				best = service;
+				best_score = 0;
+			}
+			continue;
+		}
+		if (service->vlan_valid && (!vlan_valid || service->vlan_id != vlan_id))
+			continue;
+		if (service->pcp_valid && (!pcp_valid || service->pcp != pcp))
+			continue;
+		score = (service->vlan_valid ? 2 : 0) + (service->pcp_valid ? 1 : 0);
+		if (score > best_score) {
+			best = service;
+			best_score = score;
+			if (best_score == 3)
+				break;
+		}
+	}
+
+	return best;
+}
+
 static bool airoha_xpon_vlan_overlap(const struct xpon_vlan_rule *a,
 				     const struct xpon_vlan_rule *b)
 {
