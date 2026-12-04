@@ -4349,6 +4349,10 @@ static netdev_tx_t __econet_qdma_xmit(struct sk_buff *skb, struct net_device *de
 		}
 	}
 
+	if (xpon && !xpon_info.oam && port->xpon_netlink &&
+	    airoha_xpon_mode_is_ieee(READ_ONCE(port->xpon_mode)) &&
+	    !xpon_netdev_llid_registered(port->xpon_netlink, xpon_info.tcont))
+		goto drop;
 	qid = skb_get_queue_mapping(skb);
 	if (xpon) {
 		/* PWAN_FETxMsg_T on EN751221: queue[2:0], channel[10:3],
@@ -7040,6 +7044,10 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
 			xpon = &classified;
 		}
 	}
+	if (xpon && !xpon_oam && dev->xpon_netlink &&
+	    airoha_xpon_mode_is_ieee(READ_ONCE(dev->xpon_mode)) &&
+	    !xpon_netdev_llid_registered(dev->xpon_netlink, xpon->tcont))
+		goto error;
 	/* Logical xPON endpoints can submit directly, bypassing the core's
 	 * feature checks. Keep their packets within the same single-buffer
 	 * contract as ordinary GDM2 TX; GSO must be segmented before entry.

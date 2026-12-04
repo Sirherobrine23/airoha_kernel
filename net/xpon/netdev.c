@@ -211,6 +211,27 @@ void xpon_netdev_update_carrier(struct xpon_device *xpon)
 	}
 }
 
+bool xpon_netdev_llid_registered(struct xpon_netdev_link *link, u8 channel)
+{
+	struct xpon_device *xpon;
+	unsigned int i;
+
+	if (IS_ERR_OR_NULL(link))
+		return false;
+	xpon = READ_ONCE(link->xpon);
+	if (!xpon || READ_ONCE(xpon->unregistering))
+		return false;
+	for (i = 0; i < xpon->limits.max_llids; i++) {
+		struct xpon_llid_info *llid = &xpon->llids[i];
+
+		if (READ_ONCE(llid->state) == XPON_LINK_REGISTERED &&
+		    READ_ONCE(llid->hw_channel) == channel)
+			return true;
+	}
+	return false;
+}
+EXPORT_SYMBOL_GPL(xpon_netdev_llid_registered);
+
 int xpon_netdev_ctrl_xmit(struct xpon_device *xpon, struct sk_buff *skb,
 			  u16 port_id, u8 channel, u32 flags)
 {
@@ -220,7 +241,22 @@ int xpon_netdev_ctrl_xmit(struct xpon_device *xpon, struct sk_buff *skb,
 		dev_kfree_skb_any(skb);
 		return -ENODEV;
 	}
+	if (flags & XPON_CTRL_F_OAM) {
+		struct xpon_llid_info *llid;
+
+		if (!port_id || port_id > xpon->limits.max_llids)
+			goto bad_link;
+		llid = &xpon->llids[port_id - 1];
+		if (READ_ONCE(llid->state) != XPON_LINK_REGISTERED)
+			goto bad_link;
+		channel = READ_ONCE(llid->hw_channel);
+		/* IEEE descriptors select the LLID by channel, not the GEM field. */
+		port_id = 0;
+	}
 	return link->ops->ctrl_xmit(link->netdev, skb, port_id, channel, flags);
+bad_link:
+	dev_kfree_skb_any(skb);
+	return -ENOLINK;
 }
 
 bool xpon_netdev_rx_ctrl(struct xpon_netdev_link *link, struct sk_buff *skb,
@@ -244,6 +280,22 @@ bool xpon_netdev_rx_ctrl(struct xpon_netdev_link *link, struct sk_buff *skb,
 		return true;
 	}
 	if (flags & XPON_CTRL_F_OAM) {
+		unsigned int i;
+
+		/* The descriptor contains a hardware channel, not a local link ID. */
+		for (i = 0; i < xpon->limits.max_llids; i++) {
+			struct xpon_llid_info *llid = &xpon->llids[i];
+
+			if (READ_ONCE(llid->state) == XPON_LINK_REGISTERED &&
+			    READ_ONCE(llid->hw_channel) == channel) {
+				port_id = i + 1;
+				break;
+			}
+		}
+		if (i == xpon->limits.max_llids) {
+			dev_kfree_skb_any(skb);
+			return true;
+		}
 		xpon_ctrl_rx(&xpon->oam_chan, skb, port_id, flags);
 		return true;
 	}
@@ -266,6 +318,24 @@ bool xpon_netdev_rx_data(struct xpon_netdev_link *link, struct sk_buff *skb,
 
 	ep_type = xpon_mode_is_ieee(xpon) ? XPON_ENDPOINT_LLID :
 					    XPON_ENDPOINT_GEM;
+	if (ep_type == XPON_ENDPOINT_LLID) {
+		unsigned int i;
+
+		for (i = 0; i < xpon->limits.max_llids; i++) {
+			struct xpon_llid_info *llid = &xpon->llids[i];
+
+			if (READ_ONCE(llid->state) == XPON_LINK_REGISTERED &&
+			    READ_ONCE(llid->hw_channel) == channel) {
+				/* Use the stable local ID across OLT LLID reassignment. */
+				wire_id = i + 1;
+				break;
+			}
+		}
+		if (i == xpon->limits.max_llids) {
+			dev_kfree_skb_any(skb);
+			return true;
+		}
+	}
 	return xpon_endpoint_deliver(xpon, ep_type, wire_id, skb);
 }
 EXPORT_SYMBOL_GPL(xpon_netdev_rx_data);

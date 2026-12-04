@@ -12,6 +12,11 @@ static unsigned long xpon_ep_rx_key(u8 type, u16 wire_id)
 	return ((unsigned long)type << 16) | wire_id;
 }
 
+static u16 xpon_ep_rx_id(const struct xpon_endpoint_config *cfg)
+{
+	return cfg->type == XPON_ENDPOINT_LLID ? cfg->link_id : cfg->wire_id;
+}
+
 static bool xpon_endpoint_ready(struct xpon_endpoint *ep)
 {
 	struct xpon_device *xpon = ep->xpon;
@@ -138,11 +143,11 @@ int xpon_endpoint_set(struct xpon_device *xpon,
 			return ret;
 	}
 
-	rx_key = xpon_ep_rx_key(resolved.type, resolved.wire_id);
+	rx_key = xpon_ep_rx_key(resolved.type, xpon_ep_rx_id(&resolved));
 	ep = xa_load(&xpon->endpoints, resolved.id);
 	if (ep) {
 		unsigned long old_key =
-			xpon_ep_rx_key(ep->config.type, ep->config.wire_id);
+			xpon_ep_rx_key(ep->config.type, xpon_ep_rx_id(&ep->config));
 		struct xpon_endpoint *dup = xa_load(&xpon->rx_endpoints, rx_key);
 
 		if (dup && dup != ep)
@@ -161,7 +166,7 @@ int xpon_endpoint_set(struct xpon_device *xpon,
 
 	scnprintf(name, sizeof(name), "pon%u_%s%u", xpon->id,
 		  resolved.type == XPON_ENDPOINT_LLID ? "llid" : "gem",
-		  resolved.wire_id);
+		  xpon_ep_rx_id(&resolved));
 	ndev = alloc_netdev(sizeof(*ep), name, NET_NAME_PREDICTABLE,
 			    xpon_endpoint_setup);
 	if (!ndev)
@@ -216,7 +221,7 @@ int xpon_endpoint_delete(struct xpon_device *xpon, u32 id)
 		return -ENOENT;
 
 	xa_erase(&xpon->rx_endpoints,
-		 xpon_ep_rx_key(ep->config.type, ep->config.wire_id));
+		 xpon_ep_rx_key(ep->config.type, xpon_ep_rx_id(&ep->config)));
 	synchronize_net();
 
 	if (ep->config.type == XPON_ENDPOINT_GEM) {
@@ -252,6 +257,10 @@ void xpon_endpoints_update_carrier(struct xpon_device *xpon)
 
 	rcu_read_lock();
 	xa_for_each(&xpon->endpoints, idx, ep) {
+		if (ep->config.type == XPON_ENDPOINT_LLID && ep->config.link_id &&
+		    ep->config.link_id <= XPON_MAX_LLIDS_SW)
+			WRITE_ONCE(ep->config.wire_id,
+				   READ_ONCE(xpon->llids[ep->config.link_id - 1].llid));
 		if (xpon_endpoint_ready(ep))
 			netif_carrier_on(ep->netdev);
 		else
@@ -267,7 +276,7 @@ bool xpon_endpoint_deliver(struct xpon_device *xpon, u8 type, u16 wire_id,
 
 	rcu_read_lock();
 	ep = xa_load(&xpon->rx_endpoints, xpon_ep_rx_key(type, wire_id));
-	if (!ep || !netif_running(ep->netdev)) {
+	if (!ep || !netif_running(ep->netdev) || !xpon_endpoint_ready(ep)) {
 		rcu_read_unlock();
 		return false;
 	}

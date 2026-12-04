@@ -953,6 +953,8 @@ void xpon_report_llid(struct xpon_device *xpon, u16 link_id, u16 llid,
 	if (mac_addr)
 		ether_addr_copy(info->mac_addr, mac_addr);
 	now_reg = info->state == XPON_LINK_REGISTERED;
+	if (!now_reg)
+		memset(&info->crypto, 0, sizeof(info->crypto));
 	mutex_unlock(&xpon->prov_lock);
 
 	if (was_reg != now_reg)

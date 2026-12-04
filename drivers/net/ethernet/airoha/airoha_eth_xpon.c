@@ -744,14 +744,20 @@ static int airoha_xpon_ndev_ctrl_xmit(struct net_device *netdev,
 				      struct sk_buff *skb, u16 port_id,
 				      u8 channel, u32 flags)
 {
-	return airoha_eth_xmit_xpon_oam(netdev, skb, channel, port_id);
+	int ret = airoha_eth_xmit_xpon_oam(netdev, skb, channel, port_id);
+
+	/* Failed submissions leave ownership with the caller. */
+	if (ret)
+		dev_kfree_skb_any(skb);
+	return ret;
 }
 
 static netdev_tx_t
 airoha_xpon_ndev_data_xmit(struct net_device *netdev, struct sk_buff *skb,
 			   const struct xpon_endpoint_config *ep)
 {
-	return airoha_eth_xmit_xpon_data(netdev, skb, ep->channel, ep->wire_id,
+	return airoha_eth_xmit_xpon_data(netdev, skb, ep->channel,
+					 ep->type == XPON_ENDPOINT_LLID ? 0 : ep->wire_id,
 					 ep->queue);
 }
 
