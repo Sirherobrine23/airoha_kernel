@@ -77,12 +77,12 @@ static void omci_note_fake_response(struct xpon_omci_ctx *ctx, u8 mt,
 		omci_find_class_profile(ctx->profile_effective, class_id);
 
 	ctx->fake_responses++;
-	dev_info_ratelimited(ctx->xpon->parent,
-			     "xpon%u: OMCI fake OK: mt=%u class=%u(%s) inst=0x%04x orig_rc=%u (profile=%s fake=%u perm=%u)\n",
-			     ctx->xpon->id, mt, class_id,
-			     desc ? desc->name : "unknown", entity_id, orig_rc,
-			     xpon_omci_profile_name(ctx->profile_effective),
-			     fake, permissive);
+	dev_dbg(ctx->xpon->parent,
+		"xpon%u: OMCI fake OK: mt=%u class=%u(%s) inst=0x%04x orig_rc=%u (profile=%s fake=%u perm=%u)\n",
+		ctx->xpon->id, mt, class_id,
+		desc ? desc->name : "unknown", entity_id, orig_rc,
+		xpon_omci_profile_name(ctx->profile_effective),
+		fake, permissive);
 }
 
 static void omci_send_ani_g_test_result(struct xpon_omci_ctx *ctx,
@@ -562,11 +562,11 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 		const struct omci_me_class_desc *err_desc =
 			omci_find_class_profile(ctx->profile_effective, class_id);
 
-		dev_warn_ratelimited(xpon->parent,
-				     "xpon%u: OMCI error rsp: mt=%u class=%u(%s) inst=0x%04x rc=%u\n",
-				     xpon->id, mt, class_id,
-				     err_desc ? err_desc->name : "unknown",
-				     entity_id, *rc_out);
+		dev_dbg(xpon->parent,
+			"xpon%u: OMCI error rsp: mt=%u class=%u(%s) inst=0x%04x rc=%u\n",
+			xpon->id, mt, class_id,
+			err_desc ? err_desc->name : "unknown",
+			entity_id, *rc_out);
 	}
 
 	if (extended) {

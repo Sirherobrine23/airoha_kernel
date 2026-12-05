@@ -585,8 +585,8 @@ static void gpon_ploam_set_eqd_o4(struct xpon_device *xpon,
 	p->bit_delay = bit_delay;
 	p->gpon_eqd = (byte_delay & ~7U) | (bit_delay & 7U);
 	gpon_wr(p, GPON_EQD, byte_delay);
-	dev_info(p->dev, "GPON O4 EqD: byte_delay=%u bit_delay=%u eqd=%u\n",
-		 byte_delay, bit_delay, p->gpon_eqd);
+	dev_dbg(p->dev, "GPON O4 EqD: byte_delay=%u bit_delay=%u eqd=%u\n",
+		byte_delay, bit_delay, p->gpon_eqd);
 }
 
 static void gpon_ploam_adjust_eqd_o5(struct xpon_device *xpon, u32 new_eqd)
@@ -657,10 +657,10 @@ static int gpon_ploam_set_overhead(struct xpon_device *xpon,
 		eff_guard = GPON_PHY_GUARD_BIT_NUM;
 	}
 
-	dev_info(p->dev,
-		 "GPON overhead: guard=%u(eff=%u) t1=%u t2=%u t3=%u delim=%02x:%02x:%02x delay_mode=%u delay=%u\n",
-		 guard_bits, eff_guard, t1_pbits, t2_pbits, t3_pbits,
-		 delim[0], delim[1], delim[2], delay_mode, delay_time);
+	dev_dbg(p->dev,
+		"GPON overhead: guard=%u(eff=%u) t1=%u t2=%u t3=%u delim=%02x:%02x:%02x delay_mode=%u delay=%u\n",
+		guard_bits, eff_guard, t1_pbits, t2_pbits, t3_pbits,
+		delim[0], delim[1], delim[2], delay_mode, delay_time);
 
 	gpon_wr(p, GPON_PLOu_GUARD_BIT, eff_guard);
 	gpon_wr(p, GPON_PLOu_PRMBL_TYPE1_2, ((u32)t1_pbits << 16) | t2_pbits);
@@ -691,7 +691,7 @@ static void gpon_ploam_set_t3_preamble(struct xpon_device *xpon,
 {
 	struct airoha_xpon *p = xpon_device_priv(xpon);
 
-	dev_info(p->dev, "GPON T3 preamble: O3=%u O5=%u\n", o3_t3, o5_t3);
+	dev_dbg(p->dev, "GPON T3 preamble: O3=%u O5=%u\n", o3_t3, o5_t3);
 	gpon_wr(p, GPON_PLOu_PRMBL_TYPE3,
 		BIT(24) | ((u32)o5_t3 << 8) | o3_t3);
 }
@@ -752,6 +752,14 @@ static void gpon_ploam_state_changed(struct xpon_device *xpon,
 {
 	struct airoha_xpon *p = xpon_device_priv(xpon);
 
+	if (p->gpon_o5 && state != GPON_O5_OPERATION)
+		dev_dbg(p->dev,
+			"GPON leaving O5->O%u: tx_bst=%u tx_gem=%u rx_gem=%u eqd=%u(bit=%u) omci_id=%#x\n",
+			state, gpon_rr(p, GPON_DBG_TX_BST_CNT),
+			gpon_rr(p, GPON_DBG_TX_GEM_CNT),
+			gpon_rr(p, GPON_DBG_RX_GEM_CNT),
+			gpon_rr(p, GPON_EQD), p->bit_delay,
+			gpon_rr(p, GPON_OMCI_ID));
 	gpon_wr(p, GPON_ACTIVATION_ST, state);
 	p->gpon_o5 = (state == GPON_O5_OPERATION);
 
@@ -836,11 +844,11 @@ static void gpon_irq_work_fn(struct work_struct *work)
 			xpon_phy_get_stats(phy, &pstats,
 					   XPON_PHY_STAT_F_TX_FRAMES);
 
-		dev_info(p->dev,
-			 "GPON activation diag: irq=%#x act=%u sn=%08x%08x guard=%#x t12=%#x t3=%#x rsp=%#x mac_tx_bst=%u phy_tx_bst=%u\n",
-			 diag, gpon_rr(p, GPON_ACTIVATION_ST) & 0x7,
-			 gpon_rr(p, GPON_VENDOR_ID), gpon_rr(p, GPON_VS_SN),
-			 gpon_rr(p, GPON_PLOu_GUARD_BIT),
+		dev_dbg(p->dev,
+			"GPON activation diag: irq=%#x act=%u sn=%08x%08x guard=%#x t12=%#x t3=%#x rsp=%#x mac_tx_bst=%u phy_tx_bst=%u\n",
+			diag, gpon_rr(p, GPON_ACTIVATION_ST) & 0x7,
+			gpon_rr(p, GPON_VENDOR_ID), gpon_rr(p, GPON_VS_SN),
+			gpon_rr(p, GPON_PLOu_GUARD_BIT),
 			 gpon_rr(p, GPON_PLOu_PRMBL_TYPE1_2),
 			 gpon_rr(p, GPON_PLOu_PRMBL_TYPE3),
 			 gpon_rr(p, GPON_RSP_TIME),
@@ -1930,9 +1938,9 @@ static int airoha_mac_set_omcc(struct xpon_device *xpon, u16 gem_port_id,
 			if (!ret) {
 				gpon_wr(p, GPON_OMCI_ID,
 					OMCI_PORT_VLD | (gem_port_id & OMCI_GPID_MASK));
-				dev_info(p->dev,
-					 "GPON OMCC enabled: onu=%u tcont=0 gem=%u\n",
-					 onu_id, gem_port_id);
+				dev_dbg(p->dev,
+					"GPON OMCC enabled: onu=%u tcont=0 gem=%u\n",
+					onu_id, gem_port_id);
 			} else {
 				gpon_set_tcont_hw(p, 0, 0, false);
 			}
@@ -1940,8 +1948,8 @@ static int airoha_mac_set_omcc(struct xpon_device *xpon, u16 gem_port_id,
 			gpon_wr(p, GPON_OMCI_ID, 0);
 			gpon_set_gem_hw(p, gem_port_id, false, false);
 			gpon_set_tcont_hw(p, 0, 0, false);
-			dev_info(p->dev, "GPON OMCC disabled: gem=%u\n",
-				 gem_port_id);
+			dev_dbg(p->dev, "GPON OMCC disabled: gem=%u\n",
+				gem_port_id);
 		}
 	} else if (is_xgs_mode(&p->mode)) {
 		if (valid) {
@@ -1980,10 +1988,10 @@ static int airoha_mac_set_port_crypto(struct xpon_device *xpon,
 				      cfg->port_id < GPON_MAX_GEM_ID &&
 				      test_bit(cfg->port_id, p->encrypted_gems));
 		if (!ret)
-			dev_info(p->dev, "GPON GEM crypto: port=%u encrypted=%u\n",
-				 cfg->port_id,
-				 cfg->port_id < GPON_MAX_GEM_ID &&
-				 test_bit(cfg->port_id, p->encrypted_gems));
+			dev_dbg(p->dev, "GPON GEM crypto: port=%u encrypted=%u\n",
+				cfg->port_id,
+				cfg->port_id < GPON_MAX_GEM_ID &&
+				test_bit(cfg->port_id, p->encrypted_gems));
 	} else if (is_xgs_mode(&p->mode)) {
 		ret = xgs_set_gem_hw(p, cfg->port_id, true, enc);
 	}

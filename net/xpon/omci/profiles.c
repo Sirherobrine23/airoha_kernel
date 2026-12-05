@@ -245,12 +245,12 @@ void xpon_omci_profile_refresh(struct xpon_omci_ctx *ctx)
 		omci_mib_reconcile_profile(ctx, old_profile, effective);
 
 	if (old_profile != effective || old_quirks != ctx->profile_quirks) {
-		dev_info(xpon->parent,
-			 "xpon%u: OMCI OLT profile: configured=%s effective=%s forced=%s quirks=0x%x olt_vendor=%s\n",
-			 xpon->id, xpon_omci_profile_name(cfg_prof),
-			 xpon_omci_profile_name(effective),
-			 xpon_omci_profile_name(force_prof),
-			 ctx->profile_quirks,
-			 ctx->olt_g.valid ? ctx->olt_g.vendor_id : "unknown");
+		dev_dbg(xpon->parent,
+			"xpon%u: OMCI OLT profile: configured=%s effective=%s forced=%s quirks=0x%x olt_vendor=%s\n",
+			xpon->id, xpon_omci_profile_name(cfg_prof),
+			xpon_omci_profile_name(effective),
+			xpon_omci_profile_name(force_prof),
+			ctx->profile_quirks,
+			ctx->olt_g.valid ? ctx->olt_g.vendor_id : "unknown");
 	}
 }

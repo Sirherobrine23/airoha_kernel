@@ -105,15 +105,27 @@ static void ploam_gpon_set_state_locked(struct xpon_device *xpon,
 
 	WRITE_ONCE(p->state, st);
 
-	/* Gate TX in O1/O2/O7; release and re-arm TX when entering O3 */
-	if (st == GPON_O1_INITIAL || st == GPON_O2_STANDBY ||
-	    st == GPON_O7_EMERGENCY_STOP) {
+	/*
+	 * Gate both PHY and BoB TX in O1/O7. Keep the BoB laser driver armed
+	 * across O2<->O3/O4/O5 standby transitions and gate only the PHY TX
+	 * path in O2, avoiding 40-140 ms blocking I2C rearm stalls during
+	 * Deactivate_ONU-ID -> Upstream_Overhead -> Assign_ONU-ID bursts.
+	 */
+	if (st == GPON_O1_INITIAL || st == GPON_O7_EMERGENCY_STOP) {
 		ploam_set_tx_gate(xpon, false);
-		if (st == GPON_O2_STANDBY && xpon->phy)
+	} else if (st == GPON_O2_STANDBY) {
+		if (xpon->phy)
 			xpon_phy_set_gpon_bit_delay(xpon->phy, 0);
+		if (prev == GPON_O1_INITIAL || prev == GPON_O7_EMERGENCY_STOP)
+			ploam_set_tx_gate(xpon, true);
+		if (xpon->phy)
+			xpon_phy_set_tx_enable(xpon->phy, false);
 	} else if (st == GPON_O3_SERIAL_NUMBER &&
-		   (prev == GPON_O1_INITIAL || prev == GPON_O2_STANDBY ||
-		    prev == GPON_O7_EMERGENCY_STOP)) {
+		   prev == GPON_O2_STANDBY) {
+		if (xpon->phy)
+			xpon_phy_set_tx_enable(xpon->phy, true);
+	} else if (st == GPON_O3_SERIAL_NUMBER &&
+		   (prev == GPON_O1_INITIAL || prev == GPON_O7_EMERGENCY_STOP)) {
 		ploam_set_tx_gate(xpon, true);
 	}
 
@@ -152,8 +164,8 @@ static void ploam_gpon_set_state_locked(struct xpon_device *xpon,
 		dev_info(xpon->parent, "xpon%u: GPON O5 operational (ONU-ID=%u)\n",
 			 xpon->id, p->onu_id);
 	else
-		dev_info(xpon->parent, "xpon%u: GPON state -> O%u\n",
-			 xpon->id, st);
+		dev_dbg(xpon->parent, "xpon%u: GPON state -> O%u\n",
+			xpon->id, st);
 
 	xpon_report_registration(xpon, gpon_to_reg_state(st));
 }
@@ -183,6 +195,8 @@ static void ploam_gpon_deactivate_locked(struct xpon_device *xpon,
 		hops->gpon_deactivate(xpon);
 	if (hops && hops->gpon_set_onu_id)
 		hops->gpon_set_onu_id(xpon, GPON_PLOAM_ONU_UNASSIGNED);
+	if (xpon->phy)
+		xpon_phy_set_gpon_bit_delay(xpon->phy, 0);
 
 	xpon_rules_clear_origin(xpon, XPON_UAPI_RULE_OMCI);
 	xpon_status_clear_tables(xpon);
@@ -205,8 +219,12 @@ static void ploam_gpon_send_ack_locked(struct xpon_device *xpon,
 	ack.content[2] = down->msg_id;
 	memcpy(&ack.content[3], down->content, 7);
 
-	if (!hops->gpon_send_upstream(xpon, &ack, 1))
-		xpon->ploam.tx_messages++;
+	dev_dbg(xpon->parent,
+		"xpon%u: PLOAM_TX ack onu=%u msg_id=0x%02x content=%10phN\n",
+		xpon->id, ack.onu_id, ack.msg_id, ack.content);
+	/* ITU-T G.984.3 Table 9-3 requires Acknowledge to be repeated 3x. */
+	if (!hops->gpon_send_upstream(xpon, &ack, 3))
+		xpon->ploam.tx_messages += 3;
 }
 
 static void ploam_xgs_set_state_locked(struct xpon_device *xpon,
@@ -579,13 +597,13 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 			break;
 
 		if (!memcmp(&msg->content[1], id.serial_number, XPON_SN_LEN)) {
-			dev_info(xpon->parent,
-				 "xpon%u: GPON Assign_ONU-ID=%u (SN %8phN)\n",
-				 xpon->id, assigned, &msg->content[1]);
 			WRITE_ONCE(p->onu_id, assigned);
-			ploam_gpon_set_state_locked(xpon, GPON_O4_RANGING);
 			if (hops && hops->gpon_set_onu_id)
 				hops->gpon_set_onu_id(xpon, assigned);
+			ploam_gpon_set_state_locked(xpon, GPON_O4_RANGING);
+			dev_dbg(xpon->parent,
+				"xpon%u: GPON Assign_ONU-ID=%u (SN %8phN)\n",
+				xpon->id, assigned, &msg->content[1]);
 		} else {
 			dev_info_ratelimited(xpon->parent,
 					     "xpon%u: GPON Assign_ONU-ID=%u ignored (SN %8phN != %8phN)\n",
@@ -691,7 +709,9 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 		bool has_pw = false;
 		int i;
 
-		if (msg->onu_id != p->onu_id || p->state != GPON_O5_OPERATION)
+		if (msg->onu_id != p->onu_id ||
+		    (p->state != GPON_O4_RANGING &&
+		     p->state != GPON_O5_OPERATION))
 			break;
 		for (i = 0; i < XPON_PASSWORD_LEN; i++) {
 			if (id.password[i]) {
@@ -699,9 +719,6 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 				break;
 			}
 		}
-		dev_info(xpon->parent,
-			 "xpon%u: GPON Request_Password (onu=%u password=%s)\n",
-			 xpon->id, p->onu_id, has_pw ? "set" : "empty");
 		if (hops && hops->gpon_send_upstream) {
 			rsp.onu_id = p->onu_id;
 			rsp.msg_id = GPON_PLOAM_UP_PASSWORD;
@@ -709,6 +726,9 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 			if (!hops->gpon_send_upstream(xpon, &rsp, 3))
 				p->tx_messages += 3;
 		}
+		dev_dbg(xpon->parent,
+			"xpon%u: GPON Request_Password (onu=%u password=%s)\n",
+			xpon->id, p->onu_id, has_pw ? "set" : "empty");
 		break;
 	}
 
@@ -745,20 +765,27 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 
 		if (msg->onu_id != p->onu_id || p->state != GPON_O5_OPERATION)
 			break;
-		dev_info(xpon->parent,
-			 "xpon%u: GPON Assign_Alloc-ID=%u type=0x%02x (onu=%u)\n",
-			 xpon->id, alloc_id, type, onu_id);
+		dev_dbg(xpon->parent,
+			"xpon%u: GPON Assign_Alloc-ID=%u type=0x%02x (onu=%u)\n",
+			xpon->id, alloc_id, type, onu_id);
 		mutex_unlock(&p->lock);
 		if (alloc_id != onu_id) {
-			if (type == 1) {
+			if (type == 1)
 				xpon_tcont_set(xpon, alloc_id, 0, 0, true);
-				xpon_omci_reconcile(xpon);
-			} else if (type == 0xff) {
+			else if (type == 0xff)
 				xpon_tcont_set(xpon, alloc_id, 0, 0, false);
-			}
 		}
 		mutex_lock(&p->lock);
+		/*
+		 * Acknowledge Assign_Alloc-ID before replaying OMCI datapath
+		 * provisioning so back-to-back PLOAM messages do not time out.
+		 */
 		ploam_gpon_send_ack_locked(xpon, msg);
+		if (alloc_id != onu_id && type == 1) {
+			mutex_unlock(&p->lock);
+			xpon_omci_reconcile(xpon);
+			mutex_lock(&p->lock);
+		}
 		break;
 	}
 

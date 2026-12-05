@@ -1285,6 +1285,41 @@ static void omci_mib_reconcile_services(struct xpon_omci_ctx *ctx)
 	}
 }
 
+static void omci_mib_apply_gem_ctp(struct xpon_omci_ctx *ctx,
+				   struct omci_me_obj *obj, bool removed)
+{
+	struct xpon_device *xpon = ctx->xpon;
+	__be16 raw_port = 0, raw_tcont_ptr = 0;
+	u8 dir = XPON_UAPI_GEM_DIR_BIDIR;
+	struct xpon_gem_info gem = {};
+	struct omci_me_obj *tcont_obj;
+
+	if (omci_mib_read_attr(obj, 0, &raw_port, 2) != 2)
+		return;
+	omci_mib_read_attr(obj, 1, &raw_tcont_ptr, 2);
+	omci_mib_read_attr(obj, 2, &dir, 1);
+
+	gem.gem_port_id = be16_to_cpu(raw_port);
+	gem.me_id = obj->entity_id;
+	gem.tcont_me_id = be16_to_cpu(raw_tcont_ptr);
+	gem.direction = dir ? dir : XPON_UAPI_GEM_DIR_BIDIR;
+	gem.type = (gem.direction == XPON_UAPI_GEM_DIR_ANI_TO_UNI) ?
+		   XPON_UAPI_GEM_MULTICAST : XPON_UAPI_GEM_UNICAST;
+
+	tcont_obj = omci_mib_find(ctx, OMCI_ME_TCONT, gem.tcont_me_id);
+	if (tcont_obj) {
+		__be16 a = 0;
+
+		if (omci_mib_read_attr(tcont_obj, 0, &a, 2) == 2) {
+			u16 aid = be16_to_cpu(a);
+
+			if (aid != 0xffff && aid != 0x00ff)
+				gem.tcont_alloc_id = aid;
+		}
+	}
+	xpon_gem_set(xpon, &gem, !removed);
+}
+
 void omci_mib_apply_provisioning(struct xpon_omci_ctx *ctx,
 				 struct omci_me_obj *obj, bool removed)
 {
@@ -1307,39 +1342,10 @@ void omci_mib_apply_provisioning(struct xpon_omci_ctx *ctx,
 		break;
 	}
 
-	case OMCI_ME_GEM_PORT_CTP: {
-		__be16 raw_port = 0, raw_tcont_ptr = 0;
-		u8 dir = XPON_UAPI_GEM_DIR_BIDIR;
-		struct xpon_gem_info gem = {};
-		struct omci_me_obj *tcont_obj;
-
-		if (omci_mib_read_attr(obj, 0, &raw_port, 2) != 2)
-			return;
-		omci_mib_read_attr(obj, 1, &raw_tcont_ptr, 2);
-		omci_mib_read_attr(obj, 2, &dir, 1);
-
-		gem.gem_port_id = be16_to_cpu(raw_port);
-		gem.me_id = obj->entity_id;
-		gem.tcont_me_id = be16_to_cpu(raw_tcont_ptr);
-		gem.direction = dir ? dir : XPON_UAPI_GEM_DIR_BIDIR;
-		gem.type = (gem.direction == XPON_UAPI_GEM_DIR_ANI_TO_UNI) ?
-			   XPON_UAPI_GEM_MULTICAST : XPON_UAPI_GEM_UNICAST;
-
-		tcont_obj = omci_mib_find(ctx, OMCI_ME_TCONT, gem.tcont_me_id);
-		if (tcont_obj) {
-			__be16 a = 0;
-
-			if (omci_mib_read_attr(tcont_obj, 0, &a, 2) == 2) {
-				u16 aid = be16_to_cpu(a);
-
-				if (aid != 0xffff && aid != 0x00ff)
-					gem.tcont_alloc_id = aid;
-			}
-		}
-		xpon_gem_set(xpon, &gem, !removed);
+	case OMCI_ME_GEM_PORT_CTP:
+		omci_mib_apply_gem_ctp(ctx, obj, removed);
 		omci_mib_reconcile_services(ctx);
 		break;
-	}
 
 	case OMCI_ME_PPTP_ETH_UNI: {
 		u8 admin = 0;
@@ -2183,7 +2189,7 @@ void omci_mib_replay_provisioning(struct xpon_omci_ctx *ctx)
 
 	xa_for_each(&ctx->mib, idx, obj) {
 		if (obj->class_id == OMCI_ME_GEM_PORT_CTP)
-			omci_mib_apply_provisioning(ctx, obj, false);
+			omci_mib_apply_gem_ctp(ctx, obj, false);
 	}
 	omci_mib_reconcile_services(ctx);
 }
@@ -2209,7 +2215,7 @@ void xpon_omci_mib_reset(struct xpon_device *xpon)
 	mutex_unlock(&ctx->lock);
 
 	xpon_set_omci_operational(xpon, false);
-	dev_info(xpon->parent, "xpon%u: OMCI MIB reset\n", xpon->id);
+	dev_dbg(xpon->parent, "xpon%u: OMCI MIB reset\n", xpon->id);
 	xpon_queue_event(xpon, XPON_EVENT_OMCI);
 }
 

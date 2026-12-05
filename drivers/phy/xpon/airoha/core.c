@@ -424,10 +424,10 @@ airoha_xpon_phy_op_set_gpon_overhead(struct xpon_phy *xphy,
 
 	airoha_xpon_phy_write(priv, XPON_GPON_PREAMBLE, preamble);
 	airoha_xpon_phy_write(priv, XPON_GPON_DELIMITER_GUARD, delimiter_guard);
-	dev_info(priv->dev,
-		 "GPON PHY overhead: guard=%u t1=%u t2=%u t3=%u preamble=%#010x delimiter=%#010x\n",
-		 ovh->guard_bits, ovh->t1_pbits, ovh->t2_pbits,
-		 ovh->t3_pattern, preamble, delimiter_guard);
+	dev_dbg(priv->dev,
+		"GPON PHY overhead: guard=%u t1=%u t2=%u t3=%u preamble=%#010x delimiter=%#010x\n",
+		ovh->guard_bits, ovh->t1_pbits, ovh->t2_pbits,
+		ovh->t3_pattern, preamble, delimiter_guard);
 	return 0;
 }
 
@@ -500,6 +500,9 @@ static int airoha_xpon_phy_op_set_gpon_bit_delay(struct xpon_phy *xphy,
 			    priv->soc->gpon_bit_delay_enable,
 			    field_prep(priv->soc->gpon_bit_delay_mask, delay_bits) |
 			    priv->soc->gpon_bit_delay_enable);
+	dev_dbg(priv->dev, "GPON PHY bit_delay=%u reg=%#x val=%#x\n",
+		delay_bits, priv->soc->gpon_bit_delay_reg,
+		airoha_xpon_phy_read(priv, priv->soc->gpon_bit_delay_reg));
 	return 0;
 }
 
