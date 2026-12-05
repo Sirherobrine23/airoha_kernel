@@ -221,6 +221,9 @@ struct airoha_xpon_phy {
 	bool ready_reported;
 	bool tx_enabled;
 	spinlock_t counter_lock;
+	/* BIP errors not yet sent to the OLT in REI, and since probe */
+	u32 bip_unreported;
+	u32 bip_total;
 };
 
 struct airoha_xpon_phy_step {

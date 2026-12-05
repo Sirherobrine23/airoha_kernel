@@ -1078,6 +1078,7 @@ static int an7581_power_on(struct airoha_xpon_phy *priv)
 			    ECONET_XPON_COUNTER_ENABLE_MASK);
 	airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(1));
 	airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(3));
+	priv->bip_unreported = 0;
 	airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(5));
 	airoha_xpon_phy_rmw(priv, XPON_GPON_TX_COUNTER_CTRL,
 			    BIT(2) | XPON_GPON_TX_COUNTER_ENABLE,

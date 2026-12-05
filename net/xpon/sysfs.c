@@ -711,7 +711,7 @@ static ssize_t counters_show(struct device *dev, struct device_attribute *attr,
 			  "rx_frames=%llu tx_frames=%llu bip=%u crc_err=%llu hec_err=%llu lof=%u fifo_err=%u\n",
 			  hw.rx_frames ? hw.rx_frames : pm.rx_frames,
 			  hw.tx_frames ? hw.tx_frames : (u64)pm.tx_frames,
-			  pm.bip_delta, hw.rx_crc_errors, hw.rx_hec_errors,
+			  pm.bip_errors, hw.rx_crc_errors, hw.rx_hec_errors,
 			  pm.rx_lof, hw.fifo_errors);
 }
 static DEVICE_ATTR_RO(counters);

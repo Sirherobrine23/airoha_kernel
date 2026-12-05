@@ -176,7 +176,7 @@ struct xpon_phy_status {
 
 struct xpon_phy_stats {
 	u32 valid;
-	u32 bip_delta;
+	u32 bip_errors;	/* running total, wraps; REI uses take_bip() */
 	u32 fec_corrected_bytes;
 	u32 fec_corrected_cw;
 	u32 fec_uncorrectable_cw;

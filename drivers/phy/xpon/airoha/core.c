@@ -118,8 +118,10 @@ void econet_xpon_phy_counter_clear(struct airoha_xpon_phy *priv, u32 mask)
 	spin_lock_irqsave(&priv->counter_lock, flags);
 	if (mask & ECONET_XPON_COUNTER_CLEAR_RX0)
 		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(1));
-	if (mask & ECONET_XPON_COUNTER_CLEAR_RX1)
+	if (mask & ECONET_XPON_COUNTER_CLEAR_RX1) {
 		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(3));
+		priv->bip_unreported = 0;
+	}
 	if (mask & ECONET_XPON_COUNTER_CLEAR_RX2)
 		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(5));
 	if (mask & ECONET_XPON_COUNTER_CLEAR_GPON_TX)
@@ -577,9 +579,28 @@ static int airoha_xpon_phy_op_get_status(struct xpon_phy *xphy,
 	return 0;
 }
 
-static int airoha_xpon_phy_op_take_bip(struct xpon_phy *xphy, u32 *count)
+/*
+ * The BIP counter clears on read. Fold it into bip_unreported, which only
+ * the PLOAM REI path drains, and bip_total, which stats readers see, so a
+ * sysfs or netlink read no longer takes errors away from the OLT's REI.
+ * Called with counter_lock held.
+ */
+static void airoha_xpon_phy_latch_bip(struct airoha_xpon_phy *priv)
 {
-	struct airoha_xpon_phy *priv = xpon_phy_get_drvdata(xphy);
+	u32 n;
+
+	airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, XPON_RX_BIP_LATCH);
+	airoha_xpon_phy_read(priv, XPON_RX_BIP_COUNTER);
+	n = airoha_xpon_phy_read(priv, XPON_RX_BIP_COUNTER);
+	airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, XPON_RX_BIP_CLEAR);
+	airoha_xpon_phy_read(priv, XPON_RX_COUNTER_CTRL);
+	priv->bip_unreported += n;
+	priv->bip_total += n;
+}
+
+static int airoha_xpon_phy_bip(struct airoha_xpon_phy *priv, u32 *count,
+			       bool take)
+{
 	unsigned long flags;
 
 	if (!priv->soc->has_gpon_bip)
@@ -588,13 +609,20 @@ static int airoha_xpon_phy_op_take_bip(struct xpon_phy *xphy, u32 *count)
 		return -EHOSTDOWN;
 
 	spin_lock_irqsave(&priv->counter_lock, flags);
-	airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, XPON_RX_BIP_LATCH);
-	airoha_xpon_phy_read(priv, XPON_RX_BIP_COUNTER);
-	*count = airoha_xpon_phy_read(priv, XPON_RX_BIP_COUNTER);
-	airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, XPON_RX_BIP_CLEAR);
-	airoha_xpon_phy_read(priv, XPON_RX_COUNTER_CTRL);
+	airoha_xpon_phy_latch_bip(priv);
+	if (take) {
+		*count = priv->bip_unreported;
+		priv->bip_unreported = 0;
+	} else {
+		*count = priv->bip_total;
+	}
 	spin_unlock_irqrestore(&priv->counter_lock, flags);
 	return 0;
+}
+
+static int airoha_xpon_phy_op_take_bip(struct xpon_phy *xphy, u32 *count)
+{
+	return airoha_xpon_phy_bip(xpon_phy_get_drvdata(xphy), count, true);
 }
 
 static int airoha_xpon_phy_op_get_stats(struct xpon_phy *xphy,
@@ -607,7 +635,7 @@ static int airoha_xpon_phy_op_get_stats(struct xpon_phy *xphy,
 		return -EHOSTDOWN;
 
 	if (mask & XPON_PHY_STAT_F_BIP) {
-		if (!airoha_xpon_phy_op_take_bip(xphy, &stats->bip_delta))
+		if (!airoha_xpon_phy_bip(priv, &stats->bip_errors, false))
 			stats->valid |= XPON_PHY_STAT_F_BIP;
 	}
 

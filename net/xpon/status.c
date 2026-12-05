@@ -44,6 +44,7 @@ int xpon_status_get_hw(struct xpon_device *xpon, struct xpon_hw_status *hw,
 		memset(phy_pm, 0, sizeof(*phy_pm));
 		if (phy)
 			xpon_phy_get_stats(phy, phy_pm,
+					   XPON_PHY_STAT_F_BIP |
 					   XPON_PHY_STAT_F_FEC_RX |
 					   XPON_PHY_STAT_F_RX_FRAMES |
 					   XPON_PHY_STAT_F_TX_FRAMES);

@@ -432,7 +432,7 @@ static int xpon_nl_hw_status_get(struct sk_buff *skb, struct genl_info *info)
 	    nla_put_u32(msg, XPON_ATTR_TOD_NSEC, hw.tod.nanoseconds) ||
 	    nla_put_u8(msg, XPON_ATTR_FEC_DS, pst.fec_ds) ||
 	    nla_put_u8(msg, XPON_ATTR_FEC_US, pst.fec_us) ||
-	    nla_put_u64_64bit(msg, XPON_ATTR_BIP_ERRORS, pm.bip_delta, XPON_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, XPON_ATTR_BIP_ERRORS, pm.bip_errors, XPON_ATTR_PAD) ||
 	    nla_put_u32(msg, XPON_ATTR_FEC_CORR_BYTES, pm.fec_corrected_bytes) ||
 	    nla_put_u32(msg, XPON_ATTR_FEC_CORR_CW, pm.fec_corrected_cw) ||
 	    nla_put_u32(msg, XPON_ATTR_FEC_UNCORR_CW, pm.fec_uncorrectable_cw) ||
