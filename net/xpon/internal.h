@@ -154,6 +154,8 @@ struct xpon_config {
 	u8 sw_ver_src[2];
 	u8 omcc_version;
 	u8 omcc_ver_src;
+	u8 veip_slot;
+	u8 veip_slot_src;
 	u8 olt_profile;
 	u8 olt_profile_src;
 	u8 olt_profile_force;
@@ -380,6 +382,7 @@ void xpon_omci_channel_changed(struct xpon_device *xpon, u16 onu_id,
 			       u16 gem_port_id, bool up);
 void xpon_omci_onu_type_changed(struct xpon_device *xpon);
 void xpon_omci_config_changed(struct xpon_device *xpon);
+void xpon_omci_veip_slot_changed(struct xpon_device *xpon);
 void xpon_omci_reconcile(struct xpon_device *xpon);
 void xpon_omci_get_status(struct xpon_device *xpon,
 			  struct xpon_omci_status *st);
@@ -399,6 +402,7 @@ static inline void xpon_omci_channel_changed(struct xpon_device *xpon,
 					     u16 onu_id, u16 gem, bool up) {}
 static inline void xpon_omci_onu_type_changed(struct xpon_device *xpon) {}
 static inline void xpon_omci_config_changed(struct xpon_device *xpon) {}
+static inline void xpon_omci_veip_slot_changed(struct xpon_device *xpon) {}
 static inline void xpon_omci_get_status(struct xpon_device *xpon,
 					struct xpon_omci_status *st)
 {

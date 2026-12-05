@@ -13,6 +13,7 @@ struct omci_olt_profile_desc {
 	u8 id;
 	const char *name;
 	u32 quirks;
+	u8 veip_slot;
 };
 
 static const struct omci_olt_profile_desc omci_profiles[] = {
@@ -108,6 +109,19 @@ u32 xpon_omci_profile_quirks(u8 profile)
 			return omci_profiles[i].quirks;
 	}
 	return 0;
+}
+
+u8 xpon_omci_profile_veip_slot(u8 profile)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(omci_profiles); i++) {
+		if (omci_profiles[i].id == profile)
+			return xpon_omci_veip_slot_valid(omci_profiles[i].veip_slot) ?
+			       omci_profiles[i].veip_slot :
+			       XPON_OMCI_VEIP_SLOT_DEFAULT;
+	}
+	return XPON_OMCI_VEIP_SLOT_DEFAULT;
 }
 
 static bool omci_field_contains(const char *field, size_t len, const char *tok)
@@ -243,6 +257,7 @@ void xpon_omci_profile_refresh(struct xpon_omci_ctx *ctx)
 
 	if (old_profile != effective)
 		omci_mib_reconcile_profile(ctx, old_profile, effective);
+	omci_mib_sync_veip_slot(ctx);
 
 	if (old_profile != effective || old_quirks != ctx->profile_quirks) {
 		dev_dbg(xpon->parent,

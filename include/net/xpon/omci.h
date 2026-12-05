@@ -14,6 +14,22 @@ struct xpon_omci_ctx;
 #define XPON_OMCI_BASELINE_NO_MIC_LEN	44
 #define XPON_OMCI_EXT_HDR_LEN		10
 #define XPON_OMCI_MIC_LEN		4
+#define XPON_OMCI_VEIP_SLOT_DEFAULT	0x0a
+
+static inline bool xpon_omci_veip_slot_valid(u8 slot)
+{
+	return slot >= 0x02 && slot <= 0xfe;
+}
+
+static inline u16 xpon_omci_veip_slot_id(u8 slot)
+{
+	return 0x0100 | slot;
+}
+
+static inline u16 xpon_omci_veip_port_id(u8 slot)
+{
+	return ((u16)slot << 8) | 0x01;
+}
 
 /* Standard ITU-T G.988 message types */
 #define OMCI_MT_CREATE			4
@@ -207,6 +223,8 @@ struct xpon_omci_status {
 	u8 profile_configured;
 	u8 profile_effective;
 	u32 profile_quirks;
+	u8 veip_slot_configured;
+	u8 veip_slot_effective;
 	struct xpon_omci_olt_g olt_g;
 	u64 rx_packets;
 	u64 rx_bytes;

@@ -85,6 +85,8 @@ struct xpon_omci_ctx {
 	/* OLT profile & detection */
 	u8 profile_effective;
 	u32 profile_quirks;
+	u8 veip_slot_effective;
+	u8 veip_slot_detected;
 	struct xpon_omci_olt_g olt_g;
 
 	/* Counters */
@@ -101,6 +103,7 @@ static inline unsigned long omci_mib_key(u16 class_id, u16 entity_id)
 
 /* profiles.c */
 u32 xpon_omci_profile_quirks(u8 profile);
+u8 xpon_omci_profile_veip_slot(u8 profile);
 u8 xpon_omci_profile_detect(const struct xpon_omci_olt_g *olt_g);
 void xpon_omci_profile_sanitize_olt_g(struct xpon_omci_olt_g *olt_g, u32 quirks);
 void xpon_omci_profile_refresh(struct xpon_omci_ctx *ctx);
@@ -114,6 +117,10 @@ void omci_mib_reconcile_profile(struct xpon_omci_ctx *ctx, u8 old_profile,
 				u8 new_profile);
 void omci_mib_refresh_identity(struct xpon_omci_ctx *ctx);
 void omci_mib_sync_ctc_extension(struct xpon_omci_ctx *ctx);
+void omci_mib_sync_veip_slot(struct xpon_omci_ctx *ctx);
+bool omci_mib_autodetect_veip_slot(struct xpon_omci_ctx *ctx, u8 mt,
+				   u16 class_id, u16 entity_id,
+				   const u8 *content, size_t content_len);
 void omci_mib_clear(struct xpon_omci_ctx *ctx);
 struct omci_me_obj *omci_mib_find(struct xpon_omci_ctx *ctx,
 				  u16 class_id, u16 entity_id);

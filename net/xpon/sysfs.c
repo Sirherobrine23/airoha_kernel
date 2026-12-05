@@ -355,6 +355,44 @@ static ssize_t omcc_version_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(omcc_version);
 
+static ssize_t veip_slot_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	u8 v = 0;
+	size_t len = sizeof(v);
+
+	xpon_config_get(dev_to_xpon(dev), XPON_CFG_VEIP_SLOT, &v, &len, NULL);
+	if (!v)
+		return sysfs_emit(buf, "auto\n");
+	return sysfs_emit(buf, "0x%02x\n", v);
+}
+static ssize_t veip_slot_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	u16 raw;
+	u8 v;
+	int ret;
+
+	if (sysfs_streq(buf, "auto")) {
+		v = 0;
+	} else {
+		if (kstrtou16(buf, 0, &raw))
+			return -EINVAL;
+		if (raw > 0xff) {
+			if ((raw & 0xff) != 0x01)
+				return -EINVAL;
+			raw >>= 8;
+		}
+		v = raw;
+	}
+
+	ret = xpon_config_set(dev_to_xpon(dev), XPON_CFG_VEIP_SLOT, &v, 1,
+			      XPON_CFG_SRC_SYSFS);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(veip_slot);
+
 static int parse_olt_profile_name(const char *buf, bool allow_auto, u8 *out)
 {
 	if (allow_auto && sysfs_streq(buf, "auto"))
@@ -506,6 +544,7 @@ static struct attribute *xpon_config_attrs[] = {
 	&dev_attr_sw_version_0.attr,
 	&dev_attr_sw_version_1.attr,
 	&dev_attr_omcc_version.attr,
+	&dev_attr_veip_slot.attr,
 	&dev_attr_olt_profile.attr,
 	&dev_attr_olt_profile_force.attr,
 	&dev_attr_ctc_extension.attr,
@@ -912,12 +951,14 @@ static ssize_t omci_status_show(struct device *dev,
 
 	xpon_omci_get_status(dev_to_xpon(dev), &st);
 	return sysfs_emit(buf,
-			  "owner=%s channel_up=%u operational=%u onu_id=%u omcc=%u mib_sync=%u mib_objects=%u profile=%s quirks=0x%x olt_vendor=%s rx=%llu tx=%llu rsp=%llu dup=%llu unsup=%llu fake=%llu\n",
+			  "owner=%s channel_up=%u operational=%u onu_id=%u omcc=%u mib_sync=%u mib_objects=%u profile=%s quirks=0x%x veip_slot=0x%02x veip_port=0x%04x olt_vendor=%s rx=%llu tx=%llu rsp=%llu dup=%llu unsup=%llu fake=%llu\n",
 			  xpon_ctrl_owner_name(st.owner), st.channel_up,
 			  st.operational, st.onu_id, st.omcc_gem_port,
 			  st.mib_sync, st.mib_objects,
 			  xpon_omci_profile_name(st.profile_effective),
 			  st.profile_quirks,
+			  st.veip_slot_effective,
+			  xpon_omci_veip_port_id(st.veip_slot_effective),
 			  st.olt_g.valid ? st.olt_g.vendor_id : "none",
 			  st.rx_packets, st.tx_packets, st.responses,
 			  st.duplicates, st.unsupported, st.fake_responses);
