@@ -125,6 +125,10 @@ struct xpon_hw_status {
 	u64 tx_frames;
 	u64 rx_crc_errors;
 	u64 rx_hec_errors;
+	/* rx_hec_errors split: corrected 1-bit, corrected 2-bit, uncorrectable */
+	u32 rx_hec_1bit;
+	u32 rx_hec_2bit;
+	u32 rx_hec_uc;
 	u32 fifo_errors;
 };
 

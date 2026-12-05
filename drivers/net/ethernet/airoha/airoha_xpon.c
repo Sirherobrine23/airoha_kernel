@@ -2772,9 +2772,11 @@ static int airoha_mac_get_hw_status(struct xpon_device *xpon,
 		st->rx_frames = gpon_rr(p, GPON_DBG_RX_GEM_CNT);
 		st->tx_frames = gpon_rr(p, GPON_DBG_TX_GEM_CNT);
 		st->rx_crc_errors = gpon_rr(p, GPON_DBG_RX_CRC_ERR_CNT);
-		st->rx_hec_errors = gpon_rr(p, GPON_DBG_GEM_HEC_ONE_ERR_CNT) +
-				    gpon_rr(p, GPON_DBG_GEM_HEC_TWO_ERR_CNT) +
-				    gpon_rr(p, GPON_DBG_GEM_HEC_UC_ERR_CNT);
+		st->rx_hec_1bit = gpon_rr(p, GPON_DBG_GEM_HEC_ONE_ERR_CNT);
+		st->rx_hec_2bit = gpon_rr(p, GPON_DBG_GEM_HEC_TWO_ERR_CNT);
+		st->rx_hec_uc = gpon_rr(p, GPON_DBG_GEM_HEC_UC_ERR_CNT);
+		st->rx_hec_errors = (u64)st->rx_hec_1bit + st->rx_hec_2bit +
+				    st->rx_hec_uc;
 	} else if (is_xgs_mode(&p->mode)) {
 		u32 sf_h1, sf_l, sf_h2;
 

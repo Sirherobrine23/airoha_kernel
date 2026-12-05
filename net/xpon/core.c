@@ -1143,6 +1143,8 @@ static void xpon_dying_gasp_work(struct work_struct *work)
 
 	if (xpon->ops->send_dying_gasp)
 		xpon->ops->send_dying_gasp(xpon);
+	/* after the frames, so the log never delays them */
+	dev_warn(xpon->parent, "xpon%u: dying-gasp interrupt\n", xpon->id);
 }
 
 void xpon_report_dying_gasp(struct xpon_device *xpon)

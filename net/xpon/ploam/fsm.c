@@ -489,6 +489,17 @@ static bool ploam_gpon_filter_suppress(struct xpon_ploam_state *p,
 	return (p->dedup_same_cnt % 3) != 1;
 }
 
+/* Call after the new EqD is in the hardware: a slow console must not delay it. */
+static void ploam_gpon_log_eqd(struct xpon_device *xpon, u32 old_eqd)
+{
+	u32 eqd = xpon->ploam.eqd;
+
+	if (eqd != old_eqd)
+		dev_info_ratelimited(xpon->parent,
+				     "xpon%u: GPON O5 EqD adjustment: eqd=%u delta=%d\n",
+				     xpon->id, eqd, (int)(eqd - old_eqd));
+}
+
 void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 			const struct gpon_ploam_msg *msg)
 {
@@ -645,6 +656,8 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 				hops->gpon_enable_us_fec(xpon);
 			ploam_gpon_set_state_locked(xpon, GPON_O5_OPERATION);
 		} else if (p->state == GPON_O5_OPERATION) {
+			u32 old_eqd = p->eqd;
+
 			p->eqd = eqd;
 			p->byte_delay = eqd & ~7U;
 			p->bit_delay = eqd & 0x7;
@@ -653,6 +666,7 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 			if (xpon->phy)
 				xpon_phy_set_gpon_bit_delay(xpon->phy,
 							    p->bit_delay);
+			ploam_gpon_log_eqd(xpon, old_eqd);
 		}
 		break;
 	}
@@ -660,6 +674,7 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 	case GPON_PLOAM_DOWN_RANGING_ADJUSTMENT: {
 		u32 delta = get_unaligned_be32(&msg->content[1]);
 		bool positive = !(msg->content[0] & BIT(1));
+		u32 old_eqd = p->eqd;
 
 		if (msg->onu_id != p->onu_id || p->state != GPON_O5_OPERATION)
 			break;
@@ -678,6 +693,7 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 			hops->gpon_adjust_eqd_o5(xpon, p->eqd);
 		if (xpon->phy)
 			xpon_phy_set_gpon_bit_delay(xpon->phy, p->bit_delay);
+		ploam_gpon_log_eqd(xpon, old_eqd);
 		break;
 	}
 
