@@ -410,6 +410,14 @@ static int ux3320_tx_rearm(struct bob_device *bob)
 
 	mutex_lock(&priv->lock);
 	if (priv->tx_requested) {
+		u8 status = 0;
+
+		if (!ux3320_read(priv, UX3320_STATUS, &status, 1) &&
+		    !(status & (UX3320_DATA_NOT_READY | UX3320_TX_FAULT |
+				UX3320_SOFT_TX_DISABLE | UX3320_TX_DISABLE))) {
+			mutex_unlock(&priv->lock);
+			return 0;
+		}
 		priv->tx_requested = false;
 		ret = ux3320_enable_tx(priv);
 		if (!ret)
@@ -440,7 +448,12 @@ static int ux3320_get_state(struct bob_device *bob, struct bob_state *state)
 		state->present = true;
 		state->calibrated = priv->calibrated;
 		state->ready = priv->calibrated && !(status & UX3320_DATA_NOT_READY);
-		state->rx_los = !!(status & UX3320_RX_LOS);
+		/*
+		 * The calibrated UX3320B1 image configures the SD/LOS output
+		 * as active-high Signal Detect (1 = optical signal present),
+		 * matching the AN7552 GPON PHY SD input.
+		 */
+		state->rx_los = !(status & UX3320_RX_LOS);
 		state->tx_fault = !!(status & UX3320_TX_FAULT);
 		state->tx_enabled = !(status & (UX3320_TX_DISABLE | UX3320_SOFT_TX_DISABLE));
 	}
