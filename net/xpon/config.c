@@ -215,6 +215,8 @@ void xpon_config_refresh_from_netdev(struct xpon_device *xpon)
 
 	if (updated && xpon->ops->set_identity)
 		xpon->ops->set_identity(xpon, &id_copy);
+	if (updated)
+		xpon_ploam_serial_set(xpon);
 }
 
 int xpon_config_get(struct xpon_device *xpon, u16 key, void *buf,
@@ -603,6 +605,9 @@ int xpon_config_set(struct xpon_device *xpon, u16 key, const void *val,
 		xpon_omci_veip_slot_changed(xpon);
 	else
 		xpon_omci_config_changed(xpon);
+
+	if (key == XPON_CFG_SERIAL_NUMBER)
+		xpon_ploam_serial_set(xpon);
 
 	xpon_queue_event(xpon, XPON_EVENT_CONFIG);
 	return 0;

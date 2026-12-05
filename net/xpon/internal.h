@@ -137,6 +137,12 @@ struct xpon_ploam_state {
 	bool xgs_keys_ready;
 	struct delayed_work to1_work;
 	struct delayed_work to2_work;
+	/* upstream held dark in O7 until hold_work ends it */
+	struct delayed_work hold_work;
+	bool hold;
+	bool identity_hold;	/* setting the serial ends it too */
+	unsigned long o5_since;
+	u8 quick_deacts;
 };
 
 struct xpon_config {
@@ -371,6 +377,7 @@ void xpon_ploam_init(struct xpon_device *xpon);
 void xpon_ploam_cleanup(struct xpon_device *xpon);
 void xpon_ploam_start(struct xpon_device *xpon, bool is_xgs);
 void xpon_ploam_stop(struct xpon_device *xpon);
+void xpon_ploam_serial_set(struct xpon_device *xpon);
 void xpon_ploam_get_status(struct xpon_device *xpon,
 			   struct xpon_ploam_status *st);
 

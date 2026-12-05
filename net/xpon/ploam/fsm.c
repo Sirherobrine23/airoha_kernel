@@ -20,6 +20,22 @@
 
 #define GPON_TO1_MS			10000
 #define GPON_TO2_MS			100
+/*
+ * With only the generated serial (nothing from DT, NVMEM or the MAC),
+ * userspace usually applies the real identity some 30 s after the MAC
+ * starts. Ranging before that shows the OLT an unknown ONU each boot, and
+ * repeated alarms can get a serial or PLOAM banned: stay dark until the
+ * serial is set, or this long.
+ */
+#define GPON_IDENTITY_HOLD_MS		60000
+/*
+ * A second Deactivate_ONU-ID in a row within this long of O5 means the OLT
+ * keeps refusing the ONU right after ranging; re-ranging every TO1 never
+ * recovered (647 times in 5 h after a 1 s LOS), keeping upstream dark for
+ * a while did, as a cold boot does.
+ */
+#define GPON_QUICK_DEACT_MS		60000
+#define GPON_DEACT_BACKOFF_MS		60000
 
 static enum xpon_registration_state gpon_to_reg_state(enum gpon_state st)
 {
@@ -157,6 +173,13 @@ static void ploam_gpon_set_state_locked(struct xpon_device *xpon,
 		cancel_delayed_work(&p->to2_work);
 
 	if (st == GPON_O5_OPERATION)
+		p->o5_since = jiffies;
+	else if (prev == GPON_O5_OPERATION &&
+		 time_after_eq(jiffies, p->o5_since +
+			       msecs_to_jiffies(GPON_QUICK_DEACT_MS)))
+		p->quick_deacts = 0;	/* that O5 held */
+
+	if (st == GPON_O5_OPERATION)
 		dev_info(xpon->parent, "xpon%u: GPON O5 operational (ONU-ID=%u)\n",
 			 xpon->id, p->onu_id);
 	else
@@ -198,6 +221,28 @@ static void ploam_gpon_deactivate_locked(struct xpon_device *xpon,
 	xpon_rules_clear_origin(xpon, XPON_UAPI_RULE_OMCI);
 	xpon_status_clear_tables(xpon);
 	ploam_gpon_set_state_locked(xpon, target);
+}
+
+/* Keep upstream dark (O7) for ms, then go back to O2 and range again. */
+static void ploam_gpon_hold_locked(struct xpon_device *xpon, unsigned int ms)
+{
+	struct xpon_ploam_state *p = &xpon->ploam;
+
+	ploam_gpon_deactivate_locked(xpon, GPON_O7_EMERGENCY_STOP);
+	p->hold = true;
+	mod_delayed_work(system_wq, &p->hold_work, msecs_to_jiffies(ms));
+}
+
+static void ploam_gpon_end_hold_locked(struct xpon_device *xpon)
+{
+	struct xpon_ploam_state *p = &xpon->ploam;
+
+	if (!p->hold)
+		return;
+	p->hold = false;
+	p->identity_hold = false;
+	if (p->active && !p->is_xgs && p->state == GPON_O7_EMERGENCY_STOP)
+		ploam_gpon_set_state_locked(xpon, GPON_O2_STANDBY);
 }
 
 static void ploam_gpon_send_ack_locked(struct xpon_device *xpon,
@@ -353,6 +398,28 @@ static void ploam_to2_work(struct work_struct *work)
 	mutex_unlock(&p->lock);
 }
 
+static void ploam_hold_work(struct work_struct *work)
+{
+	struct xpon_ploam_state *p =
+		container_of(work, struct xpon_ploam_state, hold_work.work);
+	struct xpon_device *xpon = container_of(p, struct xpon_device, ploam);
+
+	mutex_lock(&p->lock);
+	ploam_gpon_end_hold_locked(xpon);
+	mutex_unlock(&p->lock);
+}
+
+/* The real serial is in: end the start-up hold, but not a deactivate one. */
+void xpon_ploam_serial_set(struct xpon_device *xpon)
+{
+	struct xpon_ploam_state *p = &xpon->ploam;
+
+	mutex_lock(&p->lock);
+	if (p->identity_hold)
+		ploam_gpon_end_hold_locked(xpon);
+	mutex_unlock(&p->lock);
+}
+
 void xpon_ploam_init(struct xpon_device *xpon)
 {
 	struct xpon_ploam_state *p = &xpon->ploam;
@@ -360,6 +427,7 @@ void xpon_ploam_init(struct xpon_device *xpon)
 	mutex_init(&p->lock);
 	INIT_DELAYED_WORK(&p->to1_work, ploam_to1_work);
 	INIT_DELAYED_WORK(&p->to2_work, ploam_to2_work);
+	INIT_DELAYED_WORK(&p->hold_work, ploam_hold_work);
 	p->state = GPON_O1_INITIAL;
 	p->onu_id = GPON_PLOAM_ONU_UNASSIGNED;
 }
@@ -369,13 +437,20 @@ void xpon_ploam_cleanup(struct xpon_device *xpon)
 	xpon_ploam_stop(xpon);
 	cancel_delayed_work_sync(&xpon->ploam.to1_work);
 	cancel_delayed_work_sync(&xpon->ploam.to2_work);
+	cancel_delayed_work_sync(&xpon->ploam.hold_work);
 }
 
 void xpon_ploam_start(struct xpon_device *xpon, bool is_xgs)
 {
 	struct xpon_ploam_state *p = &xpon->ploam;
+	bool generated_sn;
 
 	mutex_lock(&p->lock);
+	/* under p->lock, so a serial set meanwhile still finds the hold */
+	mutex_lock(&xpon->cfg_lock);
+	generated_sn = xpon->cfg.sn_src == XPON_CFG_SRC_DEFAULT;
+	mutex_unlock(&xpon->cfg_lock);
+	p->quick_deacts = 0;
 	WRITE_ONCE(p->active, true);
 	WRITE_ONCE(p->is_xgs, is_xgs);
 	p->omcc_valid = false;
@@ -398,7 +473,18 @@ void xpon_ploam_start(struct xpon_device *xpon, bool is_xgs)
 	} else {
 		WRITE_ONCE(p->onu_id, GPON_PLOAM_ONU_UNASSIGNED);
 		WRITE_ONCE(p->state, GPON_O1_INITIAL);
-		ploam_gpon_set_state_locked(xpon, GPON_O2_STANDBY);
+		if (generated_sn) {
+			dev_info(xpon->parent,
+				 "xpon%u: GPON serial not set yet, upstream off until it is (%u s at most)\n",
+				 xpon->id, GPON_IDENTITY_HOLD_MS / 1000);
+			ploam_gpon_set_state_locked(xpon, GPON_O7_EMERGENCY_STOP);
+			p->hold = true;
+			p->identity_hold = true;
+			mod_delayed_work(system_wq, &p->hold_work,
+					 msecs_to_jiffies(GPON_IDENTITY_HOLD_MS));
+		} else {
+			ploam_gpon_set_state_locked(xpon, GPON_O2_STANDBY);
+		}
 	}
 	mutex_unlock(&p->lock);
 }
@@ -413,6 +499,8 @@ void xpon_ploam_stop(struct xpon_device *xpon)
 		return;
 	}
 	WRITE_ONCE(p->active, false);
+	p->hold = false;
+	p->identity_hold = false;
 	if (p->omcc_valid) {
 		p->omcc_valid = false;
 		xpon_report_omcc(xpon, p->onu_id, p->omcc_gem_port, false);
@@ -424,6 +512,7 @@ void xpon_ploam_stop(struct xpon_device *xpon)
 
 	cancel_delayed_work_sync(&p->to1_work);
 	cancel_delayed_work_sync(&p->to2_work);
+	cancel_delayed_work_sync(&p->hold_work);
 	xpon_report_registration(xpon, XPON_REGISTRATION_DOWN);
 }
 
@@ -701,6 +790,19 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 		dev_info(xpon->parent,
 			 "xpon%u: GPON Deactivate_ONU-ID (msg_onu=%u my_onu=%u state=O%u)\n",
 			 xpon->id, msg->onu_id, p->onu_id, p->state);
+		if (p->state == GPON_O5_OPERATION &&
+		    time_before(jiffies, p->o5_since +
+				msecs_to_jiffies(GPON_QUICK_DEACT_MS))) {
+			if (++p->quick_deacts >= 2) {
+				p->quick_deacts = 0;
+				dev_warn(xpon->parent,
+					 "xpon%u: GPON deactivated twice right after O5, upstream off for %u s\n",
+					 xpon->id, GPON_DEACT_BACKOFF_MS / 1000);
+				ploam_gpon_hold_locked(xpon,
+						       GPON_DEACT_BACKOFF_MS);
+				break;
+			}
+		}
 		if (p->state == GPON_O4_RANGING ||
 		    p->state == GPON_O5_OPERATION ||
 		    p->state == GPON_O6_POPUP)
@@ -714,6 +816,9 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 
 		if (mode == GPON_PLOAM_DISABLE_DENIED_ALL ||
 		    (mode == GPON_PLOAM_DISABLE_DENIED && sn_match)) {
+			/* the stop from the OLT outlasts any hold of ours */
+			p->hold = false;
+			p->identity_hold = false;
 			dev_warn(xpon->parent,
 				 "xpon%u: GPON Disable_SN denied (mode=0x%02x match=%u)\n",
 				 xpon->id, mode, sn_match);
