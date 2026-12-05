@@ -112,6 +112,7 @@ const struct omci_me_class_desc *omci_find_class_profile(u8 profile, u16 class_i
 void omci_mib_init_baseline(struct xpon_omci_ctx *ctx);
 void omci_mib_reconcile_profile(struct xpon_omci_ctx *ctx, u8 old_profile,
 				u8 new_profile);
+void omci_mib_refresh_identity(struct xpon_omci_ctx *ctx);
 void omci_mib_sync_ctc_extension(struct xpon_omci_ctx *ctx);
 void omci_mib_clear(struct xpon_omci_ctx *ctx);
 struct omci_me_obj *omci_mib_find(struct xpon_omci_ctx *ctx,

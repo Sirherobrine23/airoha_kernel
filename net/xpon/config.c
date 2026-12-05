@@ -579,7 +579,7 @@ int xpon_config_set(struct xpon_device *xpon, u16 key, const void *val,
 
 	if (onu_type_changed)
 		xpon_omci_onu_type_changed(xpon);
-	else if (omci_cfg_changed)
+	else
 		xpon_omci_config_changed(xpon);
 
 	xpon_queue_event(xpon, XPON_EVENT_CONFIG);

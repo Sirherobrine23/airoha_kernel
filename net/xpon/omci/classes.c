@@ -44,6 +44,8 @@ static const struct omci_me_attr_desc attrs_sw_image[] = {
 	{ 2, 1, true, false, false },	/* Is committed */
 	{ 3, 1, true, false, false },	/* Is active */
 	{ 4, 1, true, false, false },	/* Is valid */
+	{ 5, 25, true, false, false },	/* Product code */
+	{ 6, 16, true, false, false },	/* Image hash */
 };
 
 static const struct omci_me_attr_desc attrs_pptp_eth_uni[] = {
@@ -448,6 +450,34 @@ static const struct omci_me_attr_desc attrs_nokia_65305[] = {
 
 static const struct omci_me_attr_desc attrs_nokia_65306[] = {
 	{ 1, 19, true, true, true },
+};
+
+/* Genexis Ethernet PM history data 4 (ME 255): 2 flags + 10 counters */
+static const struct omci_me_attr_desc attrs_genexis_255[] = {
+	{ 1, 1, true, false, false },
+	{ 2, 2, true, true, true },
+	{ 3, 1, true, true, true },
+	{ 4, 4, true, false, false },
+	{ 5, 4, true, false, false },
+	{ 6, 4, true, false, false },
+	{ 7, 4, true, false, false },
+	{ 8, 4, true, false, false },
+	{ 9, 4, true, false, false },
+	{ 10, 4, true, false, false },
+	{ 11, 4, true, false, false },
+	{ 12, 4, true, false, false },
+	{ 13, 4, true, false, false },
+};
+
+/* Genexis IP flow filter (ME 65305): 7 attributes (15 bytes) */
+static const struct omci_me_attr_desc attrs_genexis_65305[] = {
+	{ 1, 1, true, true, true },
+	{ 2, 1, true, true, true },
+	{ 3, 1, true, true, true },
+	{ 4, 2, true, true, true },
+	{ 5, 2, true, true, true },
+	{ 6, 4, true, true, true },
+	{ 7, 4, true, true, true },
 };
 
 static const struct omci_me_attr_desc attrs_ctc_65408[] = {
@@ -1715,6 +1745,12 @@ static const struct omci_me_class_desc omci_classes[] = {
 	{ OMCI_ME_NOKIA_VLAN_US_POLICER, "Nokia-VLAN-US-Policer", OMCI_PROFILE_BIT(XPON_OLT_PROFILE_NOKIA_ALCL),
 	  OMCI_ME_F_VENDOR,
 	  ARRAY_SIZE(attrs_nokia_65306), attrs_nokia_65306 },
+	{ OMCI_ME_GENEXIS_ETH_PM4, "Genexis-Eth-PM4", OMCI_PROFILE_BIT(XPON_OLT_PROFILE_GENEXIS),
+	  OMCI_ME_F_VENDOR | OMCI_ME_F_PM,
+	  ARRAY_SIZE(attrs_genexis_255), attrs_genexis_255 },
+	{ OMCI_ME_GENEXIS_IP_FILTER, "Genexis-IP-Filter",
+	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_GENEXIS), OMCI_ME_F_VENDOR,
+	  ARRAY_SIZE(attrs_genexis_65305), attrs_genexis_65305 },
 	{ OMCI_ME_CTC_EXT_ONU_G, "CTC-Ext-ONU-G", 0,
 	  OMCI_ME_F_VENDOR | OMCI_ME_F_CTC,
 	  ARRAY_SIZE(attrs_ctc_65408), attrs_ctc_65408 },

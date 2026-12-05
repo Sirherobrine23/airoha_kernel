@@ -58,6 +58,9 @@ static bool omci_should_fake_result(const struct xpon_omci_ctx *ctx,
 	if (!omci_result_can_be_faked(rc))
 		return false;
 
+	if (class_id == OMCI_ME_SOFTWARE_IMAGE && rc == OMCI_RC_UNKNOWN_INST)
+		return false;
+
 	desc = omci_find_class_profile(ctx->profile_effective, class_id);
 	if (desc && (desc->flags & (OMCI_ME_F_DATAPATH | OMCI_ME_F_NO_FAKE)))
 		return false;
@@ -410,13 +413,27 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 
 			if (!desc)
 				ctx->unsupported++;
-			if (omci_should_fake_result(ctx, class_id, orig_rc,
-						    permissive, fake)) {
+			if (class_id == OMCI_ME_SOFTWARE_IMAGE &&
+			    entity_id >= 2) {
+				/*
+				 * Per ITU-T G.988, an ONU exposes two Software
+				 * Image instances (0 and 1). Some OLTs (such
+				 * as Genexis) probe instance 2 during
+				 * discovery and expect OMCI_RC_ATTR_FAILED
+				 * with the failed-attribute execution mask set.
+				 */
+				*rc_out = OMCI_RC_ATTR_FAILED;
+				if (!extended)
+					put_unaligned_be16(req_mask,
+							   rc_out + 30);
+			} else if (omci_should_fake_result(ctx, class_id,
+							   orig_rc, permissive,
+							   fake)) {
 				omci_note_fake_response(ctx, mt, class_id,
 							entity_id, orig_rc,
 							permissive, fake);
 				*rc_out = OMCI_RC_OK;
-				put_unaligned_be16(0, rc_out + 1);
+				put_unaligned_be16(req_mask, rc_out + 1);
 				if (extended)
 					rsp_len = XPON_OMCI_EXT_HDR_LEN + 3;
 			} else {
@@ -428,8 +445,20 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 		omci_mib_pack_attrs(ctx, obj, req_mask, rc_out + 3,
 				    extended ? (rsp_max > 3 ? rsp_max - 3 : 0) : 25,
 				    &out_mask, &out_len);
-		*rc_out = OMCI_RC_OK;
-		put_unaligned_be16(out_mask, rc_out + 1);
+		if (req_mask && out_mask != req_mask && !extended) {
+			/*
+			 * ITU-T G.988 baseline Get response carries the
+			 * failed-attribute execution mask at content offset 30
+			 * (bytes 38..39) when any requested attribute could
+			 * not be packed.
+			 */
+			*rc_out = OMCI_RC_ATTR_FAILED;
+			put_unaligned_be16(out_mask, rc_out + 1);
+			put_unaligned_be16(req_mask & ~out_mask, rc_out + 30);
+		} else {
+			*rc_out = OMCI_RC_OK;
+			put_unaligned_be16(out_mask, rc_out + 1);
+		}
 		if (extended)
 			rsp_len = XPON_OMCI_EXT_HDR_LEN + 3 + out_len;
 		/*
@@ -658,6 +687,7 @@ void xpon_omci_config_changed(struct xpon_device *xpon)
 
 	mutex_lock(&ctx->lock);
 	xpon_omci_profile_refresh(ctx);
+	omci_mib_refresh_identity(ctx);
 	omci_mib_sync_ctc_extension(ctx);
 	mutex_unlock(&ctx->lock);
 	xpon_queue_event(xpon, XPON_EVENT_OMCI);

@@ -1786,6 +1786,7 @@ void omci_mib_init_baseline(struct xpon_omci_ctx *ctx)
 			obj->seeded = true;
 	}
 
+	omci_mib_refresh_identity(ctx);
 	ctx->mib_sync = 0;
 }
 
@@ -1926,6 +1927,60 @@ void omci_mib_reconcile_profile(struct xpon_omci_ctx *ctx, u8 old_profile,
 		break;
 	default:
 		break;
+	}
+}
+
+/*
+ * Synchronize ONU-G, ONU2-G, and Software Image MIB attributes from the active
+ * xPON identity configuration. Called during baseline initialization and on
+ * runtime identity/configuration updates.
+ */
+void omci_mib_refresh_identity(struct xpon_omci_ctx *ctx)
+{
+	struct xpon_device *xpon = ctx->xpon;
+	struct xpon_identity id;
+	struct omci_me_obj *obj;
+	u8 omcc_ver;
+	u8 i;
+
+	xpon_device_get_identity(xpon, &id);
+	mutex_lock(&xpon->cfg_lock);
+	omcc_ver = xpon->cfg.omcc_version ? xpon->cfg.omcc_version : 0xa0;
+	mutex_unlock(&xpon->cfg_lock);
+
+	obj = omci_mib_find(ctx, OMCI_ME_ONU_G, 0);
+	if (obj) {
+		omci_mib_write_attr(obj, 0, id.vendor_id, XPON_VENDOR_ID_LEN);
+		omci_mib_write_attr(obj, 1, id.hw_version,
+				    strnlen(id.hw_version, XPON_VERSION_LEN));
+		omci_mib_write_attr(obj, 2, id.serial_number, XPON_SN_LEN);
+		omci_mib_write_attr(obj, 9, id.loid,
+				    strnlen(id.loid, XPON_LOID_LEN));
+		omci_mib_write_attr(obj, 10, id.loid_password,
+				    strnlen(id.loid_password, XPON_LOID_PW_LEN));
+	}
+
+	obj = omci_mib_find(ctx, OMCI_ME_ONU2_G, 0);
+	if (obj) {
+		omci_mib_write_attr(obj, 0, id.equipment_id,
+				    strnlen(id.equipment_id, XPON_EQUIP_ID_LEN));
+		omci_mib_write_attr(obj, 1, &omcc_ver, 1);
+	}
+
+	for (i = 0; i < 2; i++) {
+		u8 zero_hash[16] = {};
+
+		obj = omci_mib_find(ctx, OMCI_ME_SOFTWARE_IMAGE, i);
+		if (obj) {
+			omci_mib_write_attr(obj, 0, id.sw_version[i],
+					    strnlen(id.sw_version[i],
+						    XPON_VERSION_LEN));
+			omci_mib_write_attr(obj, 4, id.equipment_id,
+					    strnlen(id.equipment_id,
+						    XPON_EQUIP_ID_LEN));
+			omci_mib_write_attr(obj, 5, zero_hash,
+					    sizeof(zero_hash));
+		}
 	}
 }
 

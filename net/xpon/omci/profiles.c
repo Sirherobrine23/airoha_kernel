@@ -71,7 +71,9 @@ static const struct omci_olt_profile_desc omci_profiles[] = {
 	{
 		.id = XPON_OLT_PROFILE_GENEXIS,
 		.name = "genexis",
-		.quirks = 0,
+		.quirks = OMCI_OLT_QUIRK_ALLOW_SET_CREATE |
+			  OMCI_OLT_QUIRK_FAKE_UNSUPPORTED_OK |
+			  OMCI_OLT_QUIRK_VENDOR_SPECIFIC_MES,
 	},
 	{
 		.id = XPON_OLT_PROFILE_TPLINK,
