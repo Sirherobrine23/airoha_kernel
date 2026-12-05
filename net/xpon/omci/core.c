@@ -150,7 +150,7 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 	const u8 *req = skb->data;
 	size_t req_len = skb->len;
 	u16 tid, class_id, entity_id;
-	u8 mt_byte, mt, dev_id;
+	u8 mt_byte, mt, dev_id, onu_type, cfg_veip_slot;
 	bool extended, ar, permissive, fake, became_op = false;
 	bool send_ani_g_test_res = false;
 	const u8 *content;
@@ -198,6 +198,8 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 	mutex_lock(&xpon->cfg_lock);
 	permissive = xpon->cfg.omci_permissive;
 	fake = xpon->cfg.omci_fake;
+	onu_type = xpon->cfg.onu_type;
+	cfg_veip_slot = xpon->cfg.veip_slot;
 	mutex_unlock(&xpon->cfg_lock);
 
 	mutex_lock(&ctx->lock);
@@ -238,6 +240,10 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 	}
 
 	*rc_out = OMCI_RC_OK;
+
+	if (onu_type == XPON_ONU_TYPE_HGU && !cfg_veip_slot)
+		omci_mib_autodetect_veip_slot(ctx, mt, class_id, entity_id,
+					      content, content_len);
 
 	switch (mt) {
 	case OMCI_MT_MIB_RESET:
@@ -654,8 +660,11 @@ void xpon_omci_channel_changed(struct xpon_device *xpon, u16 onu_id,
 	ctx->onu_id = up ? onu_id : 0;
 	ctx->omcc_gem_port = up ? gem_port_id : 0;
 	ctx->last_valid = false;
-	if (!up)
+	if (!up) {
 		ctx->operational = false;
+		ctx->veip_slot_detected = 0;
+		omci_mib_sync_veip_slot(ctx);
+	}
 	mutex_unlock(&ctx->lock);
 
 	if (!up)
@@ -687,8 +696,23 @@ void xpon_omci_config_changed(struct xpon_device *xpon)
 
 	mutex_lock(&ctx->lock);
 	xpon_omci_profile_refresh(ctx);
+	omci_mib_sync_veip_slot(ctx);
 	omci_mib_refresh_identity(ctx);
 	omci_mib_sync_ctc_extension(ctx);
+	mutex_unlock(&ctx->lock);
+	xpon_queue_event(xpon, XPON_EVENT_OMCI);
+}
+
+void xpon_omci_veip_slot_changed(struct xpon_device *xpon)
+{
+	struct xpon_omci_ctx *ctx = xpon->omci;
+
+	if (!ctx)
+		return;
+
+	mutex_lock(&ctx->lock);
+	ctx->veip_slot_detected = 0;
+	omci_mib_sync_veip_slot(ctx);
 	mutex_unlock(&ctx->lock);
 	xpon_queue_event(xpon, XPON_EVENT_OMCI);
 }
@@ -721,6 +745,7 @@ void xpon_omci_get_status(struct xpon_device *xpon, struct xpon_omci_status *st)
 
 	mutex_lock(&xpon->cfg_lock);
 	st->profile_configured = xpon->cfg.olt_profile;
+	st->veip_slot_configured = xpon->cfg.veip_slot;
 	mutex_unlock(&xpon->cfg_lock);
 
 	if (!ctx)
@@ -735,6 +760,7 @@ void xpon_omci_get_status(struct xpon_device *xpon, struct xpon_omci_status *st)
 	st->mib_objects = ctx->mib_objects;
 	st->profile_effective = ctx->profile_effective;
 	st->profile_quirks = ctx->profile_quirks;
+	st->veip_slot_effective = ctx->veip_slot_effective;
 	st->olt_g = ctx->olt_g;
 	st->responses = ctx->responses;
 	st->duplicates = ctx->duplicates;

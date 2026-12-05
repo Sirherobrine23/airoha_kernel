@@ -47,6 +47,8 @@ static void xpon_default_identity(struct xpon_config *cfg)
 	cfg->sw_ver_src[1] = XPON_CFG_SRC_DEFAULT;
 	cfg->omcc_version = 0xa0; /* G.988 baseline */
 	cfg->omcc_ver_src = XPON_CFG_SRC_DEFAULT;
+	cfg->veip_slot = 0; /* auto (defaults to 0x0a) */
+	cfg->veip_slot_src = XPON_CFG_SRC_DEFAULT;
 	cfg->olt_profile = XPON_OLT_PROFILE_AUTO;
 	cfg->olt_profile_src = XPON_CFG_SRC_DEFAULT;
 	cfg->olt_profile_force = XPON_OLT_PROFILE_UNSPEC;
@@ -99,7 +101,6 @@ void xpon_config_load_fw(struct xpon_device *xpon)
 	struct nvmem_cell *cell = ERR_PTR(-ENOENT);
 	const char *str;
 	u8 mac[ETH_ALEN];
-
 	if (!fwnode)
 		return;
 
@@ -291,6 +292,12 @@ int xpon_config_get(struct xpon_device *xpon, u16 key, void *buf,
 		out_len = 1;
 		source = c->omcc_ver_src;
 		break;
+	case XPON_CFG_VEIP_SLOT:
+		tmp_u8 = c->veip_slot;
+		ptr = &tmp_u8;
+		out_len = 1;
+		source = c->veip_slot_src;
+		break;
 	case XPON_CFG_OLT_PROFILE:
 		tmp_u8 = c->olt_profile;
 		ptr = &tmp_u8;
@@ -364,6 +371,7 @@ int xpon_config_set(struct xpon_device *xpon, u16 key, const void *val,
 	struct xpon_identity id_copy;
 	bool notify_hw = false;
 	bool onu_type_changed = false;
+	bool veip_slot_changed = false;
 	bool omci_cfg_changed = false;
 	const u8 *b = val;
 	int ret = 0;
@@ -509,6 +517,16 @@ int xpon_config_set(struct xpon_device *xpon, u16 key, const void *val,
 		c->omcc_version = b[0];
 		c->omcc_ver_src = src;
 		break;
+	case XPON_CFG_VEIP_SLOT:
+		if (len != 1 ||
+		    (b[0] != 0 && !xpon_omci_veip_slot_valid(b[0]))) {
+			ret = -EINVAL;
+			break;
+		}
+		c->veip_slot = b[0];
+		c->veip_slot_src = src;
+		veip_slot_changed = true;
+		break;
 	case XPON_CFG_OLT_PROFILE:
 		if (len != 1 || b[0] >= __XPON_OLT_PROFILE_MAX) {
 			ret = -EINVAL;
@@ -579,6 +597,8 @@ int xpon_config_set(struct xpon_device *xpon, u16 key, const void *val,
 
 	if (onu_type_changed)
 		xpon_omci_onu_type_changed(xpon);
+	else if (veip_slot_changed)
+		xpon_omci_veip_slot_changed(xpon);
 	else
 		xpon_omci_config_changed(xpon);
 

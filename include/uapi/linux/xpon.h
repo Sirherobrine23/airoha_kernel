@@ -164,6 +164,7 @@ enum xpon_config_key {
 	XPON_CFG_OAM_OWNER,
 	XPON_CFG_OMCI_PERMISSIVE,
 	XPON_CFG_OMCI_FAKE,
+	XPON_CFG_VEIP_SLOT,
 
 	__XPON_CFG_MAX,
 };
@@ -433,6 +434,8 @@ enum xpon_attr {
 	XPON_ATTR_AGENT_DUPLICATES,	/* u64 */
 	XPON_ATTR_AGENT_UNSUPPORTED,	/* u64 */
 	XPON_ATTR_FALLBACK_KERNEL,	/* u8: restore kernel owner on unbind */
+
+	XPON_ATTR_VEIP_SLOT,
 
 	__XPON_ATTR_MAX,
 };

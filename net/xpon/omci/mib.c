@@ -1559,6 +1559,217 @@ void omci_mib_clear(struct xpon_omci_ctx *ctx)
 	ctx->upload_count = 0;
 }
 
+static u8 omci_mib_resolve_veip_slot(struct xpon_omci_ctx *ctx)
+{
+	struct xpon_device *xpon = ctx->xpon;
+	u8 cfg_slot;
+
+	mutex_lock(&xpon->cfg_lock);
+	cfg_slot = xpon->cfg.veip_slot;
+	mutex_unlock(&xpon->cfg_lock);
+
+	if (xpon_omci_veip_slot_valid(cfg_slot))
+		return cfg_slot;
+	if (xpon_omci_veip_slot_valid(ctx->veip_slot_detected))
+		return ctx->veip_slot_detected;
+	return xpon_omci_profile_veip_slot(ctx->profile_effective);
+}
+
+static void omci_mib_erase_obj_raw(struct xpon_omci_ctx *ctx,
+				   u16 class_id, u16 entity_id)
+{
+	struct omci_me_obj *obj;
+
+	obj = xa_erase(&ctx->mib, omci_mib_key(class_id, entity_id));
+	if (obj) {
+		kfree(obj);
+		if (ctx->mib_objects)
+			ctx->mib_objects--;
+	}
+}
+
+static void omci_mib_erase_veip(struct xpon_omci_ctx *ctx, u8 veip_slot)
+{
+	u16 slot_id, port_id;
+
+	if (!xpon_omci_veip_slot_valid(veip_slot))
+		return;
+
+	slot_id = xpon_omci_veip_slot_id(veip_slot);
+	port_id = xpon_omci_veip_port_id(veip_slot);
+
+	omci_mib_erase_obj_raw(ctx, OMCI_ME_CARDHOLDER, slot_id);
+	omci_mib_erase_obj_raw(ctx, OMCI_ME_CIRCUIT_PACK, slot_id);
+	omci_mib_erase_obj_raw(ctx, OMCI_ME_VEIP, port_id);
+	omci_mib_erase_obj_raw(ctx, OMCI_ME_UNI_G, port_id);
+}
+
+static void omci_mib_seed_veip(struct xpon_omci_ctx *ctx, u8 veip_slot)
+{
+	struct omci_me_obj *obj;
+	u16 slot_id = xpon_omci_veip_slot_id(veip_slot);
+	u16 port_id = xpon_omci_veip_port_id(veip_slot);
+	u8 u8v;
+
+	/* Cardholder + Circuit Pack for VEIP (type 48) */
+	obj = omci_mib_create_obj(ctx, OMCI_ME_CARDHOLDER, slot_id);
+	if (obj) {
+		obj->seeded = true;
+		u8v = 48;
+		omci_mib_write_attr(obj, 0, &u8v, 1);
+		omci_mib_write_attr(obj, 1, &u8v, 1);
+		u8v = 1;
+		omci_mib_write_attr(obj, 2, &u8v, 1);
+	}
+	obj = omci_mib_create_obj(ctx, OMCI_ME_CIRCUIT_PACK, slot_id);
+	if (obj) {
+		obj->seeded = true;
+		u8v = 48;
+		omci_mib_write_attr(obj, 0, &u8v, 1);
+		u8v = 1;
+		omci_mib_write_attr(obj, 1, &u8v, 1);
+	}
+	obj = omci_mib_create_obj(ctx, OMCI_ME_VEIP, port_id);
+	if (obj) {
+		obj->seeded = true;
+		u8v = 0;
+		omci_mib_write_attr(obj, 0, &u8v, 1); /* unlocked */
+		omci_mib_write_attr(obj, 1, &u8v, 1); /* enabled */
+	}
+	obj = omci_mib_create_obj(ctx, OMCI_ME_UNI_G, port_id);
+	if (obj) {
+		obj->seeded = true;
+		u8v = 0;
+		omci_mib_write_attr(obj, 1, &u8v, 1); /* unlocked */
+		omci_mib_write_attr(obj, 2, &u8v, 1); /* OMCI only */
+	}
+}
+
+void omci_mib_sync_veip_slot(struct xpon_omci_ctx *ctx)
+{
+	struct xpon_device *xpon = ctx->xpon;
+	u8 new_slot = omci_mib_resolve_veip_slot(ctx);
+	u8 old_slot = ctx->veip_slot_effective;
+	u8 onu_type;
+
+	mutex_lock(&xpon->cfg_lock);
+	onu_type = xpon->cfg.onu_type;
+	mutex_unlock(&xpon->cfg_lock);
+
+	if (old_slot == new_slot) {
+		if (onu_type == XPON_ONU_TYPE_HGU &&
+		    !omci_mib_find(ctx, OMCI_ME_VEIP,
+				   xpon_omci_veip_port_id(new_slot)))
+			omci_mib_seed_veip(ctx, new_slot);
+		return;
+	}
+
+	if (onu_type == XPON_ONU_TYPE_HGU) {
+		omci_mib_erase_veip(ctx, old_slot);
+		omci_mib_seed_veip(ctx, new_slot);
+		kfree(ctx->upload_items);
+		ctx->upload_items = NULL;
+		ctx->upload_count = 0;
+		ctx->last_valid = false;
+	}
+
+	ctx->veip_slot_effective = new_slot;
+	dev_dbg(xpon->parent,
+		"xpon%u: OMCI VEIP slot updated: 0x%02x -> 0x%02x (slot=0x%04x port=0x%04x)\n",
+		xpon->id, old_slot, new_slot,
+		xpon_omci_veip_slot_id(new_slot),
+		xpon_omci_veip_port_id(new_slot));
+}
+
+bool omci_mib_autodetect_veip_slot(struct xpon_omci_ctx *ctx, u8 mt,
+				   u16 class_id, u16 entity_id,
+				   const u8 *content, size_t content_len)
+{
+	u8 cand = 0;
+
+	switch (class_id) {
+	case OMCI_ME_VEIP:
+		if ((mt == OMCI_MT_GET || mt == OMCI_MT_SET ||
+		     mt == OMCI_MT_CREATE) &&
+		    (entity_id & 0xff) == 0x01)
+			cand = entity_id >> 8;
+		break;
+
+	case OMCI_ME_CARDHOLDER:
+		if (mt == OMCI_MT_SET && (entity_id >> 8) == 0x01 &&
+		    content_len >= 3) {
+			u16 mask = get_unaligned_be16(&content[0]);
+			size_t off = (mask & BIT(15)) ? 1 : 0;
+
+			if ((mask & BIT(14)) && content_len >= 3 + off &&
+			    content[2 + off] == 48)
+				cand = entity_id & 0xff;
+		}
+		break;
+
+	case OMCI_ME_CIRCUIT_PACK:
+		if ((entity_id >> 8) == 0x01) {
+			if (mt == OMCI_MT_CREATE && content_len >= 1 &&
+			    content[0] == 48) {
+				cand = entity_id & 0xff;
+			} else if (mt == OMCI_MT_SET && content_len >= 3) {
+				u16 mask = get_unaligned_be16(&content[0]);
+
+				if ((mask & BIT(15)) && content[2] == 48)
+					cand = entity_id & 0xff;
+			}
+		}
+		break;
+
+	case OMCI_ME_MAC_BRIDGE_PORT:
+		if (mt == OMCI_MT_CREATE && content_len >= 6 &&
+		    content[3] == 11) {
+			u16 tp_ptr = get_unaligned_be16(&content[4]);
+
+			if ((tp_ptr & 0xff) == 0x01)
+				cand = tp_ptr >> 8;
+		}
+		break;
+
+	case OMCI_ME_EXT_VLAN_TAG_OP:
+		if (mt == OMCI_MT_CREATE && content_len >= 3 &&
+		    content[0] == 10) {
+			u16 assoc_ptr = get_unaligned_be16(&content[1]);
+
+			if ((assoc_ptr & 0xff) == 0x01)
+				cand = assoc_ptr >> 8;
+		}
+		break;
+
+	case OMCI_ME_IEEE_8021P_MAPPER:
+		if (mt == OMCI_MT_CREATE && content_len >= 21 &&
+		    content[20] == 10) {
+			u16 tp_ptr = get_unaligned_be16(&content[0]);
+
+			if ((tp_ptr & 0xff) == 0x01)
+				cand = tp_ptr >> 8;
+		}
+		break;
+
+	default:
+		return false;
+	}
+
+	if (!xpon_omci_veip_slot_valid(cand))
+		return false;
+
+	ctx->veip_slot_detected = cand;
+	if (cand == ctx->veip_slot_effective)
+		return false;
+
+	dev_dbg(ctx->xpon->parent,
+		 "xpon%u: OMCI auto-switched VEIP slot 0x%02x -> 0x%02x (port 0x%04x) on mt=%u class=%u inst=0x%04x\n",
+		 ctx->xpon->id, ctx->veip_slot_effective, cand,
+		 xpon_omci_veip_port_id(cand), mt, class_id, entity_id);
+	omci_mib_sync_veip_slot(ctx);
+	return true;
+}
+
 void omci_mib_init_baseline(struct xpon_omci_ctx *ctx)
 {
 	struct xpon_device *xpon = ctx->xpon;
@@ -1727,35 +1938,12 @@ void omci_mib_init_baseline(struct xpon_omci_ctx *ctx)
 		}
 	}
 
-	if (onu_type == XPON_ONU_TYPE_HGU) {
-		/* Cardholder + Circuit Pack for VEIP (type 48) */
-		obj = omci_mib_create_obj(ctx, OMCI_ME_CARDHOLDER, 0x010a);
-		if (obj) {
-			u8v = 48;
-			omci_mib_write_attr(obj, 0, &u8v, 1);
-			omci_mib_write_attr(obj, 1, &u8v, 1);
-			u8v = 1;
-			omci_mib_write_attr(obj, 2, &u8v, 1);
-		}
-		obj = omci_mib_create_obj(ctx, OMCI_ME_CIRCUIT_PACK, 0x010a);
-		if (obj) {
-			u8v = 48;
-			omci_mib_write_attr(obj, 0, &u8v, 1);
-			u8v = 1;
-			omci_mib_write_attr(obj, 1, &u8v, 1);
-		}
-		obj = omci_mib_create_obj(ctx, OMCI_ME_VEIP, 0x0a01);
-		if (obj) {
-			u8v = 0;
-			omci_mib_write_attr(obj, 0, &u8v, 1); /* unlocked */
-			omci_mib_write_attr(obj, 1, &u8v, 1); /* enabled */
-		}
-		obj = omci_mib_create_obj(ctx, OMCI_ME_UNI_G, 0x0a01);
-		if (obj) {
-			u8v = 0;
-			omci_mib_write_attr(obj, 1, &u8v, 1); /* unlocked */
-			omci_mib_write_attr(obj, 2, &u8v, 1); /* OMCI only */
-		}
+	{
+		u8 veip_slot = omci_mib_resolve_veip_slot(ctx);
+
+		ctx->veip_slot_effective = veip_slot;
+		if (onu_type == XPON_ONU_TYPE_HGU)
+			omci_mib_seed_veip(ctx, veip_slot);
 	}
 
 	/* ME 133: ONU Power Shedding */
