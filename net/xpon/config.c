@@ -504,7 +504,7 @@ int xpon_config_set(struct xpon_device *xpon, u16 key, const void *val,
 		c->omcc_ver_src = src;
 		break;
 	case XPON_CFG_OLT_PROFILE:
-		if (len != 1 || b[0] > XPON_OLT_PROFILE_ZTE) {
+		if (len != 1 || b[0] >= __XPON_OLT_PROFILE_MAX) {
 			ret = -EINVAL;
 			break;
 		}
@@ -513,7 +513,7 @@ int xpon_config_set(struct xpon_device *xpon, u16 key, const void *val,
 		omci_cfg_changed = true;
 		break;
 	case XPON_CFG_OLT_PROFILE_FORCE:
-		if (len != 1 || b[0] > XPON_OLT_PROFILE_ZTE ||
+		if (len != 1 || b[0] >= __XPON_OLT_PROFILE_MAX ||
 		    b[0] == XPON_OLT_PROFILE_AUTO) {
 			ret = -EINVAL;
 			break;

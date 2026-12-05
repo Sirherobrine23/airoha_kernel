@@ -58,6 +58,31 @@ static const struct omci_olt_profile_desc omci_profiles[] = {
 			  OMCI_OLT_QUIRK_ZTE_VLAN_TAG_MODE |
 			  OMCI_OLT_QUIRK_VENDOR_SPECIFIC_MES,
 	},
+	{
+		.id = XPON_OLT_PROFILE_ADTRAN,
+		.name = "adtran",
+		.quirks = OMCI_OLT_QUIRK_VENDOR_SPECIFIC_MES,
+	},
+	{
+		.id = XPON_OLT_PROFILE_BT_PON,
+		.name = "bt-pon",
+		.quirks = 0,
+	},
+	{
+		.id = XPON_OLT_PROFILE_GENEXIS,
+		.name = "genexis",
+		.quirks = 0,
+	},
+	{
+		.id = XPON_OLT_PROFILE_TPLINK,
+		.name = "tp-link",
+		.quirks = 0,
+	},
+	{
+		.id = XPON_OLT_PROFILE_ZYXEL,
+		.name = "zyxel",
+		.quirks = 0,
+	},
 };
 
 const char *xpon_omci_profile_name(u8 profile)
@@ -103,7 +128,9 @@ u8 xpon_omci_profile_detect(const struct xpon_omci_olt_g *olt_g)
 		return XPON_OLT_PROFILE_GENERIC;
 
 	if (!strncasecmp(olt_g->vendor_id, "ALCL", 4) ||
-	    !strncasecmp(olt_g->vendor_id, "NOKI", 4))
+	    !strncasecmp(olt_g->vendor_id, "NOKI", 4) ||
+	    !strncasecmp(olt_g->vendor_id, "NOKG", 4) ||
+	    !strncasecmp(olt_g->vendor_id, "NOKW", 4))
 		return XPON_OLT_PROFILE_NOKIA_ALCL;
 	if (!strncasecmp(olt_g->vendor_id, "DSNW", 4) ||
 	    !strncasecmp(olt_g->vendor_id, "DASA", 4))
@@ -117,6 +144,16 @@ u8 xpon_omci_profile_detect(const struct xpon_omci_olt_g *olt_g)
 	if (!strncasecmp(olt_g->vendor_id, "ZTEG", 4) ||
 	    !strncasecmp(olt_g->vendor_id, "ZTEC", 4))
 		return XPON_OLT_PROFILE_ZTE;
+
+	if (!strncasecmp(olt_g->vendor_id, "ADTN", 4))
+		return XPON_OLT_PROFILE_ADTRAN;
+	if (!strncasecmp(olt_g->vendor_id, "GNXS", 4))
+		return XPON_OLT_PROFILE_GENEXIS;
+	if (!strncasecmp(olt_g->vendor_id, "TPLG", 4))
+		return XPON_OLT_PROFILE_TPLINK;
+	if (!strncasecmp(olt_g->vendor_id, "ZYXE", 4) ||
+	    !strncasecmp(olt_g->vendor_id, "ZYWN", 4))
+		return XPON_OLT_PROFILE_ZYXEL;
 
 	if (olt_g->equipment_id[0]) {
 		if (omci_field_contains(olt_g->equipment_id,
@@ -136,6 +173,25 @@ u8 xpon_omci_profile_detect(const struct xpon_omci_olt_g *olt_g)
 		if (omci_field_contains(olt_g->equipment_id,
 					XPON_EQUIP_ID_LEN, "ZTE"))
 			return XPON_OLT_PROFILE_ZTE;
+		if (omci_field_contains(olt_g->equipment_id,
+					XPON_EQUIP_ID_LEN, "ADTRAN"))
+			return XPON_OLT_PROFILE_ADTRAN;
+		if (omci_field_contains(olt_g->equipment_id,
+					XPON_EQUIP_ID_LEN, "BT-PON") ||
+		    omci_field_contains(olt_g->equipment_id,
+					XPON_EQUIP_ID_LEN, "BTPON"))
+			return XPON_OLT_PROFILE_BT_PON;
+		if (omci_field_contains(olt_g->equipment_id,
+					XPON_EQUIP_ID_LEN, "GENEXIS"))
+			return XPON_OLT_PROFILE_GENEXIS;
+		if (omci_field_contains(olt_g->equipment_id,
+					XPON_EQUIP_ID_LEN, "TP-LINK") ||
+		    omci_field_contains(olt_g->equipment_id,
+					XPON_EQUIP_ID_LEN, "TPLINK"))
+			return XPON_OLT_PROFILE_TPLINK;
+		if (omci_field_contains(olt_g->equipment_id,
+					XPON_EQUIP_ID_LEN, "ZYXEL"))
+			return XPON_OLT_PROFILE_ZYXEL;
 	}
 
 	return XPON_OLT_PROFILE_GENERIC;

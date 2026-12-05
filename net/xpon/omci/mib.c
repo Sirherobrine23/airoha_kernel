@@ -89,8 +89,6 @@ struct omci_me_obj *omci_mib_create_obj(struct xpon_omci_ctx *ctx,
 		return obj;
 
 	desc = omci_find_class_profile(ctx->profile_effective, class_id);
-	if (!desc)
-		desc = omci_find_class(class_id);
 
 	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
 	if (!obj)
@@ -263,8 +261,6 @@ int omci_mib_apply_attrs(struct xpon_omci_ctx *ctx, struct omci_me_obj *obj,
 	size_t pos = 0;
 	u8 i;
 
-	if (!desc)
-		desc = omci_find_class(obj->class_id);
 	if (!desc) {
 		/* Unknown/vendor ME: accept permissively if configured */
 		return 0;
@@ -1896,15 +1892,26 @@ void omci_mib_reconcile_profile(struct xpon_omci_ctx *ctx, u8 old_profile,
 	struct omci_me_obj *obj;
 	unsigned long idx;
 
-	if (old_profile && old_profile != new_profile) {
+	if (old_profile != new_profile) {
+		/* An identical class ID can have different layouts across OLTs. */
 		xa_for_each(&ctx->mib, idx, obj) {
-			if (obj->owner_profile == old_profile && obj->seeded) {
+			const struct omci_me_class_desc *old_desc, *new_desc;
+
+			old_desc = omci_find_class_profile(old_profile, obj->class_id);
+			new_desc = omci_find_class_profile(new_profile, obj->class_id);
+			if (old_desc != new_desc ||
+			    (old_profile && obj->owner_profile == old_profile)) {
 				xa_erase(&ctx->mib, idx);
 				kfree(obj);
 				if (ctx->mib_objects)
 					ctx->mib_objects--;
 			}
 		}
+		/* Do not serve an upload snapshot built with the old layouts. */
+		kfree(ctx->upload_items);
+		ctx->upload_items = NULL;
+		ctx->upload_count = 0;
+		ctx->last_valid = false;
 	}
 
 	switch (new_profile) {
@@ -2008,7 +2015,7 @@ u16 omci_mib_prepare_upload(struct xpon_omci_ctx *ctx)
 
 	xa_for_each(&ctx->mib, idx, obj) {
 		const struct omci_me_class_desc *desc =
-			omci_find_class(obj->class_id);
+			omci_find_class_profile(ctx->profile_effective, obj->class_id);
 		u16 rem = obj->present_mask;
 
 		if (desc && (desc->flags & OMCI_ME_F_NO_UPLOAD))
@@ -2163,7 +2170,8 @@ ssize_t xpon_omci_mib_dump_text(struct xpon_device *xpon, char *buf, size_t len)
 
 	mutex_lock(&ctx->lock);
 	xa_for_each(&ctx->mib, idx, obj) {
-		const struct omci_me_class_desc *desc = omci_find_class(obj->class_id);
+		const struct omci_me_class_desc *desc =
+			omci_find_class_profile(ctx->profile_effective, obj->class_id);
 
 		if (pos >= len - 64)
 			break;

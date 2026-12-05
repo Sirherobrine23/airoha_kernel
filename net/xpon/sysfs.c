@@ -365,7 +365,7 @@ static int parse_olt_profile_name(const char *buf, bool allow_auto, u8 *out)
 		*out = XPON_OLT_PROFILE_UNSPEC;
 	else if (sysfs_streq(buf, "generic"))
 		*out = XPON_OLT_PROFILE_GENERIC;
-	else if (sysfs_streq(buf, "nokia-alcl"))
+	else if (sysfs_streq(buf, "nokia-alcl") || sysfs_streq(buf, "nokia"))
 		*out = XPON_OLT_PROFILE_NOKIA_ALCL;
 	else if (sysfs_streq(buf, "dasan"))
 		*out = XPON_OLT_PROFILE_DASAN;
@@ -375,6 +375,16 @@ static int parse_olt_profile_name(const char *buf, bool allow_auto, u8 *out)
 		*out = XPON_OLT_PROFILE_FIBERHOME;
 	else if (sysfs_streq(buf, "zte"))
 		*out = XPON_OLT_PROFILE_ZTE;
+	else if (sysfs_streq(buf, "adtran"))
+		*out = XPON_OLT_PROFILE_ADTRAN;
+	else if (sysfs_streq(buf, "bt-pon") || sysfs_streq(buf, "btpon"))
+		*out = XPON_OLT_PROFILE_BT_PON;
+	else if (sysfs_streq(buf, "genexis"))
+		*out = XPON_OLT_PROFILE_GENEXIS;
+	else if (sysfs_streq(buf, "tp-link") || sysfs_streq(buf, "tplink"))
+		*out = XPON_OLT_PROFILE_TPLINK;
+	else if (sysfs_streq(buf, "zyxel"))
+		*out = XPON_OLT_PROFILE_ZYXEL;
 	else if (kstrtou8(buf, 0, out))
 		return -EINVAL;
 	return 0;

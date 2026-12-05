@@ -108,7 +108,6 @@ void xpon_omci_profile_refresh(struct xpon_omci_ctx *ctx);
 /* mib.c */
 s16 omci_nw_to_dbm_2e3(u32 power_nw);
 s16 omci_nw_to_dbuw_2e3(u32 power_nw);
-const struct omci_me_class_desc *omci_find_class(u16 class_id);
 const struct omci_me_class_desc *omci_find_class_profile(u8 profile, u16 class_id);
 void omci_mib_init_baseline(struct xpon_omci_ctx *ctx);
 void omci_mib_reconcile_profile(struct xpon_omci_ctx *ctx, u8 old_profile,

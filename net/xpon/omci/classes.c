@@ -295,6 +295,49 @@ static const struct omci_me_attr_desc attrs_veip[] = {
 };
 
 /* Vendor-specific ME layouts (matching airoha_all) */
+/*
+ * ADTRAN fixed-size wire layouts documented by VOLTHA/OpenOMCI:
+ * https://github.com/opencord/voltha/blob/master/voltha/adapters/adtran_onu/omci/omci_entities.py
+ * Do not seed optional capabilities or TWDM channels on GPON devices.
+ * Classes 65420 and 65422 need table/variable-length attribute support.
+ */
+static const struct omci_me_attr_desc attrs_adtran_ont_system[] = {
+	{ 1, 8, true, true, false },	/* Time of day */
+};
+
+static const struct omci_me_attr_desc attrs_adtran_verizon_openomci[] = {
+	{ 1, 4, true, false, false },	/* Supported specification */
+	{ 2, 2, true, false, false },	/* PON device type */
+	{ 3, 4, true, true, false },	/* Selected specification */
+};
+
+static const struct omci_me_attr_desc attrs_adtran_twdm_system[] = {
+	{ 1, 1, true, false, false },	/* Channel count */
+	{ 2, 1, true, true, false },	/* Partition index */
+	{ 3, 4, true, true, false },	/* Partition waiver timer */
+	{ 4, 4, true, true, false },	/* LODS reinitialization timer */
+	{ 5, 4, true, true, false },	/* LODS protection timer */
+	{ 6, 4, true, true, false },	/* Downstream tuning timer */
+	{ 7, 4, true, true, false },	/* Upstream tuning timer */
+	{ 8, 24, true, true, false },	/* Location label 1 */
+	{ 9, 24, true, true, false },	/* Location label 2 */
+};
+
+static const struct omci_me_attr_desc attrs_adtran_twdm_channel[] = {
+	{ 1, 1, true, false, false },	/* Active channel */
+	{ 2, 1, true, false, false },	/* Operational channel */
+	{ 3, 1, true, false, false },	/* Downstream wavelength */
+	{ 4, 1, true, false, false },	/* Upstream wavelength */
+};
+
+static const struct omci_me_attr_desc attrs_adtran_watchdog[] = {
+	{ 1, 4, true, false, false },	/* Timing drift capability */
+	{ 2, 4, true, false, false },	/* Wavelength drift capability */
+	{ 3, 4, true, false, false },	/* Optical power capability */
+	{ 4, 4, true, false, false },	/* Out-of-channel PSD */
+	{ 5, 4, true, false, false },	/* Optical PSD */
+};
+
 static const struct omci_me_attr_desc attrs_zte_ext_onu_g[] = {
 	{ 1, 2, true, true, false },
 	{ 2, 2, true, true, false },
@@ -1639,6 +1682,21 @@ static const struct omci_me_class_desc omci_classes[] = {
 	{ OMCI_ME_ENH_TC_PMHD, "Enh-TC-PMHD", 0,
 	  OMCI_ME_F_PM,
 	  ARRAY_SIZE(attrs_enh_tc_pmhd), attrs_enh_tc_pmhd },
+	{ OMCI_ME_ADTRAN_ONT_SYSTEM, "Adtran-ONT-System",
+	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_ADTRAN), OMCI_ME_F_VENDOR,
+	  ARRAY_SIZE(attrs_adtran_ont_system), attrs_adtran_ont_system },
+	{ OMCI_ME_ADTRAN_VERIZON_OPENOMCI, "Adtran-Verizon-OpenOMCI",
+	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_ADTRAN), OMCI_ME_F_VENDOR,
+	  ARRAY_SIZE(attrs_adtran_verizon_openomci), attrs_adtran_verizon_openomci },
+	{ OMCI_ME_ADTRAN_TWDM_SYSTEM, "Adtran-TWDM-System",
+	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_ADTRAN), OMCI_ME_F_VENDOR,
+	  ARRAY_SIZE(attrs_adtran_twdm_system), attrs_adtran_twdm_system },
+	{ OMCI_ME_ADTRAN_TWDM_CHANNEL, "Adtran-TWDM-Channel",
+	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_ADTRAN), OMCI_ME_F_VENDOR,
+	  ARRAY_SIZE(attrs_adtran_twdm_channel), attrs_adtran_twdm_channel },
+	{ OMCI_ME_ADTRAN_WATCHDOG, "Adtran-Watchdog",
+	  OMCI_PROFILE_BIT(XPON_OLT_PROFILE_ADTRAN), OMCI_ME_F_VENDOR,
+	  ARRAY_SIZE(attrs_adtran_watchdog), attrs_adtran_watchdog },
 	{ OMCI_ME_NOKIA_OPTICAL_SUP, "Nokia-Optical-Sup", OMCI_PROFILE_BIT(XPON_OLT_PROFILE_NOKIA_ALCL),
 	  OMCI_ME_F_VENDOR,
 	  ARRAY_SIZE(attrs_nokia_65295), attrs_nokia_65295 },
@@ -1674,19 +1732,9 @@ static const struct omci_me_class_desc omci_classes[] = {
 	  ARRAY_SIZE(attrs_ctc_ext_mcast), attrs_ctc_ext_mcast },
 };
 
-const struct omci_me_class_desc *omci_find_class(u16 class_id)
-{
-	size_t i;
-
-	for (i = 0; i < ARRAY_SIZE(omci_classes); i++) {
-		if (omci_classes[i].class_id == class_id)
-			return &omci_classes[i];
-	}
-	return NULL;
-}
-
 const struct omci_me_class_desc *omci_find_class_profile(u8 profile, u16 class_id)
 {
+	const struct omci_me_class_desc *common = NULL;
 	size_t i;
 
 	for (i = 0; i < ARRAY_SIZE(omci_classes); i++) {
@@ -1694,10 +1742,13 @@ const struct omci_me_class_desc *omci_find_class_profile(u8 profile, u16 class_i
 
 		if (d->class_id != class_id)
 			continue;
-		if (!d->profile_mask)
+		if (!d->profile_mask) {
+			if (!common)
+				common = d;
+		} else if (profile && profile < 32 &&
+			 (d->profile_mask & OMCI_PROFILE_BIT(profile))) {
 			return d;
-		if (profile && (d->profile_mask & OMCI_PROFILE_BIT(profile)))
-			return d;
+		}
 	}
-	return NULL;
+	return common;
 }
