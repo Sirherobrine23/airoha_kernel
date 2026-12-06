@@ -13,7 +13,7 @@ struct omci_olt_profile_desc {
 	u8 id;
 	const char *name;
 	u32 quirks;
-	u8 veip_slot;
+	u16 veip_port_id;
 };
 
 static const struct omci_olt_profile_desc omci_profiles[] = {
@@ -116,10 +116,14 @@ u8 xpon_omci_profile_veip_slot(u8 profile)
 	size_t i;
 
 	for (i = 0; i < ARRAY_SIZE(omci_profiles); i++) {
-		if (omci_profiles[i].id == profile)
-			return xpon_omci_veip_slot_valid(omci_profiles[i].veip_slot) ?
-			       omci_profiles[i].veip_slot :
-			       XPON_OMCI_VEIP_SLOT_DEFAULT;
+		if (omci_profiles[i].id == profile) {
+			u16 port = omci_profiles[i].veip_port_id;
+
+			if (port && (port & 0xff) == 0x01 &&
+			    xpon_omci_veip_slot_valid(port >> 8))
+				return port >> 8;
+			return XPON_OMCI_VEIP_SLOT_DEFAULT;
+		}
 	}
 	return XPON_OMCI_VEIP_SLOT_DEFAULT;
 }

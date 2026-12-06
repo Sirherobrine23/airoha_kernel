@@ -89,6 +89,7 @@ static const struct nla_policy xpon_genl_policy[XPON_ATTR_MAX + 1] = {
 	[XPON_ATTR_ATTR_MASK]		= { .type = NLA_U16 },
 	[XPON_ATTR_ATTR_DATA]		= { .type = NLA_BINARY, .len = 256 },
 	[XPON_ATTR_FALLBACK_KERNEL]	= { .type = NLA_U8 },
+	[XPON_ATTR_VEIP_SLOT]		= { .type = NLA_U8 },
 };
 
 static struct genl_family xpon_genl_family;
@@ -1159,7 +1160,8 @@ static int xpon_nl_omci_get(struct sk_buff *skb, struct genl_info *info)
 	    nla_put_u32(msg, XPON_ATTR_MIB_OBJECTS, st.mib_objects) ||
 	    nla_put_u8(msg, XPON_ATTR_OLT_PROFILE, st.profile_effective) ||
 	    nla_put_u32(msg, XPON_ATTR_OLT_QUIRKS, st.profile_quirks) ||
-	    nla_put_u8(msg, XPON_ATTR_VEIP_SLOT, st.veip_slot_effective) ||
+	    (xpon_omci_veip_slot_valid(st.veip_slot_effective) &&
+	     nla_put_u8(msg, XPON_ATTR_VEIP_SLOT, st.veip_slot_effective)) ||
 	    nla_put_string(msg, XPON_ATTR_OLT_VENDOR, st.olt_g.vendor_id) ||
 	    nla_put_string(msg, XPON_ATTR_OLT_EQUIP_ID, st.olt_g.equipment_id) ||
 	    nla_put_string(msg, XPON_ATTR_OLT_VERSION, st.olt_g.version) ||

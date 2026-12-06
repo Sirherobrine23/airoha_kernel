@@ -169,6 +169,7 @@ enum xpon_config_key {
 	__XPON_CFG_MAX,
 };
 #define XPON_CFG_MAX (__XPON_CFG_MAX - 1)
+#define XPON_VEIP_SLOT_AUTO 0xff
 
 enum xpon_config_source {
 	XPON_CFG_SRC_UNSPEC = 0,
@@ -435,7 +436,7 @@ enum xpon_attr {
 	XPON_ATTR_AGENT_UNSUPPORTED,	/* u64 */
 	XPON_ATTR_FALLBACK_KERNEL,	/* u8: restore kernel owner on unbind */
 
-	XPON_ATTR_VEIP_SLOT,
+	XPON_ATTR_VEIP_SLOT,		/* u8: effective VEIP slot (0x00..0x7f) */
 
 	__XPON_ATTR_MAX,
 };

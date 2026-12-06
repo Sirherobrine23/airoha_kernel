@@ -47,7 +47,7 @@ static void xpon_default_identity(struct xpon_config *cfg)
 	cfg->sw_ver_src[1] = XPON_CFG_SRC_DEFAULT;
 	cfg->omcc_version = 0xa0; /* G.988 baseline */
 	cfg->omcc_ver_src = XPON_CFG_SRC_DEFAULT;
-	cfg->veip_slot = 0; /* auto (defaults to 0x0a) */
+	cfg->veip_slot = XPON_VEIP_SLOT_AUTO; /* auto (defaults to 0x0a) */
 	cfg->veip_slot_src = XPON_CFG_SRC_DEFAULT;
 	cfg->olt_profile = XPON_OLT_PROFILE_AUTO;
 	cfg->olt_profile_src = XPON_CFG_SRC_DEFAULT;
@@ -101,6 +101,7 @@ void xpon_config_load_fw(struct xpon_device *xpon)
 	struct nvmem_cell *cell = ERR_PTR(-ENOENT);
 	const char *str;
 	u8 mac[ETH_ALEN];
+
 	if (!fwnode)
 		return;
 
@@ -519,7 +520,8 @@ int xpon_config_set(struct xpon_device *xpon, u16 key, const void *val,
 		break;
 	case XPON_CFG_VEIP_SLOT:
 		if (len != 1 ||
-		    (b[0] != 0 && !xpon_omci_veip_slot_valid(b[0]))) {
+		    (b[0] != XPON_VEIP_SLOT_AUTO &&
+		     !xpon_omci_veip_slot_valid(b[0]))) {
 			ret = -EINVAL;
 			break;
 		}

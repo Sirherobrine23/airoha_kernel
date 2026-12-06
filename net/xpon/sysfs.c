@@ -358,14 +358,15 @@ static DEVICE_ATTR_RW(omcc_version);
 static ssize_t veip_slot_show(struct device *dev,
 			      struct device_attribute *attr, char *buf)
 {
-	u8 v = 0;
+	u8 v = XPON_VEIP_SLOT_AUTO;
 	size_t len = sizeof(v);
 
 	xpon_config_get(dev_to_xpon(dev), XPON_CFG_VEIP_SLOT, &v, &len, NULL);
-	if (!v)
+	if (v == XPON_VEIP_SLOT_AUTO)
 		return sysfs_emit(buf, "auto\n");
 	return sysfs_emit(buf, "0x%02x\n", v);
 }
+
 static ssize_t veip_slot_store(struct device *dev,
 			       struct device_attribute *attr,
 			       const char *buf, size_t count)
@@ -375,16 +376,12 @@ static ssize_t veip_slot_store(struct device *dev,
 	int ret;
 
 	if (sysfs_streq(buf, "auto")) {
-		v = 0;
+		v = XPON_VEIP_SLOT_AUTO;
 	} else {
 		if (kstrtou16(buf, 0, &raw))
 			return -EINVAL;
-		if (raw > 0xff) {
-			if ((raw & 0xff) != 0x01)
-				return -EINVAL;
-			raw >>= 8;
-		}
-		v = raw;
+		if (!xpon_omci_parse_veip_slot(raw, &v))
+			return -EINVAL;
 	}
 
 	ret = xpon_config_set(dev_to_xpon(dev), XPON_CFG_VEIP_SLOT, &v, 1,
@@ -948,17 +945,24 @@ static ssize_t omci_status_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
 {
 	struct xpon_omci_status st = {};
+	char veip_slot[8] = "none";
+	char veip_port[8] = "none";
 
 	xpon_omci_get_status(dev_to_xpon(dev), &st);
+	if (xpon_omci_veip_slot_valid(st.veip_slot_effective)) {
+		snprintf(veip_slot, sizeof(veip_slot), "0x%02x",
+			 st.veip_slot_effective);
+		snprintf(veip_port, sizeof(veip_port), "0x%04x",
+			 xpon_omci_veip_port_id(st.veip_slot_effective));
+	}
 	return sysfs_emit(buf,
-			  "owner=%s channel_up=%u operational=%u onu_id=%u omcc=%u mib_sync=%u mib_objects=%u profile=%s quirks=0x%x veip_slot=0x%02x veip_port=0x%04x olt_vendor=%s rx=%llu tx=%llu rsp=%llu dup=%llu unsup=%llu fake=%llu\n",
+			  "owner=%s channel_up=%u operational=%u onu_id=%u omcc=%u mib_sync=%u mib_objects=%u profile=%s quirks=0x%x veip_slot=%s veip_port=%s olt_vendor=%s rx=%llu tx=%llu rsp=%llu dup=%llu unsup=%llu fake=%llu\n",
 			  xpon_ctrl_owner_name(st.owner), st.channel_up,
 			  st.operational, st.onu_id, st.omcc_gem_port,
 			  st.mib_sync, st.mib_objects,
 			  xpon_omci_profile_name(st.profile_effective),
 			  st.profile_quirks,
-			  st.veip_slot_effective,
-			  xpon_omci_veip_port_id(st.veip_slot_effective),
+			  veip_slot, veip_port,
 			  st.olt_g.valid ? st.olt_g.vendor_id : "none",
 			  st.rx_packets, st.tx_packets, st.responses,
 			  st.duplicates, st.unsupported, st.fake_responses);

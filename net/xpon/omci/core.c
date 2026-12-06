@@ -241,7 +241,9 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 
 	*rc_out = OMCI_RC_OK;
 
-	if (onu_type == XPON_ONU_TYPE_HGU && !cfg_veip_slot)
+	if (onu_type == XPON_ONU_TYPE_HGU &&
+	    cfg_veip_slot == XPON_VEIP_SLOT_AUTO &&
+	    ctx->veip_slot_detected == XPON_VEIP_SLOT_AUTO)
 		omci_mib_autodetect_veip_slot(ctx, mt, class_id, entity_id,
 					      content, content_len);
 
@@ -612,6 +614,8 @@ int xpon_omci_init(struct xpon_device *xpon)
 		return -ENOMEM;
 
 	ctx->xpon = xpon;
+	ctx->veip_slot_effective = XPON_VEIP_SLOT_AUTO;
+	ctx->veip_slot_detected = XPON_VEIP_SLOT_AUTO;
 	mutex_init(&ctx->lock);
 	xa_init(&ctx->mib);
 	xpon->omci = ctx;
@@ -662,7 +666,7 @@ void xpon_omci_channel_changed(struct xpon_device *xpon, u16 onu_id,
 	ctx->last_valid = false;
 	if (!up) {
 		ctx->operational = false;
-		ctx->veip_slot_detected = 0;
+		ctx->veip_slot_detected = XPON_VEIP_SLOT_AUTO;
 		omci_mib_sync_veip_slot(ctx);
 	}
 	mutex_unlock(&ctx->lock);
@@ -680,6 +684,7 @@ void xpon_omci_onu_type_changed(struct xpon_device *xpon)
 		return;
 
 	mutex_lock(&ctx->lock);
+	ctx->veip_slot_detected = XPON_VEIP_SLOT_AUTO;
 	omci_mib_init_baseline(ctx);
 	xpon_omci_profile_refresh(ctx);
 	omci_mib_sync_ctc_extension(ctx);
@@ -696,7 +701,6 @@ void xpon_omci_config_changed(struct xpon_device *xpon)
 
 	mutex_lock(&ctx->lock);
 	xpon_omci_profile_refresh(ctx);
-	omci_mib_sync_veip_slot(ctx);
 	omci_mib_refresh_identity(ctx);
 	omci_mib_sync_ctc_extension(ctx);
 	mutex_unlock(&ctx->lock);
@@ -711,7 +715,7 @@ void xpon_omci_veip_slot_changed(struct xpon_device *xpon)
 		return;
 
 	mutex_lock(&ctx->lock);
-	ctx->veip_slot_detected = 0;
+	ctx->veip_slot_detected = XPON_VEIP_SLOT_AUTO;
 	omci_mib_sync_veip_slot(ctx);
 	mutex_unlock(&ctx->lock);
 	xpon_queue_event(xpon, XPON_EVENT_OMCI);

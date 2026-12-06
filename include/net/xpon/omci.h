@@ -15,10 +15,21 @@ struct xpon_omci_ctx;
 #define XPON_OMCI_EXT_HDR_LEN		10
 #define XPON_OMCI_MIC_LEN		4
 #define XPON_OMCI_VEIP_SLOT_DEFAULT	0x0a
+#define XPON_OMCI_VEIP_SLOT_MAX		0x7f
 
 static inline bool xpon_omci_veip_slot_valid(u8 slot)
 {
-	return slot >= 0x02 && slot <= 0xfe;
+	return slot <= XPON_OMCI_VEIP_SLOT_MAX;
+}
+
+/*
+ * Slots 0x02..0x7f own a dedicated virtual Cardholder + CircuitPack (type 48).
+ * Slot 0x00 represents a standalone VEIP (0x0001, G.988 §9.5.5) without a
+ * Cardholder, and slot 0x01 shares the integrated GbE slot 0x0101.
+ */
+static inline bool xpon_omci_veip_slot_has_card(u8 slot)
+{
+	return slot >= 0x02 && slot <= XPON_OMCI_VEIP_SLOT_MAX;
 }
 
 static inline u16 xpon_omci_veip_slot_id(u8 slot)
@@ -29,6 +40,27 @@ static inline u16 xpon_omci_veip_slot_id(u8 slot)
 static inline u16 xpon_omci_veip_port_id(u8 slot)
 {
 	return ((u16)slot << 8) | 0x01;
+}
+
+static inline bool xpon_omci_parse_veip_slot(u16 raw, u8 *out)
+{
+	if (raw == XPON_VEIP_SLOT_AUTO) {
+		*out = XPON_VEIP_SLOT_AUTO;
+		return true;
+	}
+	if (raw <= XPON_OMCI_VEIP_SLOT_MAX) {
+		*out = raw;
+		return true;
+	}
+	if ((raw & 0xff) == 0x01 && (raw >> 8) <= XPON_OMCI_VEIP_SLOT_MAX) {
+		*out = raw >> 8;
+		return true;
+	}
+	if ((raw >> 8) == 0x01 && xpon_omci_veip_slot_has_card(raw & 0xff)) {
+		*out = raw & 0xff;
+		return true;
+	}
+	return false;
 }
 
 /* Standard ITU-T G.988 message types */
