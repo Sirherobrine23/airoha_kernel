@@ -906,14 +906,27 @@ static int xpon_nl_endpoint_set(struct sk_buff *skb, struct genl_info *info)
 
 	if (!xpon)
 		return -ENODEV;
-	if (!info->attrs[XPON_ATTR_ID] || !info->attrs[XPON_ATTR_WIRE_ID]) {
+	if (!info->attrs[XPON_ATTR_ID]) {
 		xpon_device_put(xpon);
 		return -EINVAL;
 	}
 	cfg.id = nla_get_u32(info->attrs[XPON_ATTR_ID]);
-	cfg.wire_id = nla_get_u16(info->attrs[XPON_ATTR_WIRE_ID]);
 	if (info->attrs[XPON_ATTR_TYPE])
 		cfg.type = nla_get_u8(info->attrs[XPON_ATTR_TYPE]);
+	if (cfg.type == XPON_ENDPOINT_LLID) {
+		if (!info->attrs[XPON_ATTR_LINK_ID]) {
+			xpon_device_put(xpon);
+			return -EINVAL;
+		}
+		if (info->attrs[XPON_ATTR_WIRE_ID])
+			cfg.wire_id = nla_get_u16(info->attrs[XPON_ATTR_WIRE_ID]);
+	} else {
+		if (!info->attrs[XPON_ATTR_WIRE_ID]) {
+			xpon_device_put(xpon);
+			return -EINVAL;
+		}
+		cfg.wire_id = nla_get_u16(info->attrs[XPON_ATTR_WIRE_ID]);
+	}
 	if (info->attrs[XPON_ATTR_SCHEDULER_ID])
 		cfg.scheduler_id = nla_get_u16(info->attrs[XPON_ATTR_SCHEDULER_ID]);
 	if (info->attrs[XPON_ATTR_LINK_ID])

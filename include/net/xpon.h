@@ -139,7 +139,7 @@ struct xpon_crypto_status {
 };
 
 struct xpon_crypto_port_info {
-	u16 port_id;
+	u16 port_id;		/* GEM Port-ID or 1-based local IEEE link ID */
 	u8 port_type;		/* enum xpon_endpoint_type */
 	u8 status;		/* enum xpon_crypto_state_uapi */
 	u8 mode;		/* enum xpon_crypto_mode_uapi */
@@ -316,6 +316,10 @@ struct xpon_mac_ops {
 	int (*set_omcc)(struct xpon_device *xpon, u16 gem_port_id, bool valid);
 
 	int (*set_llid_admin)(struct xpon_device *xpon, u16 link_id, bool enable);
+	int (*set_llid_key)(struct xpon_device *xpon, u16 link_id, u8 index,
+			    const u8 *key, size_t len);
+	int (*get_llid_fec)(struct xpon_device *xpon, u16 link_id, bool *enable);
+	int (*set_llid_fec)(struct xpon_device *xpon, u16 link_id, bool enable);
 	int (*get_report)(struct xpon_device *xpon, u16 link_id,
 			  struct xpon_report_config *cfg);
 	int (*set_report)(struct xpon_device *xpon, u16 link_id,
@@ -420,6 +424,7 @@ bool xpon_netdev_rx_ctrl(struct xpon_netdev_link *link, struct sk_buff *skb,
 			 u16 port_id, u8 channel, u32 flags);
 bool xpon_netdev_rx_data(struct xpon_netdev_link *link, struct sk_buff *skb,
 			 u16 wire_id, u8 channel);
+bool xpon_netdev_llid_registered(struct xpon_netdev_link *link, u8 channel);
 int xpon_endpoint_get_path(struct net_device *dev, struct net_device **lower,
 			   struct xpon_endpoint_config *config);
 
@@ -474,6 +479,12 @@ static inline int xpon_endpoint_get_path(struct net_device *dev,
 					 struct xpon_endpoint_config *config)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline bool xpon_netdev_llid_registered(struct xpon_netdev_link *link,
+					      u8 channel)
+{
+	return false;
 }
 
 static inline int

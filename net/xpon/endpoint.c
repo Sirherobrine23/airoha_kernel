@@ -12,6 +12,11 @@ static unsigned long xpon_ep_rx_key(u8 type, u16 wire_id)
 	return ((unsigned long)type << 16) | wire_id;
 }
 
+static u16 xpon_ep_rx_id(const struct xpon_endpoint_config *cfg)
+{
+	return cfg->type == XPON_ENDPOINT_LLID ? cfg->link_id : cfg->wire_id;
+}
+
 static bool xpon_endpoint_ready(struct xpon_endpoint *ep)
 {
 	struct xpon_device *xpon = ep->xpon;
@@ -25,11 +30,13 @@ static bool xpon_endpoint_ready(struct xpon_endpoint *ep)
 	if (!ready)
 		return false;
 
-	if (ep->config.type == XPON_ENDPOINT_LLID && ep->config.link_id &&
-	    ep->config.link_id <= XPON_MAX_LLIDS_SW) {
-		struct xpon_llid_info *l = &xpon->llids[ep->config.link_id - 1];
+	if (ep->config.type == XPON_ENDPOINT_LLID) {
+		struct xpon_llid_info *l;
 
-		ready = l->state == XPON_LINK_REGISTERED;
+		if (!ep->config.link_id || ep->config.link_id > XPON_MAX_LLIDS_SW)
+			return false;
+		l = &xpon->llids[ep->config.link_id - 1];
+		ready = smp_load_acquire(&l->state) == XPON_LINK_REGISTERED;
 	}
 	return ready;
 }
@@ -138,19 +145,24 @@ int xpon_endpoint_set(struct xpon_device *xpon,
 			return ret;
 	}
 
-	rx_key = xpon_ep_rx_key(resolved.type, resolved.wire_id);
+	rx_key = xpon_ep_rx_key(resolved.type, xpon_ep_rx_id(&resolved));
 	ep = xa_load(&xpon->endpoints, resolved.id);
 	if (ep) {
 		unsigned long old_key =
-			xpon_ep_rx_key(ep->config.type, ep->config.wire_id);
+			xpon_ep_rx_key(ep->config.type, xpon_ep_rx_id(&ep->config));
 		struct xpon_endpoint *dup = xa_load(&xpon->rx_endpoints, rx_key);
 
 		if (dup && dup != ep)
 			return -EEXIST;
 		if (old_key != rx_key)
 			xa_erase(&xpon->rx_endpoints, old_key);
+		ret = xa_err(xa_store(&xpon->rx_endpoints, rx_key, ep, GFP_KERNEL));
+		if (ret) {
+			if (old_key != rx_key)
+				xa_store(&xpon->rx_endpoints, old_key, ep, GFP_KERNEL);
+			return ret;
+		}
 		ep->config = resolved;
-		xa_store(&xpon->rx_endpoints, rx_key, ep, GFP_KERNEL);
 		xpon_endpoints_update_carrier(xpon);
 		xpon_queue_event(xpon, XPON_EVENT_ENDPOINT);
 		return 0;
@@ -161,7 +173,7 @@ int xpon_endpoint_set(struct xpon_device *xpon,
 
 	scnprintf(name, sizeof(name), "pon%u_%s%u", xpon->id,
 		  resolved.type == XPON_ENDPOINT_LLID ? "llid" : "gem",
-		  resolved.wire_id);
+		  xpon_ep_rx_id(&resolved));
 	ndev = alloc_netdev(sizeof(*ep), name, NET_NAME_PREDICTABLE,
 			    xpon_endpoint_setup);
 	if (!ndev)
@@ -187,10 +199,19 @@ int xpon_endpoint_set(struct xpon_device *xpon,
 		return ret;
 	}
 
-	xa_store(&xpon->endpoints, resolved.id, ep, GFP_KERNEL);
-	xa_store(&xpon->rx_endpoints, rx_key, ep, GFP_KERNEL);
+	ret = xa_err(xa_store(&xpon->endpoints, resolved.id, ep, GFP_KERNEL));
+	if (ret) {
+		unregister_netdevice(ndev);
+		return ret;
+	}
+	ret = xa_err(xa_store(&xpon->rx_endpoints, rx_key, ep, GFP_KERNEL));
+	if (ret) {
+		xa_erase(&xpon->endpoints, resolved.id);
+		unregister_netdevice(ndev);
+		return ret;
+	}
 
-	/* Link GEM table entry to this endpoint if present */
+	/* Link GEM or LLID table entry to this endpoint if present */
 	if (resolved.type == XPON_ENDPOINT_GEM) {
 		struct xpon_gem_info *gem;
 
@@ -198,6 +219,11 @@ int xpon_endpoint_set(struct xpon_device *xpon,
 		gem = xa_load(&xpon->gems, resolved.wire_id);
 		if (gem)
 			gem->endpoint_ifindex = ndev->ifindex;
+		mutex_unlock(&xpon->prov_lock);
+	} else if (resolved.type == XPON_ENDPOINT_LLID &&
+		   resolved.link_id && resolved.link_id <= XPON_MAX_LLIDS_SW) {
+		mutex_lock(&xpon->prov_lock);
+		xpon->llids[resolved.link_id - 1].endpoint_ifindex = ndev->ifindex;
 		mutex_unlock(&xpon->prov_lock);
 	}
 
@@ -216,7 +242,7 @@ int xpon_endpoint_delete(struct xpon_device *xpon, u32 id)
 		return -ENOENT;
 
 	xa_erase(&xpon->rx_endpoints,
-		 xpon_ep_rx_key(ep->config.type, ep->config.wire_id));
+		 xpon_ep_rx_key(ep->config.type, xpon_ep_rx_id(&ep->config)));
 	synchronize_net();
 
 	if (ep->config.type == XPON_ENDPOINT_GEM) {
@@ -226,6 +252,11 @@ int xpon_endpoint_delete(struct xpon_device *xpon, u32 id)
 		gem = xa_load(&xpon->gems, ep->config.wire_id);
 		if (gem)
 			gem->endpoint_ifindex = 0;
+		mutex_unlock(&xpon->prov_lock);
+	} else if (ep->config.type == XPON_ENDPOINT_LLID &&
+		   ep->config.link_id && ep->config.link_id <= XPON_MAX_LLIDS_SW) {
+		mutex_lock(&xpon->prov_lock);
+		xpon->llids[ep->config.link_id - 1].endpoint_ifindex = 0;
 		mutex_unlock(&xpon->prov_lock);
 	}
 
@@ -252,6 +283,10 @@ void xpon_endpoints_update_carrier(struct xpon_device *xpon)
 
 	rcu_read_lock();
 	xa_for_each(&xpon->endpoints, idx, ep) {
+		if (ep->config.type == XPON_ENDPOINT_LLID && ep->config.link_id &&
+		    ep->config.link_id <= XPON_MAX_LLIDS_SW)
+			WRITE_ONCE(ep->config.wire_id,
+				   READ_ONCE(xpon->llids[ep->config.link_id - 1].llid));
 		if (xpon_endpoint_ready(ep))
 			netif_carrier_on(ep->netdev);
 		else
@@ -267,7 +302,7 @@ bool xpon_endpoint_deliver(struct xpon_device *xpon, u8 type, u16 wire_id,
 
 	rcu_read_lock();
 	ep = xa_load(&xpon->rx_endpoints, xpon_ep_rx_key(type, wire_id));
-	if (!ep || !netif_running(ep->netdev)) {
+	if (!ep || !netif_running(ep->netdev) || !xpon_endpoint_ready(ep)) {
 		rcu_read_unlock();
 		return false;
 	}

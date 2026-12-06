@@ -389,12 +389,15 @@ static void xpon_hw_stop_locked(struct xpon_device *xpon)
 {
 	struct bob_device *bob = xpon_active_bob(xpon);
 	unsigned long flags;
+	unsigned int i;
 
 	if (!xpon->hw_started)
 		return;
 
 	xpon_ploam_stop(xpon);
 	xpon_omci_channel_changed(xpon, 0xffff, 0, false);
+	for (i = 0; i < XPON_MAX_LLIDS_SW; i++)
+		xpon_oam_link_changed(xpon, i + 1, false);
 
 	/* Always silence optical TX in both BoB and PHY */
 	if (xpon->phy)
@@ -947,12 +950,15 @@ void xpon_report_llid(struct xpon_device *xpon, u16 link_id, u16 llid,
 	was_reg = info->state == XPON_LINK_REGISTERED;
 	info->link_id = link_id;
 	info->llid = llid;
-	info->state = state;
 	info->admin_enabled = admin_enabled;
 	info->hw_channel = hw_channel;
 	if (mac_addr)
 		ether_addr_copy(info->mac_addr, mac_addr);
-	now_reg = info->state == XPON_LINK_REGISTERED;
+	now_reg = state == XPON_LINK_REGISTERED;
+	if (!now_reg)
+		memset(&info->crypto, 0, sizeof(info->crypto));
+	/* Publish metadata before lockless TX/RX readers observe REGISTERED. */
+	smp_store_release(&info->state, state);
 	mutex_unlock(&xpon->prov_lock);
 
 	if (was_reg != now_reg)

@@ -274,15 +274,8 @@ void xpon_report_port_crypto(struct xpon_device *xpon,
 			}
 		}
 	} else if (info->port_type == XPON_ENDPOINT_LLID) {
-		u16 i;
-
-		for (i = 0; i < XPON_MAX_LLIDS_SW; i++) {
-			if (xpon->llids[i].llid == info->port_id ||
-			    xpon->llids[i].link_id == info->port_id) {
-				xpon->llids[i].crypto = *info;
-				break;
-			}
-		}
+		if (info->port_id && info->port_id <= XPON_MAX_LLIDS_SW)
+			xpon->llids[info->port_id - 1].crypto = *info;
 	}
 	if (info->status == XPON_UAPI_CRYPTO_ACTIVE) {
 		xpon->crypto.mode = info->mode;
@@ -291,7 +284,9 @@ void xpon_report_port_crypto(struct xpon_device *xpon,
 	}
 	mutex_unlock(&xpon->prov_lock);
 
-	xpon_queue_event(xpon, XPON_EVENT_CRYPTO | XPON_EVENT_GEM);
+	xpon_queue_event(xpon, XPON_EVENT_CRYPTO |
+			 (info->port_type == XPON_ENDPOINT_LLID ?
+			  XPON_EVENT_LINK : XPON_EVENT_GEM));
 }
 EXPORT_SYMBOL_GPL(xpon_report_port_crypto);
 

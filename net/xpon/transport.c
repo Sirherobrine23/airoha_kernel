@@ -187,12 +187,15 @@ int xpon_ctrl_tx(struct xpon_ctrl_channel *ch, const void *data, size_t len,
 		 u16 port_id, u32 flags)
 {
 	struct sk_buff *skb;
-	size_t max_len = ch->is_omci ? XPON_OMCI_PDU_MAX : XPON_OAM_FRAME_MAX;
+	size_t max_len;
 	size_t alloc_len;
 	int ret;
 
-	if (!ch || !data || !len || len > max_len)
+	if (!ch || !data || !len)
 		return -EINVAL;
+	max_len = ch->is_omci ? XPON_OMCI_PDU_MAX : XPON_OAM_FRAME_MAX;
+	if (len > max_len)
+		return -EMSGSIZE;
 
 	if (!ch->is_omci && len < ETH_ZLEN)
 		alloc_len = ETH_ZLEN;
