@@ -615,6 +615,14 @@ static int en7571_probe(struct i2c_client *client)
 		priv->lddla.bob_fw_name = EN7571_DEFAULT_FW;
 
 	ret = en7571_detect(priv);
+	/*
+	 * No ACK this early: the BoB answers once the xPON PHY has set up the
+	 * PON pins. Retry when other devices bind instead of giving up.
+	 */
+	if (ret == -ENXIO) {
+		dev_info_once(dev, "no ACK yet, deferring the probe\n");
+		return -EPROBE_DEFER;
+	}
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "I2C probe failed\n");
 	if (!ret)
