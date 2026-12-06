@@ -324,6 +324,18 @@ static int airoha_xpon_set_mode(struct net_device *netdev,
 		airoha_qdma_clear(qdma, REG_PSE_BUF_USAGE_CFG,
 				  PSE_BUF_ESTIMATE_EN_MASK);
 
+	if (fe_mode == AIROHA_XPON_FE_IEEE_1G && qdma->regs) {
+		if (airoha_is(eth, airoha_en7523, airoha_an7552)) {
+			airoha_qdma_wr(qdma, 0x1130, 0);
+			airoha_qdma_wr(qdma, 0x1134, 0x010c);
+		} else if (airoha_is(eth, econet_en7528)) {
+			airoha_qdma_wr(qdma, 0x630, 0);
+			airoha_qdma_wr(qdma, 0x634, 0xcf506);
+		}
+	} else if (fe_mode == AIROHA_XPON_FE_IEEE_10G && qdma->regs) {
+		airoha_qdma_wr(qdma, 0x1130, 0);
+	}
+
 	/* No packet from a previous PON session may enter the new mode. */
 	airoha_fe_wr(eth, REG_GDM_TXCHN_EN(AIROHA_GDM2_IDX), 0);
 	airoha_fe_wr(eth, REG_GDM_RXCHN_EN(AIROHA_GDM2_IDX), 0);
@@ -378,10 +390,9 @@ static int airoha_xpon_set_datapath(struct net_device *netdev,
 		hwf = EN7523_CDM2_EPON_HWF_CHN_MASK;
 		break;
 	case AIROHA_XPON_FE_IEEE_10G:
-		/* xpon_10g/epon_compile_option_wrapper.c: enable_gdma2(). */
-		tx = GENMASK(7, 0);
-		rx = GENMASK(7, 0);
-		hwf = GENMASK(7, 0);
+		/* MPCP uses the MAC directly. Its registration callback opens
+		 * TX, RX and HWF only for the assigned LLID channels.
+		 */
 		break;
 	}
 
@@ -410,7 +421,7 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 {
 	struct airoha_gdm_dev *dev;
 	enum airoha_xpon_fe_mode fe_mode;
-	bool gpon_1g, gpon_10g, setup_dba;
+	bool gpon_1g, gpon_10g, ieee_10g, setup_dba;
 	u32 mask;
 	int ret;
 
@@ -426,7 +437,8 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 
 	gpon_1g = fe_mode == AIROHA_XPON_FE_ITU_1G;
 	gpon_10g = fe_mode == AIROHA_XPON_FE_ITU_10G;
-	if (!gpon_1g && !gpon_10g)
+	ieee_10g = fe_mode == AIROHA_XPON_FE_IEEE_10G;
+	if (!gpon_1g && !gpon_10g && !ieee_10g)
 		return -EOPNOTSUPP;
 
 	setup_dba = gpon_1g && !dev->eth->soc->legacy_qdma &&
@@ -441,20 +453,23 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 	/* xpon_10g/gpon_wan.c opens/closes all eight WAN QDMA TX queues
 	 * for the T-CONT; its CDM2 HWF call is commented out in the SDK.
 	 */
-	if (gpon_10g && enable) {
+	if ((gpon_10g || ieee_10g) && enable) {
 		ret = airoha_xpon_qdma_channel_close(dev, channel, false);
 		if (ret)
 			return ret;
 	}
 
 	mask = BIT(channel);
+	if (ieee_10g && channel < 16)
+		airoha_fe_rmw(dev->eth, REG_GDM_RXCHN_EN(AIROHA_GDM2_IDX),
+			      mask, enable ? mask : 0);
 	airoha_fe_rmw(dev->eth, REG_GDM_TXCHN_EN(AIROHA_GDM2_IDX),
 		      mask, enable ? mask : 0);
-	if (gpon_1g)
+	if (gpon_1g || (ieee_10g && channel < 8))
 		airoha_fe_rmw(dev->eth, REG_CDM_HWF_CHN_EN(2),
 			      mask, enable ? mask : 0);
 
-	if (gpon_10g && !enable) {
+	if ((gpon_10g || ieee_10g) && !enable) {
 		ret = airoha_xpon_qdma_channel_close(dev, channel, true);
 		if (ret)
 			return ret;
@@ -475,8 +490,8 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 		}
 	}
 
-	netdev_dbg(netdev, "%s T-CONT channel %u %s\n",
-		   gpon_10g ? "10G" : "1G", channel,
+	netdev_dbg(netdev, "%s channel %u %s\n",
+		   ieee_10g ? "LLID" : "T-CONT", channel,
 		   enable ? "enabled" : "disabled");
 	return 0;
 }
@@ -744,14 +759,20 @@ static int airoha_xpon_ndev_ctrl_xmit(struct net_device *netdev,
 				      struct sk_buff *skb, u16 port_id,
 				      u8 channel, u32 flags)
 {
-	return airoha_eth_xmit_xpon_oam(netdev, skb, channel, port_id);
+	int ret = airoha_eth_xmit_xpon_oam(netdev, skb, channel, port_id);
+
+	/* Failed submissions leave ownership with the caller. */
+	if (ret)
+		dev_kfree_skb_any(skb);
+	return ret;
 }
 
 static netdev_tx_t
 airoha_xpon_ndev_data_xmit(struct net_device *netdev, struct sk_buff *skb,
 			   const struct xpon_endpoint_config *ep)
 {
-	return airoha_eth_xmit_xpon_data(netdev, skb, ep->channel, ep->wire_id,
+	return airoha_eth_xmit_xpon_data(netdev, skb, ep->channel,
+					 ep->type == XPON_ENDPOINT_LLID ? 0 : ep->wire_id,
 					 ep->queue);
 }
 
@@ -1601,7 +1622,8 @@ static void airoha_retire_all(struct net_device *netdev)
 
 	if (eth->channel_retire)
 		airoha_retire_release_all(eth, netdev,
-					  airoha_xpon_mode_is_ieee(dev->xpon_mode) ?
+					  (airoha_xpon_mode_is_ieee(dev->xpon_mode) &&
+					   !airoha_xpon_has_10g_mac(eth)) ?
 					  8 : 32);
 	else
 		airoha_retire_drop(eth, netdev);
@@ -1851,8 +1873,7 @@ static const struct airoha_eth_xpon_ops airoha_xpon_ops = {
  * descriptor format and the xPON MAC interrupt is delivered through
  * QDMA_WAN external interrupt bits 16/17. Keep link/MAC control on the
  * Airoha backend and use the EcoNet OAM/service format for descriptor
- * handling. EN7580 shares these callbacks; its XGS-PON activation, OAM
- * and service programming remain unimplemented.
+ * handling.
  */
 static const struct airoha_eth_xpon_ops en7528_xpon_ops = {
 	.validate_service = econet_validate_xpon_gdm2,
@@ -1893,8 +1914,8 @@ static const struct airoha_eth_xpon_ops *airoha_eth_get_xpon_ops(struct net_devi
 		return &econet_xpon_ops;
 	case econet_en751627:
 	case econet_en7528:
-	case econet_en7580:
 		return &en7528_xpon_ops;
+	case econet_en7580:
 	case airoha_en7523:
 	case airoha_en7581:
 	case airoha_an7583:

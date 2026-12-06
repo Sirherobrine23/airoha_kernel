@@ -672,7 +672,7 @@ static int an7583_get_link_state(struct airoha_xpon_phy *priv,
 {
 	struct an7583_xpon_phy *an = priv->soc_priv;
 
-	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON)
+	if (priv->submode != AIROHA_XPON_PHY_SUBMODE_GPON)
 		return airoha_an758x_xgspon_get_link_state(priv, ready, los);
 
 	mutex_lock(&an->lock);
@@ -687,7 +687,7 @@ static int an7583_set_tx_enable(struct airoha_xpon_phy *priv, bool enable)
 	struct an7583_xpon_phy *an = priv->soc_priv;
 	int ret = 0;
 
-	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON)
+	if (priv->submode != AIROHA_XPON_PHY_SUBMODE_GPON)
 		return airoha_an758x_xgspon_set_tx_enable(priv, enable);
 
 	mutex_lock(&an->lock);
@@ -784,7 +784,7 @@ static int an7583_power_off(struct airoha_xpon_phy *priv)
 	struct an7583_xpon_phy *an = priv->soc_priv;
 	int ret = 0;
 
-	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON)
+	if (priv->submode != AIROHA_XPON_PHY_SUBMODE_GPON)
 		return airoha_an758x_xgspon_power_off(priv);
 
 	mutex_lock(&an->lock);
@@ -852,7 +852,10 @@ static int an7583_set_submode(struct airoha_xpon_phy *priv,
 	int ret = 0;
 
 	if (submode != AIROHA_XPON_PHY_SUBMODE_GPON &&
-	    submode != AIROHA_XPON_PHY_SUBMODE_XGSPON)
+	    submode != AIROHA_XPON_PHY_SUBMODE_XGSPON &&
+	    submode != AIROHA_XPON_PHY_SUBMODE_EPON &&
+	    submode != AIROHA_XPON_PHY_SUBMODE_XEPON_10G_1G &&
+	    submode != AIROHA_XPON_PHY_SUBMODE_XEPON_10G_10G)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&an->lock);
@@ -870,7 +873,7 @@ static int an7583_power_on(struct airoha_xpon_phy *priv)
 	u32 value;
 	int ret;
 
-	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON)
+	if (priv->submode != AIROHA_XPON_PHY_SUBMODE_GPON)
 		return airoha_an758x_xgspon_power_on(priv);
 
 	mutex_lock(&an->lock);
@@ -996,7 +999,7 @@ static int an7583_set_tx_calibration_mode(struct airoha_xpon_phy *priv,
 	struct an7583_xpon_phy *an = priv->soc_priv;
 	int ret = 0;
 
-	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON)
+	if (priv->submode != AIROHA_XPON_PHY_SUBMODE_GPON)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&an->lock);
@@ -1023,6 +1026,9 @@ out:
 static const struct xpon_link_mode an7583_modes[] = {
 	{ .tech = XPON_TECH_GPON, .rx_rate_mbps = 2488, .tx_rate_mbps = 1244 },
 	{ .tech = XPON_TECH_XGSPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 9953 },
+	{ .tech = XPON_TECH_EPON, .rx_rate_mbps = 1250, .tx_rate_mbps = 1250 },
+	{ .tech = XPON_TECH_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 1250 },
+	{ .tech = XPON_TECH_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 10312 },
 };
 
 static int an7583_probe(struct airoha_xpon_phy *priv, struct platform_device *pdev)
@@ -1051,7 +1057,7 @@ static int an7583_probe(struct airoha_xpon_phy *priv, struct platform_device *pd
 static const struct airoha_xpon_phy_soc_data airoha_an7583_xpon_phy_data = {
 	.name = "AN7583",
 	.has_xgspon_profiles = true,
-	.min_size = SZ_4K,
+	.min_size = SZ_8K,
 	.ana_offset = AN7583_ANA_OFFSET,
 	.pma_offset = AN7583_PMA_OFFSET,
 	.gpon_bit_delay_reg = XPON_PHYSET5,

@@ -737,7 +737,7 @@ static int an7581_get_link_state(struct airoha_xpon_phy *priv,
 {
 	struct an7581_xpon_phy *an = priv->soc_priv;
 
-	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON)
+	if (priv->submode != AIROHA_XPON_PHY_SUBMODE_GPON)
 		return airoha_an758x_xgspon_get_link_state(priv, ready, los);
 	mutex_lock(&an->lock);
 	*los = !priv->powered || an7581_los(priv);
@@ -751,7 +751,7 @@ static int an7581_set_tx_enable(struct airoha_xpon_phy *priv, bool enable)
 	struct an7581_xpon_phy *an = priv->soc_priv;
 	int ret = 0;
 
-	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON)
+	if (priv->submode != AIROHA_XPON_PHY_SUBMODE_GPON)
 		return airoha_an758x_xgspon_set_tx_enable(priv, enable);
 	mutex_lock(&an->lock);
 	if (enable && !priv->powered) {
@@ -795,9 +795,16 @@ static u32 an7581_cdr_measure(struct airoha_xpon_phy *priv, u32 idac)
 
 static int an7581_calibrate_cdr(struct airoha_xpon_phy *priv)
 {
+	u32 target = 0xa49a;
 	u32 idac = 0, candidate, frequency;
 	int coarse, bit;
 	bool locked;
+
+	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_EPON)
+		target = 0xa3d5;
+	else if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XEPON_10G_1G ||
+		 priv->submode == AIROHA_XPON_PHY_SUBMODE_XEPON_10G_10G)
+		target = 0x9edf;
 
 	/* E1 XPON_PrCal_WK(): GPON and XGS-PON use target 0xa49a. */
 	airoha_xpon_phy_rmw(priv, AN7581_CDR_INJECTION, BIT(24), BIT(24));
@@ -812,13 +819,13 @@ static int an7581_calibrate_cdr(struct airoha_xpon_phy *priv)
 	for (coarse = 1; coarse < 8; coarse++) {
 		candidate = coarse << 8;
 		frequency = an7581_cdr_measure(priv, candidate);
-		if (frequency > 0xa49a)
+		if (frequency > target)
 			idac = candidate;
 	}
 	for (bit = 7; bit >= 0; bit--) {
 		candidate = idac | BIT(bit);
 		frequency = an7581_cdr_measure(priv, candidate);
-		idac = frequency < 0xa49a ? candidate & ~BIT(bit) : candidate;
+		idac = frequency < target ? candidate & ~BIT(bit) : candidate;
 	}
 	airoha_xpon_phy_rmw(priv, AN7581_CDR_IDAC, GENMASK(10, 0), idac);
 	airoha_xpon_phy_rmw(priv, AN7581_RX_FREQ_CTRL, GENMASK(2, 0), 3);
@@ -912,7 +919,7 @@ static int an7581_power_off(struct airoha_xpon_phy *priv)
 	struct an7581_xpon_phy *an = priv->soc_priv;
 	int ret = 0;
 
-	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON)
+	if (priv->submode != AIROHA_XPON_PHY_SUBMODE_GPON)
 		return airoha_an758x_xgspon_power_off(priv);
 	mutex_lock(&an->lock);
 	WRITE_ONCE(priv->powered, false);
@@ -978,7 +985,10 @@ static int an7581_set_submode(struct airoha_xpon_phy *priv,
 	int ret = 0;
 
 	if (submode != AIROHA_XPON_PHY_SUBMODE_GPON &&
-	    submode != AIROHA_XPON_PHY_SUBMODE_XGSPON)
+	    submode != AIROHA_XPON_PHY_SUBMODE_XGSPON &&
+	    submode != AIROHA_XPON_PHY_SUBMODE_EPON &&
+	    submode != AIROHA_XPON_PHY_SUBMODE_XEPON_10G_1G &&
+	    submode != AIROHA_XPON_PHY_SUBMODE_XEPON_10G_10G)
 		return -EOPNOTSUPP;
 	mutex_lock(&an->lock);
 	if (priv->powered)
@@ -995,7 +1005,7 @@ static int an7581_power_on(struct airoha_xpon_phy *priv)
 	u32 value;
 	int ret;
 
-	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON)
+	if (priv->submode != AIROHA_XPON_PHY_SUBMODE_GPON)
 		return airoha_an758x_xgspon_power_on(priv);
 	mutex_lock(&an->lock);
 	if (!priv->initialized) {
@@ -1125,7 +1135,7 @@ static int an7581_set_tx_calibration_mode(struct airoha_xpon_phy *priv,
 	struct an7581_xpon_phy *an = priv->soc_priv;
 	int ret = 0;
 
-	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON)
+	if (priv->submode != AIROHA_XPON_PHY_SUBMODE_GPON)
 		return -EOPNOTSUPP;
 	mutex_lock(&an->lock);
 	if (!priv->powered) {
@@ -1154,6 +1164,9 @@ out:
 static const struct xpon_link_mode an7581_modes[] = {
 	{ .tech = XPON_TECH_GPON, .rx_rate_mbps = 2488, .tx_rate_mbps = 1244 },
 	{ .tech = XPON_TECH_XGSPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 9953 },
+	{ .tech = XPON_TECH_EPON, .rx_rate_mbps = 1250, .tx_rate_mbps = 1250 },
+	{ .tech = XPON_TECH_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 1250 },
+	{ .tech = XPON_TECH_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 10312 },
 };
 
 static int an7581_probe(struct airoha_xpon_phy *priv, struct platform_device *pdev)
@@ -1188,7 +1201,7 @@ static int an7581_probe(struct airoha_xpon_phy *priv, struct platform_device *pd
 static const struct airoha_xpon_phy_soc_data airoha_an7581_xpon_phy_data = {
 	.name = "AN7581",
 	.has_xgspon_profiles = true,
-	.min_size = SZ_4K,
+	.min_size = SZ_8K,
 	.ana_offset = AN7581_ANA_OFFSET,
 	.pma_offset = AN7581_PMA_OFFSET,
 	.gpon_bit_delay_reg = XPON_PHYSET5,
