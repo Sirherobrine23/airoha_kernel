@@ -106,10 +106,11 @@ static void ploam_gpon_set_state_locked(struct xpon_device *xpon,
 	WRITE_ONCE(p->state, st);
 
 	/*
-	 * Gate both PHY and BoB TX in O1/O7. Keep the BoB laser driver armed
-	 * across O2<->O3/O4/O5 standby transitions and gate only the PHY TX
-	 * path in O2, avoiding 40-140 ms blocking I2C rearm stalls during
-	 * Deactivate_ONU-ID -> Upstream_Overhead -> Assign_ONU-ID bursts.
+	 * Gate both PHY TX_DISABLE and BoB TX in O1/O7. Keep both armed across
+	 * O2<->O3/O4/O5 standby transitions: in O2 the MAC (GPON_ACTIVATION_ST
+	 * = 2) and PHY (XPON_PHY_GPON_DISABLED) already suppress all bursts,
+	 * while asserting TX_DISABLE in O2 trips the EN757x BoB safety circuit
+	 * and leaves TX latched off in O3 unless bob_tx_rearm() is re-run.
 	 */
 	if (st == GPON_O1_INITIAL || st == GPON_O7_EMERGENCY_STOP) {
 		ploam_set_tx_gate(xpon, false);
@@ -118,12 +119,6 @@ static void ploam_gpon_set_state_locked(struct xpon_device *xpon,
 			xpon_phy_set_gpon_bit_delay(xpon->phy, 0);
 		if (prev == GPON_O1_INITIAL || prev == GPON_O7_EMERGENCY_STOP)
 			ploam_set_tx_gate(xpon, true);
-		if (xpon->phy)
-			xpon_phy_set_tx_enable(xpon->phy, false);
-	} else if (st == GPON_O3_SERIAL_NUMBER &&
-		   prev == GPON_O2_STANDBY) {
-		if (xpon->phy)
-			xpon_phy_set_tx_enable(xpon->phy, true);
 	} else if (st == GPON_O3_SERIAL_NUMBER &&
 		   (prev == GPON_O1_INITIAL || prev == GPON_O7_EMERGENCY_STOP)) {
 		ploam_set_tx_gate(xpon, true);

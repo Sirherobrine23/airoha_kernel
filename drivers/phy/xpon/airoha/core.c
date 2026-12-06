@@ -499,7 +499,7 @@ static int airoha_xpon_phy_op_set_gpon_bit_delay(struct xpon_phy *xphy,
 			    priv->soc->gpon_bit_delay_mask |
 			    priv->soc->gpon_bit_delay_enable,
 			    field_prep(priv->soc->gpon_bit_delay_mask, delay_bits) |
-			    priv->soc->gpon_bit_delay_enable);
+			    (delay_bits ? priv->soc->gpon_bit_delay_enable : 0));
 	dev_dbg(priv->dev, "GPON PHY bit_delay=%u reg=%#x val=%#x\n",
 		delay_bits, priv->soc->gpon_bit_delay_reg,
 		airoha_xpon_phy_read(priv, priv->soc->gpon_bit_delay_reg));
