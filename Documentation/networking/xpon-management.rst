@@ -11,10 +11,10 @@ identities and optional Ethernet endpoints. Hardware providers translate
 protocol identifiers into their own channels and queues. This interface
 is experimental and does not modify DSA or require an Ethernet switch.
 
-The Airoha v1 backend selects GPON or EPON with ``airoha,pon-mode`` at
-probe. It advertises only the selected mode: runtime engine switching is
-not implemented. This backend covers the existing 1G MAC implementation;
-it does not add an EN7580/EN7581 10G MAC implementation or XGS-PON support.
+The Airoha backend shares the management interface across its 1G and 10G
+MAC generations. Available operating modes depend on the MAC, PHY and
+optical frontend. See :doc:`device_drivers/ethernet/airoha/epon` for the
+EPON/XEPON hardware profiles and validation limits.
 
 Existing HGU aggregate forwarding is retained unless an endpoint is
 explicitly created. SFU GEM services create Ethernet endpoints through a
@@ -109,12 +109,13 @@ operations, not an atomic multi-queue transaction. The MAC must be running.
 
 ``OAM_TX`` and ``OAM_RX`` carry complete Ethernet frames without FCS or a
 private LLID/channel prefix. Frames use EtherType 0x8809 and subtype 3.
-The transport validates those fields and frame length, associates the
-frame with a registered local link, and pads short transmissions. It does
-not parse or acknowledge organization-specific messages. Discovery,
-keepalive, rate limits, authentication and CTC/CUC, DPoE or SIEPON service
-profiles belong to the userspace OAM daemon. The old incomplete in-kernel
-Information-only parser is replaced with this transport.
+By default, the kernel owns the OAM control plane and runs the built-in
+IEEE 802.3ah discovery, keepalive, 10 pps rate limiting, Dying Gasp and
+China Telecom (CTC) extended OAM engine (LOID authentication, Triple Churning,
+DBA queue-set configuration, optical diagnostics, FEC and UNI admin control),
+while userspace configures identity/policy parameters and inspects live status.
+Userspace may optionally monitor OAM traffic or assume control-plane ownership
+when needed.
 
 Command-line examples
 ---------------------
