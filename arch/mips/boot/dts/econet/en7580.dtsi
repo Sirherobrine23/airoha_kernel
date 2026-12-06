@@ -886,7 +886,7 @@
 
 		xpon_phy: phy@1faf0000 {
 			compatible = "airoha,en7580-xpon-phy";
-			reg = <0x1faf0000 0x1000>,
+			reg = <0x1faf0000 0x2000>,
 			      <0x1faf3000 0x1000>;
 			reg-names = "pcs", "pma";
 
