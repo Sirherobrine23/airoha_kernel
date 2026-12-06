@@ -794,6 +794,15 @@ static int airoha_npu_wlan_init_memory(struct airoha_npu *npu)
 	}
 
 	if (of_property_match_string(npu->dev->of_node, "memory-region-names",
+				     "tx-bufid") >= 0) {
+		cmd = WLAN_FUNC_SET_WAIT_TX_BUF_CHECK_ADDR;
+		err = airoha_npu_wlan_set_reserved_memory(npu, 0, "tx-bufid", cmd);
+		/* OpenNPU does not implement this command */
+		if (err && err != -EOPNOTSUPP)
+			return err;
+	}
+
+	if (of_property_match_string(npu->dev->of_node, "memory-region-names",
 				     "ba") >= 0) {
 		cmd = WLAN_FUNC_SET_WAIT_DRAM_BA_NODE_ADDR;
 		err = airoha_npu_wlan_set_reserved_memory(npu, 0, "ba", cmd);
