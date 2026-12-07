@@ -37,6 +37,7 @@
 #define REG_FE_RST_GLO_CFG		0x0004
 #define FE_RST_GDM4_MBI_ARB_MASK	BIT(3)
 #define FE_RST_GDM3_MBI_ARB_MASK	BIT(2)
+#define EN7528_FE_RST_CORE_MASK		BIT(1)
 #define FE_RST_CORE_MASK		BIT(0)
 
 
@@ -53,13 +54,18 @@
 #define EN751221_PSE_BUF_CH_THR_MASK	GENMASK(23, 16)
 #define EN751221_PSE_BUF_TOTAL_THR_MASK	GENMASK(7, 0)
 
-/* Legacy QDMA: EN751221 and EN7516/EN7527/EN7528 rings 0 and 1. */
+/* Legacy QDMA: EN751221 (rings 0..1) and EN7516/EN7527/EN7528 (rings 0..15). */
 #define REG_ECONET_TX_RING_BASE(_n)		(0x0008 + ((_n) << 8))
-#define REG_ECONET_RX_RING_BASE(_n)		(0x000c + ((_n) << 8))
 #define REG_ECONET_TX_CPU_IDX(_n)		(0x0010 + ((_n) << 8))
 #define REG_ECONET_TX_DMA_IDX(_n)		(0x0014 + ((_n) << 8))
-#define REG_ECONET_RX_CPU_IDX(_n)		(0x0018 + ((_n) << 8))
-#define REG_ECONET_RX_DMA_IDX(_n)		(0x001c + ((_n) << 8))
+#define REG_ECONET_RX_RING_SIZE_2_15(_n)	(0x0804 + (((_n) - 2) << 5))
+#define REG_ECONET_RX_DELAY_INT_CFG_2_15(_n)	(0x0810 + (((_n) - 2) << 5))
+#define REG_ECONET_RX_RING_BASE(_n)		((_n) < 2 ? (0x000c + ((_n) << 8)) : \
+						 (0x0800 + (((_n) - 2) << 5)))
+#define REG_ECONET_RX_CPU_IDX(_n)		((_n) < 2 ? (0x0018 + ((_n) << 8)) : \
+						 (0x0808 + (((_n) - 2) << 5)))
+#define REG_ECONET_RX_DMA_IDX(_n)		((_n) < 2 ? (0x001c + ((_n) << 8)) : \
+						 (0x080c + (((_n) - 2) << 5)))
 #define REG_ECONET_FWD_DSCP_BASE		0x0020
 #define REG_ECONET_FWD_BUF_BASE			0x0024
 #define REG_ECONET_HW_FWD_DSCP_CFG		0x0028
@@ -126,6 +132,8 @@
 #define REG_ECONET_RX_RING_THR			0x0104
 #define ECONET_RX_RING0_MASK			GENMASK(11, 0)
 #define ECONET_RX_RING1_MASK			GENMASK(27, 16)
+#define EN7516_RX_RING_SIZE_MASK		GENMASK(11, 0)
+#define EN7516_RX_RING_THR_MASK			GENMASK(27, 16)
 #define REG_ECONET_CHAN_RATE_LIMIT_EN		0x0160
 
 /* Legacy GLB_CFG fields whose meanings differ from the modern QDMA. */
@@ -296,6 +304,7 @@
  * Bits 15:12 are used by EN7528, which is a different FE revision.
  */
 #define EN7523_CDM_OAM_QSEL_MASK	GENMASK(31, 28)
+#define EN7528_CDM_OAM_QSEL_MASK	GENMASK(15, 12)
 #define CDM_VIP_QSEL_MASK		GENMASK(24, 20)
 #define EN7523_CDM_VIP_QSEL_MASK	GENMASK(27, 24)
 

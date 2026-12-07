@@ -372,9 +372,11 @@ struct airoha_queue {
 		};
 		struct {
 			u8 ring;
+			bool txq_stopped;
 			/* Last RX descriptor returned to DMA, and next to consume. */
 			u16 cpu_i;
 			u16 next_i;
+			struct net_device *stopped_dev;
 		} legacy;
 	};
 };

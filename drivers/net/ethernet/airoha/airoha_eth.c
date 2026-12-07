@@ -63,14 +63,11 @@
 #include "airoha_wed.h"
 #include "airoha_whnat.h"
 
+static struct airoha_gdm_dev *airoha_qdma_get_gdm_dev(struct airoha_eth *eth,
+						      u32 sport);
 static bool airoha_xpon_receive_data(struct airoha_gdm_dev *dev,
 				     struct sk_buff *skb, u8 channel,
 				     u16 wire_id);
-static bool econet_xpon_receive_data(struct airoha_eth *eth, u8 qdma_id,
-				     struct sk_buff *skb, union desc_msg *msg);
-static u16 econet_rx_xpon_metadata(struct airoha_qdma *qdma,
-				    struct sk_buff *skb,
-				    const union desc_msg *msg);
 
 u32 airoha_rr(void __iomem *base, u32 offset)
 {
@@ -328,8 +325,22 @@ static int airoha_qdma_rx_ndesc(struct airoha_qdma *qdma, int ring)
 		return ring ? 512 : 128;
 	}
 
-	if (airoha_is(qdma->eth, econet_en751627, econet_en7528))
-		return ring ? 256 : 512;
+	if (airoha_is(qdma->eth, econet_en751627, econet_en7528)) {
+		switch (ring) {
+		case 0:
+			return 512;
+		case 1:
+			return 256;
+		case 2:
+		case 5:
+		case 6:
+			return 64;
+		case 15:
+			return 128;
+		default:
+			return 16;
+		}
+	}
 
 	return 128;
 }
@@ -684,51 +695,69 @@ void airoha_qdma_skb_get_mtk_meta(struct sk_buff *skb,
 #endif
 }
 
-/* WHNAT hands LAN frames to mt76, which pushes its TX descriptor in front. */
+static bool econet_rx_2b_offset(const struct airoha_qdma *qdma)
+{
+	return airoha_is(qdma->eth, econet_en751627, econet_en7528);
+}
+
+/* WHNAT hands LAN frames to mt76, which pushes its TX descriptor in front.
+ * On EN7516/EN7528 we also reserve NET_SKB_PAD (cacheline-aligned) ahead of
+ * the RX_2B_OFFSET padding so WAN/LAN skbs have both 4-byte aligned IP/TCP
+ * headers and sufficient headroom without skb_cow_head() copies.
+ */
 static int econet_rx_headroom(struct airoha_qdma *qdma)
 {
-	if (qdma->id || !airoha_whnat_supported(qdma->eth))
-		return 0;
+	if (!qdma->id && airoha_whnat_supported(qdma->eth))
+		return AIROHA_WHNAT_RX_HEADROOM;
+	if (econet_rx_2b_offset(qdma))
+		return NET_SKB_PAD;
 
-	return AIROHA_WHNAT_RX_HEADROOM;
+	return 0;
 }
 
 static void econet_fill_rx_queue(struct airoha_queue *q, u32 end_i)
 {
 	u32 ndesc = q->ndesc;
-	u32 cpu_i = (q->legacy.cpu_i + 1) % ndesc;
+	u32 cpu_i = q->legacy.cpu_i + 1;
 	int headroom = econet_rx_headroom(q->qdma);
+	int rx_offset = econet_rx_2b_offset(q->qdma) ? NET_IP_ALIGN : 0;
+	u16 pkt_len = SKB_WITH_OVERHEAD(q->buf_size) - headroom - rx_offset;
+	u32 filled = 0;
 
-	for (; cpu_i != end_i; cpu_i = (cpu_i + 1) % ndesc) {
+	if (cpu_i == ndesc)
+		cpu_i = 0;
+
+	while (cpu_i != end_i) {
 		struct airoha_queue_entry *e = &q->entry[cpu_i];
 		struct desc *pdesc = &q->legacy_desc[cpu_i];
 		struct page *page;
-		u16 pkt_len;
 		int offset;
-		int i;
 
 		page = page_pool_dev_alloc_frag(q->page_pool, &offset,
 						q->buf_size);
-
 		if (!page)
 			break;
 
 		WARN_ON_ONCE(e->dma_addr);
 		e->buf = page_address(page) + offset;
 		e->dma_addr = page_pool_get_dma_addr(page) + offset + headroom;
-		pkt_len = SKB_WITH_OVERHEAD(q->buf_size) - headroom;
 		e->dma_len = pkt_len;
 
 		WRITE_ONCE(pdesc->info, ((struct desc_info) {
 			.word = FIELD_PREP(DESC_INFO_PKT_LEN_MASK, pkt_len)
 		}));
 		WRITE_ONCE(pdesc->pkt_addr, e->dma_addr);
-		for (i = 0; i < ARRAY_SIZE(pdesc->msg.raw); i++)
-			WRITE_ONCE(pdesc->msg.raw[i], 0);
+		WRITE_ONCE(pdesc->msg.raw[0], 0);
+
+		filled++;
+		if (++cpu_i == ndesc)
+			cpu_i = 0;
 	}
 
-	cpu_i = (cpu_i - 1) % ndesc;
+	if (!filled)
+		return;
 
+	cpu_i = cpu_i ? cpu_i - 1 : ndesc - 1;
 	q->legacy.cpu_i = cpu_i;
 	/* Publish every refilled descriptor before returning ownership to DMA. */
 	dma_wmb();
@@ -737,41 +766,51 @@ static void econet_fill_rx_queue(struct airoha_queue *q, u32 end_i)
 
 static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 				       enum dma_data_direction dir,
+				       int headroom, int rx_offset,
 				       struct airoha_whnat_batch *batch)
 {
 	struct airoha_queue_entry *e = &q->entry[cpu_i];
-	struct airoha_eth *eth = q->qdma->eth;
-	int headroom = econet_rx_headroom(q->qdma);
+	struct desc *rdesc = &q->legacy_desc[cpu_i];
+	struct airoha_qdma *qdma = q->qdma;
+	struct airoha_eth *eth = qdma->eth;
+	u8 qdma_id = qdma->id;
+	struct airoha_gdm_dev *port;
+	struct net_device *netdev;
 	struct sk_buff *skb;
 	struct page *page;
-	struct desc desc;
-	u16 ingress_gem;
+	dma_addr_t dma_addr;
+	struct desc_info info;
+	union desc_msg msg;
+	u16 ingress_gem = AIROHA_PPE_RX_GEM_NONE;
+	bool xpon_managed = false;
 	u32 hash;
 	u8 sport, reason;
 	int len;
 
-	memcpy(&desc, &q->legacy_desc[cpu_i], sizeof(desc));
-
-	dma_sync_single_for_cpu(q->qdma->eth->dev, e->dma_addr, e->dma_len, dir);
+	/* Read only the active descriptor words from uncached KSEG1 memory. */
+	info = READ_ONCE(rdesc->info);
+	msg.raw[0] = READ_ONCE(rdesc->msg.raw[0]);
+	msg.raw[1] = READ_ONCE(rdesc->msg.raw[1]);
 
 	/* Not needed but a couple of WARN_ON_ONCE() check this later */
+	dma_addr = e->dma_addr;
 	e->dma_addr = 0;
 
-	/* Make debug more readable */
-	WRITE_ONCE(q->legacy_desc[cpu_i].pkt_addr, 0);
-
-	len = get_desc_info_pkt_len(&desc.info);
-	if (!len || len > SKB_WITH_OVERHEAD(q->buf_size) - headroom)
+	len = get_desc_info_pkt_len(&info);
+	if (unlikely(!len ||
+		     len > SKB_WITH_OVERHEAD(q->buf_size) - headroom - rx_offset))
 		goto return_page;
 
-	if (WARN_ON_ONCE(is_desc_info_nls(&desc.info)))
+	if (unlikely(WARN_ON_ONCE(is_desc_info_nls(&info))))
 		goto return_page;
+
+	dma_sync_single_for_cpu(eth->dev, dma_addr + rx_offset, len, dir);
 
 	skb = napi_build_skb(e->buf, q->buf_size);
-	if (!skb)
+	if (unlikely(!skb))
 		goto return_page;
 
-	skb_reserve(skb, headroom);
+	skb_reserve(skb, headroom + rx_offset);
 	__skb_put(skb, len);
 	skb_mark_for_recycle(skb);
 	skb->ip_summed = CHECKSUM_NONE;
@@ -781,62 +820,80 @@ static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 	 * FE RX layout.  Divert management frames before interpreting them as
 	 * Ethernet/PPE traffic.
 	 */
-	if (econet_rx_xpon_oam(q->qdma->eth,
-			       q->qdma->id, skb, &desc.msg))
+	if (unlikely(qdma_id == 1 && (msg.raw[0] & ERX_XPON_OAM)) &&
+	    econet_rx_xpon_oam(eth, qdma_id, skb, &msg))
 		return;
 
-	hash = get_erx_ppe_entry(&desc.msg.erx);
-	reason = get_erx_crsn(&desc.msg.erx);
-	ingress_gem = econet_rx_xpon_metadata(q->qdma, skb, &desc.msg);
+	hash = get_erx_ppe_entry(&msg.erx);
+	reason = get_erx_crsn(&msg.erx);
+	if (airoha_is(eth, econet_en751627, econet_en7528))
+		sport = FIELD_GET(EN7528_ERX_SPORT_MASK, msg.erx.bitfield_0);
+	else
+		sport = get_erx_sport(&msg.erx);
+
+	port = airoha_qdma_get_gdm_dev(eth, sport);
+	if (qdma_id == 1 && !IS_ERR(port) &&
+	    airoha_is(eth, econet_en751221, econet_en751627, econet_en7528) &&
+	    test_bit(AIROHA_DEV_F_XPON_MANAGED, &port->flags)) {
+		xpon_managed = true;
+		if (port->port->id == AIROHA_GDM2_IDX &&
+		    READ_ONCE(port->xpon_mode) == XPON_MODE_GPON) {
+			/* PPE VLAN validation needs the physical ingress
+			 * device before any xPON rewrite/delivery.
+			 */
+			skb->dev = netdev_from_priv(port);
+			ingress_gem = FIELD_GET(ERX_XPON_GEM_MASK, msg.raw[0]);
+		}
+	}
+
 	/* The PPE has already forwarded the original packet. Do not route its
 	 * duplicate keepalive copy through the network stack a second time.
 	 * Process it first so the PPE can invalidate a changed ingress GEM.
 	 */
-	if (eth->soc->foe_format == AIROHA_FOE_FORMAT_V1 && reason ==
-	    AIROHA_PPE_CPU_REASON_KEEPALIVE_DUP_OLD_HDR) {
+	if (unlikely(eth->soc->foe_format == AIROHA_FOE_FORMAT_V1 &&
+		     reason == AIROHA_PPE_CPU_REASON_KEEPALIVE_DUP_OLD_HDR)) {
 		airoha_ppe_dev_check_skb_reason(eth->ppe_dev, skb, hash,
 						reason, ingress_gem);
 		dev_kfree_skb(skb);
 		return;
 	}
 
-	skb_set_hash(skb, jhash_1word(hash, 0),
-		     PKT_HASH_TYPE_L4);
+	if (hash != ERX_PPE_ENTRY_MASK)
+		skb_set_hash(skb, jhash_1word(hash, 0), PKT_HASH_TYPE_L4);
 	airoha_ppe_dev_check_skb_reason(eth->ppe_dev, skb, hash, reason,
 					ingress_gem);
 
 	/* GEM endpoints consume the skb, so bind the original Ethernet tuple
 	 * before endpoint delivery changes skb->data and enters the stack.
 	 */
-	if (econet_xpon_receive_data(q->qdma->eth,
-				     q->qdma->id, skb, &desc.msg))
+	if (unlikely(xpon_managed && port->xpon_netlink) &&
+	    airoha_xpon_receive_data(port, skb,
+				     FIELD_GET(ERX_XPON_CHANNEL_MASK, msg.raw[0]),
+				     FIELD_GET(ERX_XPON_GEM_MASK, msg.raw[0])))
 		return;
 
-	if (airoha_is(q->qdma->eth, econet_en751627, econet_en7528))
-		sport = FIELD_GET(EN7528_ERX_SPORT_MASK,
-				  desc.msg.erx.bitfield_0);
-	else
-		sport = get_erx_sport(&desc.msg.erx);
-
-	if (airoha_whnat_rx(skb, &q->napi, q->qdma->id, sport,
-			    get_erx_crsn(&desc.msg.erx), hash, batch))
+	if (unlikely(batch || reason == CRSN_22) &&
+	    airoha_whnat_rx(skb, &q->napi, qdma_id, sport, reason, hash, batch))
 		return;
 
-	if (econet_rx_before_recv(q->qdma->eth, skb, sport)) {
+	if (unlikely(IS_ERR(port))) {
 		dev_kfree_skb(skb);
-	} else {
-		if ((skb->dev->features & NETIF_F_RXCSUM) &&
-		    sport != ETX_FPORT_QDMA0_CPU &&
-		    sport != ETX_FPORT_QDMA1_CPU &&
-		    (is_erx_ip4(&desc.msg.erx) ||
-		     is_erx_ip6(&desc.msg.erx)) &&
-		    !is_erx_ip4f(&desc.msg.erx) &&
-		    !is_erx_l4f(&desc.msg.erx))
-			skb->ip_summed = CHECKSUM_UNNECESSARY;
-
-		napi_gro_receive(&q->napi, skb);
+		return;
 	}
 
+	netdev = netdev_from_priv(port);
+	skb->dev = netdev;
+	skb->protocol = eth_type_trans(skb, netdev);
+
+	if ((netdev->features & NETIF_F_RXCSUM) &&
+	    sport != ETX_FPORT_QDMA0_CPU &&
+	    sport != ETX_FPORT_QDMA1_CPU &&
+	    (is_erx_ip4(&msg.erx) || is_erx_ip6(&msg.erx)) &&
+	    !is_erx_ip4f(&msg.erx) &&
+	    !is_erx_l4f(&msg.erx))
+		skb->ip_summed = CHECKSUM_UNNECESSARY;
+
+	napi_gro_receive(&q->napi, skb);
 	return;
 
 return_page:
@@ -848,9 +905,11 @@ static int econet_qdma_rx_process(struct airoha_queue *q, int budget,
 				  struct airoha_whnat_batch *batch)
 {
 	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
+	int headroom = econet_rx_headroom(q->qdma);
+	int rx_offset = econet_rx_2b_offset(q->qdma) ? NET_IP_ALIGN : 0;
 	u32 hardware_i =
 		airoha_qdma_rr(q->qdma, REG_ECONET_RX_DMA_IDX(q->legacy.ring));
-	int ndesc = q->ndesc;
+	u32 ndesc = q->ndesc;
 	u32 cpu_i;
 	int done;
 
@@ -868,12 +927,19 @@ static int econet_qdma_rx_process(struct airoha_queue *q, int budget,
 	cpu_i = q->legacy.next_i;
 
 	for (done = 0; done < budget && cpu_i != hardware_i; done++) {
-		econet_qdma_rx_process_one(q, cpu_i, dir, batch);
-		cpu_i = (cpu_i + 1) % ndesc;
+		u32 next_i = cpu_i + 1;
+
+		if (next_i == ndesc)
+			next_i = 0;
+		if (done + 1 < budget && next_i != hardware_i)
+			prefetch(q->entry[next_i].buf + headroom + rx_offset);
+
+		econet_qdma_rx_process_one(q, cpu_i, dir, headroom, rx_offset,
+					   batch);
+		cpu_i = next_i;
 	}
 
 	WRITE_ONCE(q->legacy.next_i, cpu_i);
-	econet_fill_rx_queue(q, cpu_i);
 
 	return done;
 }
@@ -883,17 +949,18 @@ static int econet_qdma_rx_process(struct airoha_queue *q, int budget,
 
 union irq_bit {
 	struct {
-		int irq_idx 	: 8;
-		int reg_idx 	: 8;
-		int bit_idx 	: 8;
-		int _pad 	: 8;
+		s8 irq_idx;
+		s8 reg_idx;
+		s8 bit_idx;
+		s8 _pad;
 	};
 	u32 word;
 };
 
-/* RX0/RX1/TX0/TX1 use the same low interrupt-status layout on the
- * EcoNet QDMA variants supported here. Higher EN7516 rings are deliberately
- * left disabled until the Linux datapath grows those rings.
+/* RX0/RX1/TX0/TX1 use the same low interrupt-status layout on all legacy
+ * EcoNet QDMA variants. EN7516/EN7527/EN7528 additionally expose RX2..RX15
+ * across INT_STATUS1 (DONE / NO_CPU_DSCP) and INT_STATUS2 (COHERENT / LOW)
+ * and distribute RX rings over four IRQ banks matching the 16-ring SoCs.
  */
 
 static const union econet_irq_purpose ECONET_IRQ0_MAP[] = {
@@ -918,25 +985,122 @@ static const union econet_irq_purpose ECONET_IRQ0_MAP[] = {
 	[18] = IRQ_PURPOSE(XPON_INT,		UNSPEC,	-1),
 };
 
-static bool econet_valid_irq_bit(union irq_bit bit)
+static int econet_rx_ring_irq_bank(struct airoha_qdma *qdma, int ring)
 {
-	return bit.irq_idx == 0 && bit.reg_idx == 0 &&
-		bit.bit_idx < ARRAY_SIZE(ECONET_IRQ0_MAP);
+	if (qdma->eth->soc->irq_banks <= 1)
+		return 0;
+
+	if (ring == 5)
+		return 2;
+	if (ring == 6)
+		return 3;
+	if (ring >= 10 && ring <= 14)
+		return 1;
+
+	return 0;
 }
 
-static union econet_irq_purpose econet_irq_purpose(union irq_bit bit)
+static bool econet_valid_irq_bit(struct airoha_qdma *qdma, union irq_bit bit)
 {
-	if (WARN_ON_ONCE(!econet_valid_irq_bit(bit)))
+	int ring;
+
+	if (bit.irq_idx < 0 || bit.irq_idx >= qdma->eth->soc->irq_banks ||
+	    bit.reg_idx < 0 || bit.reg_idx >= ECONET_QDMA_IRQ_REGS ||
+	    bit.bit_idx < 0 || bit.bit_idx >= 32)
+		return false;
+
+	if (bit.reg_idx == 0) {
+		if (bit.bit_idx >= ARRAY_SIZE(ECONET_IRQ0_MAP))
+			return false;
+
+		if (ECONET_IRQ0_MAP[bit.bit_idx].source == IPSC_RX) {
+			ring = ECONET_IRQ0_MAP[bit.bit_idx].chain;
+			return ring < qdma->eth->soc->rx_ring &&
+			       bit.irq_idx == econet_rx_ring_irq_bank(qdma, ring);
+		}
+
+		return bit.irq_idx == 0;
+	}
+
+	if (!airoha_is(qdma->eth, econet_en751627, econet_en7528))
+		return false;
+
+	if (bit.bit_idx < 14)
+		ring = bit.bit_idx + 2;
+	else if (bit.bit_idx >= 16 && bit.bit_idx < 30)
+		ring = bit.bit_idx - 16 + 2;
+	else
+		return false;
+
+	return ring < qdma->eth->soc->rx_ring &&
+	       bit.irq_idx == econet_rx_ring_irq_bank(qdma, ring);
+}
+
+static union econet_irq_purpose econet_irq_purpose(struct airoha_qdma *qdma,
+						   union irq_bit bit)
+{
+	if (WARN_ON_ONCE(!econet_valid_irq_bit(qdma, bit)))
 		return (union econet_irq_purpose){0};
 
-	return ECONET_IRQ0_MAP[bit.bit_idx];
+	if (bit.reg_idx == 0)
+		return ECONET_IRQ0_MAP[bit.bit_idx];
+
+	if (bit.reg_idx == 1) {
+		if (bit.bit_idx < 14)
+			return IRQ_PURPOSE(DONE, RX, bit.bit_idx + 2);
+		return IRQ_PURPOSE(NO_DSCP, RX, bit.bit_idx - 16 + 2);
+	}
+
+	if (bit.bit_idx < 14)
+		return IRQ_PURPOSE(ERR_COHERENT, RX, bit.bit_idx + 2);
+
+	return IRQ_PURPOSE(LOW_DSCP, RX, bit.bit_idx - 16 + 2);
 }
 
-static union irq_bit econet_irq_bit(union econet_irq_purpose purpose)
+static union irq_bit econet_irq_bit(struct airoha_qdma *qdma,
+				    union econet_irq_purpose purpose)
 {
-	union irq_bit bit = {0};
+	union irq_bit bit = {
+		.irq_idx = -1,
+		.reg_idx = -1,
+		.bit_idx = -1,
+	};
+
+	if (purpose.source == IPSC_RX && purpose.chain >= 2) {
+		if (!airoha_is(qdma->eth, econet_en751627, econet_en7528) ||
+		    purpose.chain >= qdma->eth->soc->rx_ring)
+			return bit;
+
+		bit.irq_idx = econet_rx_ring_irq_bank(qdma, purpose.chain);
+		switch (purpose.type) {
+		case IPS_DONE:
+			bit.reg_idx = 1;
+			bit.bit_idx = purpose.chain - 2;
+			return bit;
+		case IPS_NO_DSCP:
+			bit.reg_idx = 1;
+			bit.bit_idx = 16 + purpose.chain - 2;
+			return bit;
+		case IPS_ERR_COHERENT:
+			bit.reg_idx = 2;
+			bit.bit_idx = purpose.chain - 2;
+			return bit;
+		case IPS_LOW_DSCP:
+			bit.reg_idx = 2;
+			bit.bit_idx = 16 + purpose.chain - 2;
+			return bit;
+		default:
+			bit.irq_idx = -1;
+			return bit;
+		}
+	}
+
 	for (int i = 0; i < ARRAY_SIZE(ECONET_IRQ0_MAP); i++) {
 		if (ECONET_IRQ0_MAP[i].word == purpose.word) {
+			bit.irq_idx = purpose.source == IPSC_RX ?
+				      econet_rx_ring_irq_bank(qdma, purpose.chain) :
+				      0;
+			bit.reg_idx = 0;
 			bit.bit_idx = i;
 			return bit;
 		}
@@ -994,15 +1158,15 @@ static void econet_qdma_set_irqmask(struct airoha_qdma *qdma, union irq_bit b, b
 {
 	struct airoha_irq_bank *irq;
 
-	if (WARN_ON_ONCE(b.irq_idx >= qdma->eth->soc->irq_banks))
+	if (WARN_ON_ONCE(b.irq_idx < 0 || b.irq_idx >= qdma->eth->soc->irq_banks))
 		return;
 
 	irq = &qdma->irq_banks[b.irq_idx];
 
-	if (WARN_ON_ONCE(b.reg_idx >= ECONET_QDMA_IRQ_REGS))
+	if (WARN_ON_ONCE(b.reg_idx < 0 || b.reg_idx >= ECONET_QDMA_IRQ_REGS))
 		return;
 
-	if (WARN_ON_ONCE(b.bit_idx >= 32))
+	if (WARN_ON_ONCE(b.bit_idx < 0 || b.bit_idx >= 32))
 		return;
 
 	guard(spinlock_irqsave)(&irq->irq_lock);
@@ -1044,8 +1208,8 @@ static int econet_qdma_set_xpon_irq_mips(struct airoha_qdma *qdma,
 		return -EINVAL;
 	}
 
-	bit = econet_irq_bit(purpose);
-	if (!econet_valid_irq_bit(bit))
+	bit = econet_irq_bit(qdma, purpose);
+	if (!econet_valid_irq_bit(qdma, bit))
 		return -EINVAL;
 
 	econet_qdma_set_irqmask(qdma, bit, enable);
@@ -1072,6 +1236,8 @@ static int econet_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
 		done += cur;
 	} while (cur && done < budget);
 
+	econet_fill_rx_queue(q, q->legacy.next_i);
+
 	if (pending)
 		airoha_whnat_batch_flush(pending);
 
@@ -1080,7 +1246,8 @@ static int econet_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
 	 * has none left it raises no interrupt that would retry the refill,
 	 * so keep polling until the ring is whole again.
 	 */
-	if (q->legacy.next_i != (q->legacy.cpu_i + 1) % q->ndesc)
+	if (q->legacy.next_i != (q->legacy.cpu_i + 1 == q->ndesc ?
+				 0 : q->legacy.cpu_i + 1))
 		return budget;
 
 	if (done < budget && napi_complete_done(napi, done)) {
@@ -1088,7 +1255,7 @@ static int econet_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
 		union irq_bit b;
 
 		purpose = IRQ_PURPOSE(DONE, RX, q - &qdma->q_rx[0]);
-		b = econet_irq_bit(purpose);
+		b = econet_irq_bit(qdma, purpose);
 		econet_qdma_set_irqmask(qdma, b, true);
 	}
 
@@ -1100,6 +1267,7 @@ static irqreturn_t econet_irq_handler(int irq_num, void *dev_instance)
 	struct airoha_irq_bank *irq = dev_instance;
 	struct airoha_qdma *qdma = irq->qdma;
 	unsigned long xpon_pending = 0;
+	bool handled = false;
 	int i;
 
 	{
@@ -1115,6 +1283,10 @@ static irqreturn_t econet_irq_handler(int irq_num, void *dev_instance)
 
 			regval = readl(irq->status_reg[i]);
 			regval &= irq->irqmask[i];
+			if (!regval)
+				continue;
+
+			handled = true;
 
 			/* You must write the bits back to the status register
 			 * or you will keep receiving the same interrupt.
@@ -1124,15 +1296,19 @@ static irqreturn_t econet_irq_handler(int irq_num, void *dev_instance)
 			for_each_set_bit(bit, &regval, 32) {
 				union econet_irq_purpose p;
 
-				p = econet_irq_purpose((union irq_bit){
+				p = econet_irq_purpose(qdma, (union irq_bit){
 					.irq_idx = irq - &qdma->irq_banks[0],
 					.reg_idx = i,
 					.bit_idx = bit,
 				});
 
 				if (p.type == IPS_DONE && p.source == IPSC_RX) {
-					napi_schedule_irqoff(&qdma->q_rx[p.chain].napi);
-					disable_int |= BIT(bit);
+					if (p.chain >= 0 &&
+					    p.chain < qdma->eth->soc->rx_ring &&
+					    qdma->q_rx[p.chain].ndesc) {
+						napi_schedule_irqoff(&qdma->q_rx[p.chain].napi);
+						disable_int |= BIT(bit);
+					}
 					continue;
 				}
 				if (p.type == IPS_DONE && p.source == IPSC_TX) {
@@ -1156,8 +1332,10 @@ static irqreturn_t econet_irq_handler(int irq_num, void *dev_instance)
 						    p.chain);
 			}
 
-			irq->irqmask[i] &= ~disable_int;
-			writel(irq->irqmask[i], irq->mask_reg[i]);
+			if (disable_int) {
+				irq->irqmask[i] &= ~disable_int;
+				writel(irq->irqmask[i], irq->mask_reg[i]);
+			}
 		}
 	}
 
@@ -1171,20 +1349,43 @@ static irqreturn_t econet_irq_handler(int irq_num, void *dev_instance)
 	if (xpon_pending & XPON_MODE_EPON)
 		econet_xpon_irq(qdma->eth, qdma->id, XPON_MODE_EPON);
 
-	return IRQ_HANDLED;
+	return handled ? IRQ_HANDLED : IRQ_NONE;
+}
+
+static void econet_tx_bql_flush(struct net_device *dev, u16 qid,
+				unsigned int pkts, unsigned int bytes)
+{
+	struct airoha_gdm_dev *gdm;
+
+	if (!dev || !pkts)
+		return;
+
+	gdm = netdev_priv(dev);
+	spin_lock_bh(&gdm->tx_complete_lock);
+	netdev_tx_completed_queue(netdev_get_tx_queue(dev, qid), pkts, bytes);
+	spin_unlock_bh(&gdm->tx_complete_lock);
 }
 
 static int econet_poll_tx_complete(struct napi_struct *napi, int budget)
 {
 	u32 state;
 	struct airoha_tx_irq_queue *done_q;
-	struct net_device *wake_dev = NULL;
+	struct airoha_queue *locked_q = NULL;
+	struct net_device *wake_dev = NULL, *bql_dev = NULL;
 	struct airoha_qdma *qdma;
+	struct sk_buff_head free_list;
+	struct sk_buff *skb;
+	unsigned int reserve;
+	unsigned int bql_pkts = 0, bql_bytes = 0;
+	u16 bql_qid = 0;
 	int irq_queued;
 	u32 done = 0, head;
 
 	done_q = container_of(napi, struct airoha_tx_irq_queue, napi);
 	qdma = done_q->qdma;
+	reserve = airoha_tso_version(qdma->eth) == AIROHA_TSO_V1 ?
+		  MAX_SKB_FRAGS + 1 : 1;
+	__skb_queue_head_init(&free_list);
 
 	state = airoha_qdma_rr(qdma, REG_ECONET_IRQ_STATUS);
 	head = FIELD_GET(ECONET_IRQ_HEAD_IDX_MASK, state);
@@ -1197,7 +1398,6 @@ static int econet_poll_tx_complete(struct napi_struct *napi, int budget)
 		u32 index, qid, val = done_q->q[head];
 		struct airoha_queue_entry *e;
 		struct airoha_queue *q;
-		struct sk_buff *skb;
 		struct desc desc;
 
 		if (val == 0xffffffffU)
@@ -1215,16 +1415,20 @@ static int econet_poll_tx_complete(struct napi_struct *napi, int budget)
 		if (WARN_ON_ONCE(index >= q->ndesc))
 			goto consume;
 
-		spin_lock(&q->lock);
+		if (locked_q != q) {
+			if (locked_q)
+				spin_unlock(&locked_q->lock);
+			spin_lock(&q->lock);
+			locked_q = q;
+		}
 
 		e = &q->entry[index];
 		if (WARN_ON_ONCE(!e->dma_len))
-			goto unlock_consume;
+			goto consume;
 		desc.info = READ_ONCE(q->legacy_desc[index].info);
 		if (!is_desc_info_done(&desc.info) &&
 		    !is_desc_info_dropped(&desc.info)) {
 			/* Keep this completion queued until writeback is visible. */
-			spin_unlock(&q->lock);
 			break;
 		}
 		dma_rmb();
@@ -1237,47 +1441,54 @@ static int econet_poll_tx_complete(struct napi_struct *napi, int budget)
 		list_add_tail(&e->list, &q->tx_list);
 		q->queued--;
 
-		/* Intermediate TSO/SG descriptors do not own the skb. */
-		if (!skb)
-			goto unlock_consume;
-
-		/* Frames handed to the PPE by WHNAT have no netdev. */
-		if (!skb->dev) {
-			airoha_whnat_complete();
-			dev_kfree_skb_any(skb);
-			goto unlock_consume;
+		if (unlikely(q->legacy.txq_stopped) &&
+		    q->ndesc - q->queued > reserve) {
+			wake_dev = q->legacy.stopped_dev;
+			q->legacy.stopped_dev = NULL;
+			q->legacy.txq_stopped = false;
 		}
 
-		airoha_tx_complete(skb);
-		/* Every net_device TX queue of this conduit (one per DSA user
-		 * port through tag_mtk's queue_mapping, hashed for the rest)
-		 * funnels into the same hardware ring, so the gating resource
-		 * is shared.  A queue stopped on ring-full holds no descriptor
-		 * of its own (econet_qdma_xmit_mips() returns -EBUSY before
-		 * posting the skb), so it can never produce a completion that
-		 * would wake it: waking only the queue of the skb just freed
-		 * strands it forever.  Defer a device-wide wake to after the
-		 * drain loop instead.
-		 */
-		wake_dev = skb->dev;
-
-		dev_kfree_skb_any(skb);
-unlock_consume:
-		spin_unlock(&q->lock);
+		/* Intermediate TSO/SG descriptors do not own the skb. */
+		if (skb)
+			__skb_queue_tail(&free_list, skb);
 consume:
 		WRITE_ONCE(done_q->q[head], U32_MAX);
-		head = (head + 1) % done_q->size;
+		if (++head == done_q->size)
+			head = 0;
 		irq_queued--;
 		done++;
 	}
 
-	/* Freed at least one ring slot: wake every TX queue of the conduit so
-	 * a descriptor-less stranded queue restarts.  netif_tx_wake_all_queues()
-	 * only clears DRV_XOFF, not BQL's STACK_XOFF, so BQL throttling is
-	 * preserved; if the ring fills up again the next xmit re-stops the queue
-	 * and the next completion re-wakes it.
+	if (locked_q)
+		spin_unlock(&locked_q->lock);
+
+	while ((skb = __skb_dequeue(&free_list)) != NULL) {
+		if (!skb->dev) {
+			/* Frames handed to the PPE by WHNAT have no netdev. */
+			airoha_whnat_complete();
+		} else {
+			u16 skb_qid = skb_get_queue_mapping(skb);
+
+			if (bql_dev != skb->dev || bql_qid != skb_qid) {
+				econet_tx_bql_flush(bql_dev, bql_qid,
+						    bql_pkts, bql_bytes);
+				bql_dev = skb->dev;
+				bql_qid = skb_qid;
+				bql_pkts = 0;
+				bql_bytes = 0;
+			}
+			bql_pkts++;
+			bql_bytes += skb->len;
+		}
+		napi_consume_skb(skb, budget);
+	}
+	econet_tx_bql_flush(bql_dev, bql_qid, bql_pkts, bql_bytes);
+
+	/* Only sweep all conduit TX queues when xmit actually stopped one due
+	 * to ring-full pressure; avoiding unconditional 256-queue wakeups keeps
+	 * the TX completion path from thrashing L1 cache on MIPS.
 	 */
-	if (wake_dev)
+	if (unlikely(wake_dev))
 		netif_tx_wake_all_queues(wake_dev);
 
 	if (done) {
@@ -1306,7 +1517,7 @@ consume:
 			union irq_bit b;
 
 			purpose = IRQ_PURPOSE(DONE, TX, chain);
-			b = econet_irq_bit(purpose);
+			b = econet_irq_bit(qdma, purpose);
 			econet_qdma_set_irqmask(qdma, b, true);
 		}
 	}
@@ -1318,7 +1529,7 @@ static int econet_qdma_xmit_mips(struct airoha_qdma *qdma, struct sk_buff *skb,
 				 union desc_msg *msg, int qid)
 {
 	struct airoha_queue *q = &qdma->q_tx[qid];
-	unsigned int n = 1 + skb_shinfo(skb)->nr_frags, i, j;
+	unsigned int n = 1 + skb_shinfo(skb)->nr_frags, i;
 	unsigned int reserve = airoha_tso_version(qdma->eth) ==
 			       AIROHA_TSO_V1 ? MAX_SKB_FRAGS + 1 : 1;
 	struct airoha_queue_entry *e, *next;
@@ -1334,8 +1545,15 @@ static int econet_qdma_xmit_mips(struct airoha_qdma *qdma, struct sk_buff *skb,
 	/* Leave one sentinel, plus a reserve for netdevs when WHNAT sends. */
 	if (!skb->dev && q->ndesc - q->queued <= AIROHA_WHNAT_TX_RESERVE + n - 1)
 		return -EAGAIN;
-	if (q->ndesc - q->queued <= n)
+	if (q->ndesc - q->queued <= n) {
+		if (skb->dev) {
+			netif_tx_stop_queue(netdev_get_tx_queue(skb->dev,
+								skb_get_queue_mapping(skb)));
+			q->legacy.stopped_dev = skb->dev;
+			q->legacy.txq_stopped = true;
+		}
 		return -EBUSY;
+	}
 
 	/* Leave the sentinel at the head of the free list. On mapping failure,
 	 * splice the mapped entries back before it without publishing TX_CPUI.
@@ -1360,8 +1578,8 @@ static int econet_qdma_xmit_mips(struct airoha_qdma *qdma, struct sk_buff *skb,
 		WRITE_ONCE(desc->pkt_addr, lower_32_bits(e->dma_addr));
 		WRITE_ONCE(desc->info, ((struct desc_info) { .word = info }));
 		WRITE_ONCE(desc->next_idx, index);
-		for (j = 0; j < ARRAY_SIZE(desc->msg.raw); j++)
-			WRITE_ONCE(desc->msg.raw[j], msg->raw[j]);
+		WRITE_ONCE(desc->msg.raw[0], msg->raw[0]);
+		WRITE_ONCE(desc->msg.raw[1], msg->raw[1]);
 		e->skb = i + 1 == n ? skb : NULL;
 	}
 	while (!list_empty(&tx_list))
@@ -1390,7 +1608,17 @@ static int econet_qdma_xmit_mips(struct airoha_qdma *qdma, struct sk_buff *skb,
 	airoha_qdma_wr(q->qdma, REG_ECONET_TX_CPU_IDX(q->legacy.ring),
 		       (u32)index);
 
-	return q->ndesc - q->queued <= reserve ? EBUSY : 0;
+	if (q->ndesc - q->queued <= reserve) {
+		if (skb->dev) {
+			netif_tx_stop_queue(netdev_get_tx_queue(skb->dev,
+								skb_get_queue_mapping(skb)));
+			q->legacy.stopped_dev = skb->dev;
+			q->legacy.txq_stopped = true;
+		}
+		return EBUSY;
+	}
+
+	return 0;
 unmap:
 	list_for_each_entry(e, &tx_list, list) {
 		airoha_unmap_xmit_buf(qdma->eth, e);
@@ -1449,11 +1677,21 @@ static int econet_init_rx_queue(struct airoha_queue *q,
 	 * full, not empty. Since cpui starts at 0, we initialize hwi to 1. */
 	airoha_qdma_wr(q->qdma, REG_ECONET_RX_DMA_IDX(q->legacy.ring), 1U);
 
-	mask = q->legacy.ring ? ECONET_RX_RING1_MASK : ECONET_RX_RING0_MASK;
-	airoha_qdma_rmw(qdma, REG_ECONET_RX_RING_SIZE, mask,
-			__field_prep(mask, ndesc));
-	airoha_qdma_rmw(qdma, REG_ECONET_RX_RING_THR, mask,
-			__field_prep(mask, threshold));
+	if (q->legacy.ring < 2) {
+		mask = q->legacy.ring ? ECONET_RX_RING1_MASK :
+					ECONET_RX_RING0_MASK;
+		airoha_qdma_rmw(qdma, REG_ECONET_RX_RING_SIZE, mask,
+				__field_prep(mask, ndesc));
+		airoha_qdma_rmw(qdma, REG_ECONET_RX_RING_THR, mask,
+				__field_prep(mask, threshold));
+	} else {
+		airoha_qdma_rmw(qdma,
+				REG_ECONET_RX_RING_SIZE_2_15(q->legacy.ring),
+				EN7516_RX_RING_SIZE_MASK |
+				EN7516_RX_RING_THR_MASK,
+				FIELD_PREP(EN7516_RX_RING_SIZE_MASK, ndesc) |
+				FIELD_PREP(EN7516_RX_RING_THR_MASK, threshold));
+	}
 
 	return 0;
 }
@@ -1536,6 +1774,8 @@ static int econet_init_tx_queue(struct airoha_queue *q,
 	q->ndesc = size;
 	q->qdma = qdma;
 	q->legacy.ring = qid;
+	q->legacy.txq_stopped = false;
+	q->legacy.stopped_dev = NULL;
 
 	err = airoha_qdma_alloc_queue(q, size, &dma_addr);
 	if (err)
@@ -1948,10 +2188,10 @@ static int econet_qdma_hw_init(struct airoha_qdma *qdma)
 				};
 				u32 en = 0;
 
-				if (!econet_valid_irq_bit(bit))
+				if (!econet_valid_irq_bit(qdma, bit))
 					continue;
 
-				p = econet_irq_purpose(bit);
+				p = econet_irq_purpose(qdma, bit);
 
 				if (airoha_is(qdma->eth, econet_en751221,
 					      econet_en751627, econet_en7528)) {
@@ -2014,10 +2254,12 @@ static int econet_qdma_hw_init(struct airoha_qdma *qdma)
 	if (!airoha_is_econet(qdma->eth))
 		qcfg |= FIELD_PREP(GLOBAL_CFG_DMA_PREFERENCE_MASK, 2) |
 			GLOBAL_CFG_CHECK_DONE_MASK;
-	/* Keep RX_2B_OFFSET disabled: the vendor's dedicated skb layout
-	 * is incompatible with our recyclable page-pool fragments on
-	 * non-coherent MIPS.
+	/* Enable RX_2B_OFFSET on EN7516/EN7528: e->dma_addr stays cacheline-
+	 * aligned in the page pool while QDMA writes the Ethernet frame at +2,
+	 * aligning IP/TCP headers to 4 bytes on MIPS32.
 	 */
+	if (econet_rx_2b_offset(qdma))
+		qcfg |= GLOBAL_CFG_RX_2B_OFFSET_MASK;
 
 	if (airoha_is(qdma->eth, econet_en751627, econet_en7528, econet_en751627) &&
 	    qdma->id == 0)
@@ -2040,7 +2282,10 @@ static int econet_qdma_hw_init(struct airoha_qdma *qdma)
 	airoha_qdma_wr(qdma, REG_QDMA_GLOBAL_CFG, qcfg);
 
 	if (airoha_is(qdma->eth, econet_en751627, econet_en7528)) {
-		/* Coalesce up to 16 RX frames or 80 us (4 * 20 us) per ring. */
+		/* Coalesce up to 16 RX frames or 80 us (4 * 20 us) on RX0/RX1;
+		 * keep RX2..RX15 delay interrupts disabled for low-latency
+		 * control, OAM/OMCI, and auxiliary rings.
+		 */
 		airoha_qdma_wr(qdma, REG_ECONET_RX_DELAY_INT_CFG,
 			       ECONET_RX0_DLY_INT_EN |
 			       FIELD_PREP(ECONET_RX0_MAX_PINT_MASK, 16) |
@@ -2048,6 +2293,9 @@ static int econet_qdma_hw_init(struct airoha_qdma *qdma)
 			       ECONET_RX1_DLY_INT_EN |
 			       FIELD_PREP(ECONET_RX1_MAX_PINT_MASK, 16) |
 			       FIELD_PREP(ECONET_RX1_MAX_PTIME_MASK, 4));
+		for (i = 2; i < qdma->eth->soc->rx_ring; i++)
+			airoha_qdma_wr(qdma, REG_ECONET_RX_DELAY_INT_CFG_2_15(i),
+				       0U);
 	} else {
 		airoha_qdma_wr(qdma, REG_ECONET_RX_DELAY_INT_CFG, 0U);
 	}
@@ -2055,6 +2303,28 @@ static int econet_qdma_hw_init(struct airoha_qdma *qdma)
 	if (airoha_is(qdma->eth, econet_en751221)) {
 		econet_init_en751221_qdma(qdma);
 	} else {
+		if (airoha_is(qdma->eth, econet_en751627, econet_en7528)) {
+			u32 val = airoha_qdma_rr(qdma,
+						 REG_ECONET_PSE_BUF_USAGE_CFG);
+
+			if (qdma->id == 0) {
+				val &= ~EN751221_PSE_BUF_ESTIMATE_EN;
+			} else {
+				u32 tot = airoha_is(qdma->eth, econet_en7528) ?
+					  EN7528_PSE_FQ_MAX : 0x80;
+
+				val &= ~(EN751221_PSE_BUF_PREFETCH_EN |
+					 EN751221_PSE_BUF_CH_THR_MASK |
+					 EN751221_PSE_BUF_TOTAL_THR_MASK);
+				val |= EN751221_PSE_BUF_CTRL_EN |
+				       EN751221_PSE_BUF_ESTIMATE_EN |
+				       FIELD_PREP(EN751221_PSE_BUF_CH_THR_MASK,
+						  0x20) |
+				       FIELD_PREP(EN751221_PSE_BUF_TOTAL_THR_MASK,
+						  tot);
+			}
+			airoha_qdma_wr(qdma, REG_ECONET_PSE_BUF_USAGE_CFG, val);
+		}
 		airoha_qdma_wr(qdma, REG_ECONET_TXQ_CNGST_CFG,
 			       ECONET_TXQ_CNGST_DROP_EN |
 				       ECONET_TXQ_CNGST_DEI_DROP_EN);
@@ -2137,6 +2407,8 @@ static void econet_qdma_cleanup_tx(struct airoha_qdma *qdma)
 			list_add_tail(&e->list, &q->tx_list);
 			q->queued--;
 		}
+		q->legacy.txq_stopped = false;
+		q->legacy.stopped_dev = NULL;
 	}
 }
 
@@ -4344,7 +4616,6 @@ static netdev_tx_t __econet_qdma_xmit(struct sk_buff *skb, struct net_device *de
 	struct airoha_gdm_dev *port = netdev_priv(dev);
 	struct airoha_qdma_skb_meta skb_meta;
 	int qid, ret = 0;
-	struct netdev_queue *txq;
 	struct airoha_xpon_tx_info xpon_info;
 	union desc_msg msg = {0};
 	bool xpon = false;
@@ -4421,9 +4692,7 @@ static netdev_tx_t __econet_qdma_xmit(struct sk_buff *skb, struct net_device *de
 	}
 	set_etx_fport(&msg.etx, port->fport);
 
-	txq = netdev_get_tx_queue(dev, qid);
-
-	/* Only the v1 engines accept chained payload descriptors. */
+	/* Only non-TSO-v1 engines and xPON OAM frames require linear TX. */
 	if ((airoha_tso_version(port->eth) != AIROHA_TSO_V1 ||
 	     (xpon && xpon_info.oam) || skb_has_frag_list(skb)) &&
 	    skb_linearize(skb))
@@ -4474,23 +4743,17 @@ static netdev_tx_t __econet_qdma_xmit(struct sk_buff *skb, struct net_device *de
 	 * CHECKSUM_PARTIAL skb and lets the hardware select the applicable
 	 * protocol.
 	 */
-	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+	if (!skb_is_gso(skb) && skb->ip_summed == CHECKSUM_PARTIAL) {
 		set_etx_ico(&msg.etx, true);
 		set_etx_uco(&msg.etx, true);
 		set_etx_tco(&msg.etx, true);
 	}
 
 	ret = airoha_qdma_mips_xmit(port->qdma, skb, &msg, 0);
-	if (ret == -EBUSY) {
-		netif_tx_stop_queue(txq);
+	if (ret == -EBUSY)
 		return NETDEV_TX_BUSY;
-	}
 	if (ret < 0)
 		goto drop;
-
-	/* Positive EBUSY means this packet was queued and filled the ring. */
-	if (ret == EBUSY)
-		netif_tx_stop_queue(txq);
 
 	return NETDEV_TX_OK;
 
@@ -4884,54 +5147,6 @@ int econet_qdma_xmit_xpon_oam(struct net_device *netdev, struct sk_buff *skb,
 	ret = airoha_qdma_mips_xmit(port->qdma, skb, &msg, 0);
 
 	return ret < 0 ? ret : 0;
-}
-
-static u16 econet_rx_xpon_metadata(struct airoha_qdma *qdma,
-				    struct sk_buff *skb,
-				    const union desc_msg *msg)
-{
-	struct airoha_eth *eth = qdma->eth;
-	struct airoha_gdm_dev *port;
-	u8 sport;
-
-	/* Word 0 carries GPON metadata on the managed WAN path. */
-	if (!airoha_is(eth, econet_en751221, econet_en751627, econet_en7528) || qdma->id != 1)
-		return AIROHA_PPE_RX_GEM_NONE;
-	sport = airoha_is(eth, econet_en751627, econet_en7528) ?
-		FIELD_GET(EN7528_ERX_SPORT_MASK, msg->erx.bitfield_0) :
-		FIELD_GET(ERX_SPORT_MASK, msg->erx.bitfield_0);
-	port = airoha_qdma_get_gdm_dev(eth, sport);
-	if (IS_ERR(port) || port->port->id != AIROHA_GDM2_IDX ||
-	    !test_bit(AIROHA_DEV_F_XPON_MANAGED, &port->flags) ||
-	    READ_ONCE(port->xpon_mode) != XPON_MODE_GPON)
-		return AIROHA_PPE_RX_GEM_NONE;
-
-	/* PPE VLAN validation needs the physical ingress device, before the
-	 * xPON receive path can rewrite the frame or deliver it to a GEM netdev.
-	 */
-	skb->dev = netdev_from_priv(port);
-
-	return FIELD_GET(ERX_XPON_GEM_MASK, msg->raw[0]);
-}
-
-static bool econet_xpon_receive_data(struct airoha_eth *eth, u8 qdma_id,
-				     struct sk_buff *skb, union desc_msg *msg)
-{
-	struct airoha_gdm_dev *port;
-	u32 raw = READ_ONCE(msg->raw[0]);
-
-	if (qdma_id != 1 ||
-	    !airoha_is(eth, econet_en751221, econet_en751627, econet_en7528))
-		return false;
-	port = airoha_qdma_get_gdm_dev(eth,
-				       airoha_is(eth, econet_en751627, econet_en7528) ?
-				       FIELD_GET(EN7528_ERX_SPORT_MASK, msg->erx.bitfield_0) :
-		get_erx_sport(&msg->erx));
-	if (IS_ERR(port) || !test_bit(AIROHA_DEV_F_XPON_MANAGED, &port->flags))
-		return false;
-	return airoha_xpon_receive_data(port, skb,
-			FIELD_GET(ERX_XPON_CHANNEL_MASK, raw),
-			FIELD_GET(ERX_XPON_GEM_MASK, raw));
 }
 
 bool econet_rx_xpon_oam(struct airoha_eth *eth, u8 qdma_id,
@@ -5533,13 +5748,10 @@ static void airoha_fe_crsn_qsel_init(struct airoha_eth *eth)
 		u8 q1 = qsel[i].cdm1_qsel;
 		u8 q2 = qsel[i].cdm2_qsel;
 
-		/* Legacy EcoNet QDMA only instantiates RX rings 0 and 1. */
-		if (airoha_has_legacy_qdma(eth)) {
-			if (q1 >= QDMA_NUM_CHAINS)
-				q1 = CDM_CRSN_QSEL_Q1;
-			if (q2 >= QDMA_NUM_CHAINS)
-				q2 = CDM_CRSN_QSEL_Q1;
-		}
+		if (q1 >= eth->soc->rx_ring)
+			q1 = CDM_CRSN_QSEL_Q1;
+		if (q2 >= eth->soc->rx_ring)
+			q2 = CDM_CRSN_QSEL_Q1;
 		airoha_fe_set_crsn_qsel(eth, 1, qsel[i].crsn, q1);
 		airoha_fe_set_crsn_qsel(eth, 2, qsel[i].crsn, q2);
 	}
@@ -5566,11 +5778,6 @@ static void airoha_fe_lro_rxq_enable(struct airoha_eth *eth, int qdma_id,
 				 AIROHA_RXQ_LRO_MAX_AGG_TIME));
 
 	switch (eth->soc->version) {
-	case econet_en751221:
-	case econet_en751627:
-	case econet_en7528:
-	case econet_en7580:
-		break;
 	case airoha_en7523: /* airoha_en7523 stores the map in LRO_EN itself: enable (24-27) and qid (0-15) */
 		airoha_fe_rmw(eth, REG_CDM_LRO_EN(id),
 			      EN7523_LRO_EN_MASK(lro_queue_index) |
@@ -5587,6 +5794,8 @@ static void airoha_fe_lro_rxq_enable(struct airoha_eth *eth, int qdma_id,
 			      __field_prep(LRO_RXQ_MASK(lro_queue_index), qid));
 		airoha_fe_set(eth, REG_CDM_LRO_EN(id), BIT(lro_queue_index));
 		break;
+	default:
+		break;
 	}
 }
 
@@ -5595,11 +5804,6 @@ static void airoha_fe_lro_disable(struct airoha_eth *eth, int qdma_id)
 	int i, id = qdma_id + 1;
 
 	switch (eth->soc->version) {
-	case econet_en751221:
-	case econet_en751627:
-	case econet_en7528:
-	case econet_en7580:
-		break;
 	case airoha_en7523:
 		airoha_fe_clear(eth, REG_CDM_LRO_EN(id),
 			EN7523_LRO_RXQ_EN_MASK | EN7523_LRO_ALL_RXQ_MASK);
@@ -5617,6 +5821,8 @@ static void airoha_fe_lro_disable(struct airoha_eth *eth, int qdma_id)
 		airoha_fe_clear(eth, REG_CDM_LRO_EN(id), LRO_RXQ_EN_MASK);
 		for (i = 0; i < AIROHA_MAX_NUM_LRO_QUEUES; i++)
 			airoha_fe_clear(eth, REG_CDM_LRO_RXQ(id, i), LRO_RXQ_MASK(i));
+		break;
+	default:
 		break;
 	}
 
@@ -5830,8 +6036,6 @@ static void airoha_fe_irq_cleanup(struct airoha_eth *eth)
 
 static int airoha_fe_init(struct airoha_eth *eth)
 {
-	int err;
-
 	/* No FE event may be unmasked before airoha_fe_irq_init(). */
 	if (eth->soc->fe_irq_mask) {
 		airoha_fe_wr(eth, REG_FE_INT_ENABLE, 0);
@@ -5841,26 +6045,25 @@ static int airoha_fe_init(struct airoha_eth *eth)
 	/*
 	 * The EN7528 SCU assigns the shared GDMP SRAM to the FE before the
 	 * Ethernet driver probes. Increase the PSE free-queue pool to use that
-	 * memory. The PSE/core reset is required for the new FQ_MAX value to
-	 * become effective. QDMA is not initialized yet at this point, so only
-	 * the FE reset line needs to be pulsed here.
+	 * memory, then soft-reset the FE core and PSE via REG_FE_RST_GLO_CFG
+	 * (matching SDK fe_do_core_reset_without_qdma()) so the new FQ_MAX
+	 * takes effect. Pulsing the SCU FE reset line resets PSE_FQFC_CFG back
+	 * to 0xa0 and leaves the 220-page IQ reservation overcommitted.
 	 */
 	if (airoha_is(eth, econet_en751627, econet_en7528)) {
 		airoha_fe_rmw(eth, REG_EN7528_PSE_FQFC_CFG, EN7528_PSE_FQ_MAX_MASK,
 			      FIELD_PREP(EN7528_PSE_FQ_MAX_MASK, EN7528_PSE_FQ_MAX));
 
-		err = reset_control_assert(eth->rsts[0].rstc);
-		if (err)
-			return err;
-
-		usleep_range(1000, 2000);
-		err = reset_control_deassert(eth->rsts[0].rstc);
-		if (err)
-			return err;
+		airoha_fe_set(eth, REG_FE_RST_GLO_CFG, EN7528_FE_RST_CORE_MASK);
+		airoha_fe_set(eth, REG_FE_RST_GLO_CFG, FE_RST_CORE_MASK);
 		usleep_range(1000, 2000);
 
 		/* Match fe_reg_setup() and fe_use_gdmp_sram() from the EN7528 SDK. */
 		airoha_fe_wr(eth, REG_EN7528_FE_MISC_CFG, 0x2);
+		if (airoha_is(eth, econet_en7528))
+			airoha_fe_rmw(eth, REG_CDM_FWD_CFG(2),
+				      EN7528_CDM_OAM_QSEL_MASK,
+				      FIELD_PREP(EN7528_CDM_OAM_QSEL_MASK, 15));
 		airoha_fe_wr(eth, REG_EN7528_GDM2_TX_CHN_BUF,
 			     EN7528_GDM2_TX_CHN_BUF_ENQ |
 			     EN7528_GDM2_TX_CHN_BUF_DEQ);
@@ -8814,6 +9017,9 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 	if (econet) {
 		netdev->max_mtu = SKB_WITH_OVERHEAD(AIROHA_MAX_PACKET_SIZE) -
 				  ETH_HLEN - ETH_FCS_LEN;
+		if (airoha_is(eth, econet_en751627, econet_en7528))
+			netdev->max_mtu -= max(AIROHA_WHNAT_RX_HEADROOM,
+					       NET_SKB_PAD) + NET_IP_ALIGN;
 		netdev->hw_features = AIROHA_ETH_HW_FEATURES;
 		netdev->features |= netdev->hw_features;
 		netdev->vlan_features = netdev->hw_features;
@@ -8903,12 +9109,33 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 			set_bit(AIROHA_DEV_F_WAN, &dev->flags);
 	}
 
-	/* PON and xDSL GDM2 frontends must use software TX segmentation. */
+	/* Keep xDSL and non-TSO-v1 PON frontends on linear software TX
+	 * segmentation. On EN7516/EN7528 PON, keep HW TX checksum enabled and
+	 * preserve QDMA TSO v1 + SG features when CONFIG_NET_AIROHA_TSO is on.
+	 */
 	if (frontend == AIROHA_GDM_FRONTEND_PON ||
 	    frontend == AIROHA_GDM_FRONTEND_XDSL) {
-		netdev->hw_features &= ~AIROHA_XPON_TX_OFFLOAD_FEATURES;
-		netdev->features &= ~AIROHA_XPON_TX_OFFLOAD_FEATURES;
-		netdev->vlan_features &= ~AIROHA_XPON_TX_OFFLOAD_FEATURES;
+		netdev_features_t strip = AIROHA_XPON_TX_OFFLOAD_FEATURES;
+
+		if (frontend == AIROHA_GDM_FRONTEND_PON &&
+		    airoha_is(eth, econet_en751627, econet_en7528)) {
+			if (airoha_tso_version(eth) == AIROHA_TSO_V1) {
+				strip = 0;
+				/* Keep each WAN TSO burst within the 32 KB P5
+				 * PSE reservation (0x80 pages) on EN7528, or
+				 * 16 KB on EN7516/EN7527.
+				 */
+				netif_set_tso_max_size(netdev,
+						       airoha_is(eth, econet_en7528) ?
+						       SZ_32K : SZ_16K);
+			} else {
+				strip = AIROHA_QDMA_TSO_HW_FEATURES;
+			}
+		}
+
+		netdev->hw_features &= ~strip;
+		netdev->features &= ~strip;
+		netdev->vlan_features &= ~strip;
 	}
 	port->devs[index] = dev;
 
@@ -9676,7 +9903,7 @@ const struct airoha_eth_soc_data econet_en751627_soc_data = {
 	.mac_addr_mode = AIROHA_MAC_ADDR_GDM_MASK,
 	.num_ppe = 1,
 	.legacy_qdma = true,
-	.rx_ring = 2,
+	.rx_ring = 16,
 	.tx_ring = 2,
 	.tx_irq_num = 1,
 	.ppe_datapath = true,
@@ -9700,7 +9927,7 @@ const struct airoha_eth_soc_data econet_en7528_soc_data = {
 	.mac_addr_mode = AIROHA_MAC_ADDR_GDM_MASK,
 	.num_ppe = 1,
 	.legacy_qdma = true,
-	.rx_ring = 2,
+	.rx_ring = 16,
 	.tx_ring = 2,
 	.tx_irq_num = 1,
 	.ppe_datapath = true,
