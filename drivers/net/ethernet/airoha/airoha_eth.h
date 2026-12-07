@@ -198,7 +198,7 @@ void airoha_eth_get_drvinfo(struct net_device *netdev,
 /* for en7580, en7523, an7581, an7583 and an7552 */
 #define OFFLOAD_FAST_TXRING_IDX			7
 /* for en751627 and en7528 */
-#define EN7516_OFFLOAD_FAST_TXRING_IDX		0
+#define EN751627_OFFLOAD_FAST_TXRING_IDX		0
 
 enum {
 	QDMA_INT_REG_IDX0,
@@ -906,10 +906,10 @@ struct airoha_irq_bank {
 #define EN751221_SLM_EN_ENABLE			BIT(0)
 #define EN751221_SLM_EN_ACTIVE			BIT(1)
 
-#define EN7516_QDMA_INT_STATUS1_OFFSET		0x700
-#define EN7516_QDMA_INT_STATUS2_OFFSET		0x704
-#define EN7516_QDMA_INT_ENABLE_BASE		0x704
-#define EN7516_QDMA_INT_ENABLE_STRIDE		0x0c
+#define EN751627_QDMA_INT_STATUS1_OFFSET		0x700
+#define EN751627_QDMA_INT_STATUS2_OFFSET		0x704
+#define EN751627_QDMA_INT_ENABLE_BASE		0x704
+#define EN751627_QDMA_INT_ENABLE_STRIDE		0x0c
 
 struct en751221_slm_regs {
 	u32 glo_cfg;

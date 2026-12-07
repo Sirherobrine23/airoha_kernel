@@ -1124,8 +1124,8 @@ static u32 __iomem *econet_irq_status_reg(struct airoha_qdma *qdma,
 		return NULL;
 
 	return (u32 __iomem *)(base +
-	       (reg == 1 ? EN7516_QDMA_INT_STATUS1_OFFSET :
-			   EN7516_QDMA_INT_STATUS2_OFFSET));
+	       (reg == 1 ? EN751627_QDMA_INT_STATUS1_OFFSET :
+			   EN751627_QDMA_INT_STATUS2_OFFSET));
 }
 
 static u32 __iomem *econet_irq_enable_reg(struct airoha_qdma *qdma,
@@ -1148,8 +1148,8 @@ static u32 __iomem *econet_irq_enable_reg(struct airoha_qdma *qdma,
 	if (bank == 0 && reg == 0)
 		return (u32 __iomem *)(qdma->regs + REG_ECONET_INT_ENABLE);
 
-	return (u32 __iomem *)(base + EN7516_QDMA_INT_ENABLE_BASE +
-	       bank * EN7516_QDMA_INT_ENABLE_STRIDE + reg * sizeof(u32));
+	return (u32 __iomem *)(base + EN751627_QDMA_INT_ENABLE_BASE +
+	       bank * EN751627_QDMA_INT_ENABLE_STRIDE + reg * sizeof(u32));
 }
 
 /* End EcoNet QDMA IRQ layout helpers */
@@ -1687,10 +1687,10 @@ static int econet_init_rx_queue(struct airoha_queue *q,
 	} else {
 		airoha_qdma_rmw(qdma,
 				REG_ECONET_RX_RING_SIZE_2_15(q->legacy.ring),
-				EN7516_RX_RING_SIZE_MASK |
-				EN7516_RX_RING_THR_MASK,
-				FIELD_PREP(EN7516_RX_RING_SIZE_MASK, ndesc) |
-				FIELD_PREP(EN7516_RX_RING_THR_MASK, threshold));
+				EN751627_RX_RING_SIZE_MASK |
+				EN751627_RX_RING_THR_MASK,
+				FIELD_PREP(EN751627_RX_RING_SIZE_MASK, ndesc) |
+				FIELD_PREP(EN751627_RX_RING_THR_MASK, threshold));
 	}
 
 	return 0;
@@ -1980,130 +1980,9 @@ static int econet_qdma_init_hfwd(struct airoha_qdma *qdma)
 	return ret;
 }
 
-static void econet_init_en751221_qdma(struct airoha_qdma *qdma)
-{
-	u32 wrr = ECONET_TWRR_WEIGHT_BY_BYTE;
-	u32 total_min, channel_min, queue_min;
-	u32 total_max, channel_max, queue_max;
-	u32 physical_size, val;
-
-	/*
-	 * Match the final PSE buffer policy observed on the production EN751221
-	 * firmware.  Userspace retunes the initial SDK values before the system
-	 * reaches its steady state: buffer control and estimation are enabled,
-	 * DMA prefetch stays disabled, and LAN/WAN use distinct thresholds.
-	 */
-	val = airoha_qdma_rr(qdma, REG_ECONET_PSE_BUF_USAGE_CFG);
-	val &= ~(EN751221_PSE_BUF_CTRL_EN |
-		 EN751221_PSE_BUF_PREFETCH_EN |
-		 EN751221_PSE_BUF_ESTIMATE_EN |
-		 EN751221_PSE_BUF_CH_THR_MASK |
-		 EN751221_PSE_BUF_TOTAL_THR_MASK);
-	val |= EN751221_PSE_BUF_CTRL_EN | EN751221_PSE_BUF_ESTIMATE_EN;
-	if (qdma->id == 0) {
-		val |= FIELD_PREP(EN751221_PSE_BUF_CH_THR_MASK, 16) |
-		       FIELD_PREP(EN751221_PSE_BUF_TOTAL_THR_MASK, 128);
-	} else {
-		val |= FIELD_PREP(EN751221_PSE_BUF_CH_THR_MASK, 32) |
-		       FIELD_PREP(EN751221_PSE_BUF_TOTAL_THR_MASK, 128);
-	}
-	airoha_qdma_wr(qdma, REG_ECONET_PSE_BUF_USAGE_CFG, val);
-
-	/* Match qdma_dev.c: 16-byte WRR scale, accounting weights by byte. */
-	if (!airoha_is(qdma->eth, econet_en751627, econet_en7528))
-		wrr |= ECONET_TWRR_WEIGHT_SCALE;
-	airoha_qdma_wr(qdma, REG_ECONET_TXWRR_MODE_CFG, wrr);
-
-	/* The normal dynamic congestion profile uses the TX rate meter. */
-	val = EN751221_TX_RATE_METER_EN |
-	      FIELD_PREP(EN751221_TX_RATE_METER_DIV_MASK, 2) |
-	      FIELD_PREP(EN751221_TX_RATE_METER_SLICE_MASK, 4000);
-	airoha_qdma_wr(qdma, REG_ECONET_TX_RATE_METER_CFG, val);
-
-	/*
-	 * Start from qdma_set_txq_cngst_auto_config() so reduced fallback
-	 * pools remain usable.  The production firmware retunes the total
-	 * threshold after this initial auto profile, however, and the final
-	 * values are materially larger than CONFIG_HWFWD_DSCP_NUM / 5.
-	 */
-	if (qdma->num_fwd_descs <= 256) {
-		total_min = 48;
-		channel_min = 2;
-		queue_min = 2;
-	} else {
-		total_min = qdma->num_fwd_descs / 5;
-		channel_min = qdma->num_fwd_descs / 14;
-		queue_min = qdma->num_fwd_descs / 170;
-	}
-
-	physical_size = qdma->num_fwd_descs * qdma->fwd_buf_size;
-	total_max = (physical_size - (physical_size >> 4)) >> 8;
-	channel_max = total_max;
-	queue_max = total_min;
-
-	/* Final steady-state values captured from the shipping EN751221
-	 * firmware.  Keep the auto profile for reduced/no-reserved-memory
-	 * fallback pools, where these full-size thresholds would be invalid.
-	 */
-	if (qdma->fwd_buf_size == 2048 && qdma->id == 0 &&
-	    qdma->num_fwd_descs == 1024) {
-		total_min = 5120;
-		total_max = 7680;
-		channel_max = 7680;
-		queue_max = 204;
-	} else if (qdma->fwd_buf_size == 2048 && qdma->id == 1 &&
-		   qdma->num_fwd_descs == 4096) {
-		/*
-		 * Upstream FoE flows enter this QDMA from a 1 Gbit/s LAN port
-		 * and leave through GPON grants that drain at the line rate
-		 * only in bursts. With the shipping thresholds (total min 819,
-		 * channel min 160, queue 24..819) the dynamic congestion
-		 * control drops ~0.9 % of a saturated upload at the HWF ingress
-		 * (CDMA2_RXHWF_DROP_CNT), which halves TCP throughput for
-		 * higher-RTT clients. Raise the minimum thresholds so line-rate
-		 * bursts fit, while keeping the queue well inside the 4096
-		 * descriptor pool and the drops enabled, so a stalled GPON
-		 * link cannot back-pressure the frame engine.
-		 */
-		total_min = 4096;
-		total_max = 15360;
-		channel_min = 2048;
-		channel_max = 15360;
-		queue_min = 2048;
-		queue_max = 4095;
-	}
-
-	airoha_qdma_wr(qdma, REG_ECONET_TXQ_DYN_TOTAL_THR,
-		       FIELD_PREP(EN751221_TXQ_MAX_THR_MASK, total_max) |
-		       FIELD_PREP(EN751221_TXQ_MIN_THR_MASK, total_min));
-	airoha_qdma_wr(qdma, REG_ECONET_TXQ_DYN_CHAN_THR,
-		       FIELD_PREP(EN751221_TXQ_MAX_THR_MASK, channel_max) |
-		       FIELD_PREP(EN751221_TXQ_MIN_THR_MASK, channel_min));
-	airoha_qdma_wr(qdma, REG_ECONET_TXQ_DYN_QUEUE_THR,
-		       FIELD_PREP(EN751221_TXQ_MAX_THR_MASK, queue_max) |
-		       FIELD_PREP(EN751221_TXQ_MIN_THR_MASK, queue_min));
-
-	/*
-	 * Match the final production dynamic-congestion state: normal and DEI
-	 * drops enabled, all three update triggers, 250 us tick and a 1/2 DEI
-	 * threshold. The four TX-ring blocking bits stay clear.
-	 */
-	airoha_qdma_rmw(qdma, REG_ECONET_TXQ_CNGST_CFG,
-			ECONET_TXQ_CNGST_DROP_EN | ECONET_TXQ_CNGST_DEI_DROP_EN |
-			ECONET_TXQ_CNGST_DYN_EN | ECONET_TXQ_CNGST_RING_BLOCK_MASK |
-			ECONET_TXQ_CNGST_DEI_SCALE_MASK | ECONET_TXQ_CNGST_UPD_WRR |
-			ECONET_TXQ_CNGST_UPD_TXRX | ECONET_TXQ_CNGST_UPD_TICK |
-			ECONET_TXQ_CNGST_TICK_MASK,
-			ECONET_TXQ_CNGST_DROP_EN | ECONET_TXQ_CNGST_DEI_DROP_EN |
-			ECONET_TXQ_CNGST_DYN_EN | ECONET_TXQ_CNGST_UPD_WRR |
-			ECONET_TXQ_CNGST_UPD_TXRX | ECONET_TXQ_CNGST_UPD_TICK |
-			FIELD_PREP(ECONET_TXQ_CNGST_TICK_MASK, 250));
-}
-
 static int econet_en751221_tx_rl_param(struct airoha_qdma *qdma,
 				       u32 chan, u32 type, u32 val)
 {
-	void __iomem *reg = qdma->regs + REG_ECONET_TX_RATE_LIMIT_PARAM;
 	u32 cmd = EN751221_TX_RL_PARAM_RWCMD |
 		  FIELD_PREP(EN751221_TX_RL_PARAM_TYPE, type) |
 		  FIELD_PREP(EN751221_TX_RL_PARAM_CHAN, chan) |
@@ -2111,50 +1990,9 @@ static int econet_en751221_tx_rl_param(struct airoha_qdma *qdma,
 	u32 v;
 
 	airoha_qdma_wr(qdma, REG_ECONET_TX_RATE_LIMIT_PARAM, cmd);
-	return readl_poll_timeout(reg, v, v & EN751221_TX_RL_PARAM_DONE, 1,
+	return readl_poll_timeout(qdma->regs + REG_ECONET_TX_RATE_LIMIT_PARAM,
+				  v, v & EN751221_TX_RL_PARAM_DONE, 1,
 				  10 * USEC_PER_MSEC);
-}
-
-/*
- * Pace LAN QDMA channels 0..4 just below the LAN port speed, as the
- * MitraStar stock firmware does: 970000 kbit/s with a 48500 byte burst
- * (25 kbit/s unit from a 320 us tick, 2-byte bucket scale).  Downstream
- * FoE flows to the switch go through this QDMA (fport 3 + QoS), so GPON
- * line-rate bursts wait in the DRAM HWF buffers instead of overflowing
- * the small packet buffer of the external MT7530.
- *
- * Enabling a channel first runs it with a 1 us tick and the largest PIR
- * for 100 ms, like qdma_set_tx_ratelimit() in the vendor SDK, so that its
- * token bucket starts full.
- */
-static void econet_en751221_lan_tx_ratelimit(struct airoha_qdma *qdma)
-{
-	const u32 unit = 25, rate = 970000, chans = GENMASK(4, 0);
-	const u32 pir = rate / unit, pbs = ((rate >> 1) + (rate >> 3)) / unit;
-	u32 cfg = EN751221_TX_RL_EN |
-		  FIELD_PREP(EN751221_TX_RL_BUCKET_SCALE, 1) |
-		  FIELD_PREP(EN751221_TX_RL_TICKSEL, 8000 / unit);
-	u32 prime = (cfg & ~EN751221_TX_RL_TICKSEL) |
-		    FIELD_PREP(EN751221_TX_RL_TICKSEL, 1);
-	u32 en = airoha_qdma_rr(qdma, REG_ECONET_CHAN_RATE_LIMIT_EN) | chans;
-	int c, err = 0;
-
-	airoha_qdma_wr(qdma, REG_ECONET_CHAN_RATE_LIMIT_EN, en);
-	airoha_qdma_wr(qdma, REG_ECONET_TX_RATE_LIMIT_CFG, prime);
-	for (c = 0; c < 5; c++)
-		err |= econet_en751221_tx_rl_param(qdma, c, EN751221_TX_RL_PIR,
-						   0xffff);
-	msleep(100);
-	airoha_qdma_wr(qdma, REG_ECONET_TX_RATE_LIMIT_CFG, cfg);
-	for (c = 0; c < 5; c++) {
-		err |= econet_en751221_tx_rl_param(qdma, c, EN751221_TX_RL_PIR,
-						   pir);
-		err |= econet_en751221_tx_rl_param(qdma, c, EN751221_TX_RL_PBS,
-						   pbs);
-	}
-	if (err)
-		dev_warn(qdma->eth->dev,
-			 "LAN QDMA TX rate limit setup timed out\n");
 }
 
 static int econet_qdma_hw_init(struct airoha_qdma *qdma)
@@ -2261,7 +2099,7 @@ static int econet_qdma_hw_init(struct airoha_qdma *qdma)
 	if (econet_rx_2b_offset(qdma))
 		qcfg |= GLOBAL_CFG_RX_2B_OFFSET_MASK;
 
-	if (airoha_is(qdma->eth, econet_en751627, econet_en7528, econet_en751627) &&
+	if (airoha_is(qdma->eth, econet_en751627, econet_en7528) &&
 	    qdma->id == 0)
 		qcfg |= ECONET_GLOBAL_CFG_TX_IMMEDIATE_DONE;
 
@@ -2301,33 +2139,191 @@ static int econet_qdma_hw_init(struct airoha_qdma *qdma)
 	}
 
 	if (airoha_is(qdma->eth, econet_en751221)) {
-		econet_init_en751221_qdma(qdma);
-	} else {
-		if (airoha_is(qdma->eth, econet_en751627, econet_en7528)) {
-			u32 val = airoha_qdma_rr(qdma,
-						 REG_ECONET_PSE_BUF_USAGE_CFG);
-
-			if (qdma->id == 0) {
-				val &= ~EN751221_PSE_BUF_ESTIMATE_EN;
-			} else {
-				u32 tot = airoha_is(qdma->eth, econet_en7528) ?
-					  EN7528_PSE_FQ_MAX : 0x80;
-
-				val &= ~(EN751221_PSE_BUF_PREFETCH_EN |
-					 EN751221_PSE_BUF_CH_THR_MASK |
-					 EN751221_PSE_BUF_TOTAL_THR_MASK);
-				val |= EN751221_PSE_BUF_CTRL_EN |
-				       EN751221_PSE_BUF_ESTIMATE_EN |
-				       FIELD_PREP(EN751221_PSE_BUF_CH_THR_MASK,
-						  0x20) |
-				       FIELD_PREP(EN751221_PSE_BUF_TOTAL_THR_MASK,
-						  tot);
-			}
-			airoha_qdma_wr(qdma, REG_ECONET_PSE_BUF_USAGE_CFG, val);
+		u32 wrr = ECONET_TWRR_WEIGHT_BY_BYTE;
+		u32 total_min, channel_min, queue_min;
+		u32 total_max, channel_max, queue_max;
+		u32 physical_size, val;
+	
+		/*
+		 * Match the final PSE buffer policy observed on the production EN751221
+		 * firmware.  Userspace retunes the initial SDK values before the system
+		 * reaches its steady state: buffer control and estimation are enabled,
+		 * DMA prefetch stays disabled, and LAN/WAN use distinct thresholds.
+		 */
+		val = airoha_qdma_rr(qdma, REG_ECONET_PSE_BUF_USAGE_CFG);
+		val &= ~(EN751221_PSE_BUF_CTRL_EN |
+			 EN751221_PSE_BUF_PREFETCH_EN |
+			 EN751221_PSE_BUF_ESTIMATE_EN |
+			 EN751221_PSE_BUF_CH_THR_MASK |
+			 EN751221_PSE_BUF_TOTAL_THR_MASK);
+		val |= EN751221_PSE_BUF_CTRL_EN | EN751221_PSE_BUF_ESTIMATE_EN;
+		if (qdma->id == 0) {
+			val |= FIELD_PREP(EN751221_PSE_BUF_CH_THR_MASK, 16) |
+			       FIELD_PREP(EN751221_PSE_BUF_TOTAL_THR_MASK, 128);
+		} else {
+			val |= FIELD_PREP(EN751221_PSE_BUF_CH_THR_MASK, 32) |
+			       FIELD_PREP(EN751221_PSE_BUF_TOTAL_THR_MASK, 128);
 		}
+		airoha_qdma_wr(qdma, REG_ECONET_PSE_BUF_USAGE_CFG, val);
+	
+		/* Match qdma_dev.c: 16-byte WRR scale, accounting weights by byte. */
+		if (!airoha_is(qdma->eth, econet_en751627, econet_en7528))
+			wrr |= ECONET_TWRR_WEIGHT_SCALE;
+		airoha_qdma_wr(qdma, REG_ECONET_TXWRR_MODE_CFG, wrr);
+	
+		/* The normal dynamic congestion profile uses the TX rate meter. */
+		val = EN751221_TX_RATE_METER_EN |
+		      FIELD_PREP(EN751221_TX_RATE_METER_DIV_MASK, 2) |
+		      FIELD_PREP(EN751221_TX_RATE_METER_SLICE_MASK, 4000);
+		airoha_qdma_wr(qdma, REG_ECONET_TX_RATE_METER_CFG, val);
+	
+		/*
+		 * Start from qdma_set_txq_cngst_auto_config() so reduced fallback
+		 * pools remain usable.  The production firmware retunes the total
+		 * threshold after this initial auto profile, however, and the final
+		 * values are materially larger than CONFIG_HWFWD_DSCP_NUM / 5.
+		 */
+		if (qdma->num_fwd_descs <= 256) {
+			total_min = 48;
+			channel_min = 2;
+			queue_min = 2;
+		} else {
+			total_min = qdma->num_fwd_descs / 5;
+			channel_min = qdma->num_fwd_descs / 14;
+			queue_min = qdma->num_fwd_descs / 170;
+		}
+	
+		physical_size = qdma->num_fwd_descs * qdma->fwd_buf_size;
+		total_max = (physical_size - (physical_size >> 4)) >> 8;
+		channel_max = total_max;
+		queue_max = total_min;
+	
+		/* Final steady-state values captured from the shipping EN751221
+		 * firmware.  Keep the auto profile for reduced/no-reserved-memory
+		 * fallback pools, where these full-size thresholds would be invalid.
+		 */
+		if (qdma->fwd_buf_size == 2048 && qdma->id == 0 &&
+		    qdma->num_fwd_descs == 1024) {
+			total_min = 5120;
+			total_max = 7680;
+			channel_max = 7680;
+			queue_max = 204;
+		} else if (qdma->fwd_buf_size == 2048 && qdma->id == 1 &&
+			   qdma->num_fwd_descs == 4096) {
+			/*
+			 * Upstream FoE flows enter this QDMA from a 1 Gbit/s LAN port
+			 * and leave through GPON grants that drain at the line rate
+			 * only in bursts. With the shipping thresholds (total min 819,
+			 * channel min 160, queue 24..819) the dynamic congestion
+			 * control drops ~0.9 % of a saturated upload at the HWF ingress
+			 * (CDMA2_RXHWF_DROP_CNT), which halves TCP throughput for
+			 * higher-RTT clients. Raise the minimum thresholds so line-rate
+			 * bursts fit, while keeping the queue well inside the 4096
+			 * descriptor pool and the drops enabled, so a stalled GPON
+			 * link cannot back-pressure the frame engine.
+			 */
+			total_min = 4096;
+			total_max = 15360;
+			channel_min = 2048;
+			channel_max = 15360;
+			queue_min = 2048;
+			queue_max = 4095;
+		}
+	
+		airoha_qdma_wr(qdma, REG_ECONET_TXQ_DYN_TOTAL_THR,
+			       FIELD_PREP(EN751221_TXQ_MAX_THR_MASK, total_max) |
+			       FIELD_PREP(EN751221_TXQ_MIN_THR_MASK, total_min));
+		airoha_qdma_wr(qdma, REG_ECONET_TXQ_DYN_CHAN_THR,
+			       FIELD_PREP(EN751221_TXQ_MAX_THR_MASK, channel_max) |
+			       FIELD_PREP(EN751221_TXQ_MIN_THR_MASK, channel_min));
+		airoha_qdma_wr(qdma, REG_ECONET_TXQ_DYN_QUEUE_THR,
+			       FIELD_PREP(EN751221_TXQ_MAX_THR_MASK, queue_max) |
+			       FIELD_PREP(EN751221_TXQ_MIN_THR_MASK, queue_min));
+	
+		/*
+		 * Match the final production dynamic-congestion state: normal and DEI
+		 * drops enabled, all three update triggers, 250 us tick and a 1/2 DEI
+		 * threshold. The four TX-ring blocking bits stay clear.
+		 */
+		airoha_qdma_rmw(qdma, REG_ECONET_TXQ_CNGST_CFG,
+				ECONET_TXQ_CNGST_DROP_EN | ECONET_TXQ_CNGST_DEI_DROP_EN |
+				ECONET_TXQ_CNGST_DYN_EN | ECONET_TXQ_CNGST_RING_BLOCK_MASK |
+				ECONET_TXQ_CNGST_DEI_SCALE_MASK | ECONET_TXQ_CNGST_UPD_WRR |
+				ECONET_TXQ_CNGST_UPD_TXRX | ECONET_TXQ_CNGST_UPD_TICK |
+				ECONET_TXQ_CNGST_TICK_MASK,
+				ECONET_TXQ_CNGST_DROP_EN | ECONET_TXQ_CNGST_DEI_DROP_EN |
+				ECONET_TXQ_CNGST_DYN_EN | ECONET_TXQ_CNGST_UPD_WRR |
+				ECONET_TXQ_CNGST_UPD_TXRX | ECONET_TXQ_CNGST_UPD_TICK |
+				FIELD_PREP(ECONET_TXQ_CNGST_TICK_MASK, 250));
+	} else if (airoha_is(qdma->eth, econet_en751627, econet_en7528)) {
+		u32 total_max, total_min, channel_max, channel_min;
+		u32 queue_max, queue_min, physical_size, val;
+	
+		val = airoha_qdma_rr(qdma, REG_ECONET_PSE_BUF_USAGE_CFG);
+		if (qdma->id == 0) {
+			val &= ~EN751221_PSE_BUF_ESTIMATE_EN;
+		} else {
+			u32 tot = airoha_is(qdma->eth, econet_en7528) ?
+				  EN7528_PSE_FQ_MAX : 0x80;
+	
+			val &= ~(EN751221_PSE_BUF_PREFETCH_EN |
+				 EN751221_PSE_BUF_CH_THR_MASK |
+				 EN751221_PSE_BUF_TOTAL_THR_MASK);
+			val |= EN751221_PSE_BUF_CTRL_EN |
+			       EN751221_PSE_BUF_ESTIMATE_EN |
+			       FIELD_PREP(EN751221_PSE_BUF_CH_THR_MASK, 0x20) |
+			       FIELD_PREP(EN751221_PSE_BUF_TOTAL_THR_MASK, tot);
+		}
+		airoha_qdma_wr(qdma, REG_ECONET_PSE_BUF_USAGE_CFG, val);
+	
+		airoha_qdma_wr(qdma, REG_ECONET_TXWRR_MODE_CFG,
+			       ECONET_TWRR_WEIGHT_BY_BYTE);
+	
+		val = EN751221_TX_RATE_METER_EN |
+		      FIELD_PREP(EN751221_TX_RATE_METER_DIV_MASK, 2) |
+		      FIELD_PREP(EN751221_TX_RATE_METER_SLICE_MASK, 4000);
+		airoha_qdma_wr(qdma, REG_ECONET_TX_RATE_METER_CFG, val);
+	
+		/*
+		 * Enable dynamic TXQ congestion control with thresholds scaled to the
+		 * active HWFWD buffer pool (in 256-byte units). Leaving TXQ_CNGST_CFG
+		 * in static drop mode without update triggers latches all queues in
+		 * PERCHNL_QUEUE_NORM_DROP/DEI_DROP once triggered and permanently
+		 * drops hardware-forwarded (PPE) traffic.
+		 */
+		physical_size = qdma->num_fwd_descs * qdma->fwd_buf_size;
+		total_max = min_t(u32, (physical_size - (physical_size >> 4)) >> 8,
+				  U16_MAX);
+		total_min = max_t(u32, total_max >> 1, 1);
+		channel_max = total_max;
+		channel_min = max_t(u32, total_max >> 2, 1);
+		queue_max = max_t(u32, (total_max * 3) >> 2, 1);
+		queue_min = max_t(u32, total_max >> 3, 1);
+	
+		airoha_qdma_wr(qdma, REG_ECONET_TXQ_DYN_TOTAL_THR,
+			       FIELD_PREP(EN751221_TXQ_MAX_THR_MASK, total_max) |
+			       FIELD_PREP(EN751221_TXQ_MIN_THR_MASK, total_min));
+		airoha_qdma_wr(qdma, REG_ECONET_TXQ_DYN_CHAN_THR,
+			       FIELD_PREP(EN751221_TXQ_MAX_THR_MASK, channel_max) |
+			       FIELD_PREP(EN751221_TXQ_MIN_THR_MASK, channel_min));
+		airoha_qdma_wr(qdma, REG_ECONET_TXQ_DYN_QUEUE_THR,
+			       FIELD_PREP(EN751221_TXQ_MAX_THR_MASK, queue_max) |
+			       FIELD_PREP(EN751221_TXQ_MIN_THR_MASK, queue_min));
+	
+		airoha_qdma_rmw(qdma, REG_ECONET_TXQ_CNGST_CFG,
+				ECONET_TXQ_CNGST_DROP_EN | ECONET_TXQ_CNGST_DEI_DROP_EN |
+				ECONET_TXQ_CNGST_DYN_EN | ECONET_TXQ_CNGST_RING_BLOCK_MASK |
+				ECONET_TXQ_CNGST_DEI_SCALE_MASK | ECONET_TXQ_CNGST_UPD_WRR |
+				ECONET_TXQ_CNGST_UPD_TXRX | ECONET_TXQ_CNGST_UPD_TICK |
+				ECONET_TXQ_CNGST_TICK_MASK,
+				ECONET_TXQ_CNGST_DROP_EN | ECONET_TXQ_CNGST_DEI_DROP_EN |
+				ECONET_TXQ_CNGST_DYN_EN | ECONET_TXQ_CNGST_UPD_WRR |
+				ECONET_TXQ_CNGST_UPD_TXRX | ECONET_TXQ_CNGST_UPD_TICK |
+				FIELD_PREP(ECONET_TXQ_CNGST_TICK_MASK, 250)); 
+	} else {
 		airoha_qdma_wr(qdma, REG_ECONET_TXQ_CNGST_CFG,
 			       ECONET_TXQ_CNGST_DROP_EN |
-				       ECONET_TXQ_CNGST_DEI_DROP_EN);
+			       ECONET_TXQ_CNGST_DEI_DROP_EN);
 	}
 
 	/*
@@ -2336,9 +2332,45 @@ static int econet_qdma_hw_init(struct airoha_qdma *qdma)
 	 * is used.  The LAN QDMA now also carries the hardware-forwarded
 	 * downstream, which needs the limiter; any other QDMA gets the bits
 	 * cleared instead of inheriting a stale bootloader configuration.
+	 *
+	 * Pace LAN QDMA channels 0..4 just below the LAN port speed, as the
+	 * MitraStar stock firmware does: 970000 kbit/s with a 48500 byte burst
+	 * (25 kbit/s unit from a 320 us tick, 2-byte bucket scale).  Downstream
+	 * FoE flows to the switch go through this QDMA (fport 3 + QoS), so GPON
+	 * line-rate bursts wait in the DRAM HWF buffers instead of overflowing
+	 * the small packet buffer of the external MT7530.
+	 *
+	 * Enabling a channel first runs it with a 1 us tick and the largest PIR
+	 * for 100 ms, like qdma_set_tx_ratelimit() in the vendor SDK, so that its
+	 * token bucket starts full.
 	 */
 	if (qdma->id == 0 && airoha_is(qdma->eth, econet_en751221)) {
-		econet_en751221_lan_tx_ratelimit(qdma);
+		const u32 unit = 25, rate = 970000, chans = GENMASK(4, 0);
+		const u32 pir = rate / unit, pbs = ((rate >> 1) + (rate >> 3)) / unit;
+		u32 cfg = EN751221_TX_RL_EN |
+			  FIELD_PREP(EN751221_TX_RL_BUCKET_SCALE, 1) |
+			  FIELD_PREP(EN751221_TX_RL_TICKSEL, 8000 / unit);
+		u32 prime = (cfg & ~EN751221_TX_RL_TICKSEL) |
+			    FIELD_PREP(EN751221_TX_RL_TICKSEL, 1);
+		u32 en = airoha_qdma_rr(qdma, REG_ECONET_CHAN_RATE_LIMIT_EN) | chans;
+		int c, err = 0;
+	
+		airoha_qdma_wr(qdma, REG_ECONET_CHAN_RATE_LIMIT_EN, en);
+		airoha_qdma_wr(qdma, REG_ECONET_TX_RATE_LIMIT_CFG, prime);
+		for (c = 0; c < 5; c++)
+			err |= econet_en751221_tx_rl_param(qdma, c, EN751221_TX_RL_PIR,
+							   0xffff);
+		msleep(100);
+		airoha_qdma_wr(qdma, REG_ECONET_TX_RATE_LIMIT_CFG, cfg);
+		for (c = 0; c < 5; c++) {
+			err |= econet_en751221_tx_rl_param(qdma, c, EN751221_TX_RL_PIR,
+							   pir);
+			err |= econet_en751221_tx_rl_param(qdma, c, EN751221_TX_RL_PBS,
+							   pbs);
+		}
+		if (err)
+			dev_warn(qdma->eth->dev,
+				 "LAN QDMA TX rate limit setup timed out\n");
 	} else {
 		u32 ch_lim_en =
 			airoha_qdma_rr(qdma, REG_ECONET_CHAN_RATE_LIMIT_EN);
@@ -5905,7 +5937,7 @@ static void airoha_fe_pse_iq_init(struct airoha_eth *eth)
 	 */
 	if (airoha_is(eth, econet_en751221))
 		p2 = 0x20;
-	else if (airoha_is(eth, econet_en751627, econet_en7528))
+	else if (airoha_is(eth, econet_en7528))
 		p5 = 0x80;
 
 	airoha_fe_rmw(eth, REG_PSE_IQ_REV1, PSE_IQ_RES1_P2_MASK,
@@ -6050,7 +6082,7 @@ static int airoha_fe_init(struct airoha_eth *eth)
 	 * takes effect. Pulsing the SCU FE reset line resets PSE_FQFC_CFG back
 	 * to 0xa0 and leaves the 220-page IQ reservation overcommitted.
 	 */
-	if (airoha_is(eth, econet_en751627, econet_en7528)) {
+	if (airoha_is(eth, econet_en7528)) {
 		airoha_fe_rmw(eth, REG_EN7528_PSE_FQFC_CFG, EN7528_PSE_FQ_MAX_MASK,
 			      FIELD_PREP(EN7528_PSE_FQ_MAX_MASK, EN7528_PSE_FQ_MAX));
 
@@ -6060,10 +6092,9 @@ static int airoha_fe_init(struct airoha_eth *eth)
 
 		/* Match fe_reg_setup() and fe_use_gdmp_sram() from the EN7528 SDK. */
 		airoha_fe_wr(eth, REG_EN7528_FE_MISC_CFG, 0x2);
-		if (airoha_is(eth, econet_en7528))
-			airoha_fe_rmw(eth, REG_CDM_FWD_CFG(2),
-				      EN7528_CDM_OAM_QSEL_MASK,
-				      FIELD_PREP(EN7528_CDM_OAM_QSEL_MASK, 15));
+		airoha_fe_rmw(eth, REG_CDM_FWD_CFG(2),
+			      EN7528_CDM_OAM_QSEL_MASK,
+			      FIELD_PREP(EN7528_CDM_OAM_QSEL_MASK, 15));
 		airoha_fe_wr(eth, REG_EN7528_GDM2_TX_CHN_BUF,
 			     EN7528_GDM2_TX_CHN_BUF_ENQ |
 			     EN7528_GDM2_TX_CHN_BUF_DEQ);
@@ -9030,10 +9061,21 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 		netdev->vlan_features = AIROHA_HW_FEATURES;
 	}
 	if (airoha_tso_version(eth) != AIROHA_TSO_NONE) {
+		unsigned int tso_max = U16_MAX;
+
+		/* Keep legacy QDMA TSO v1 bursts within the PSE SRAM budget
+		 * (40 KB / 0xa0 pages on EN7516/EN7527, 56 KB / 0xe0 pages
+		 * with 32 KB P5 reservation on EN7528).
+		 */
+		if (airoha_is(eth, econet_en751627))
+			tso_max = SZ_16K;
+		else if (airoha_is(eth, econet_en7528))
+			tso_max = SZ_32K;
+
 		netdev->hw_features |= AIROHA_QDMA_TSO_HW_FEATURES;
 		netdev->features |= AIROHA_QDMA_TSO_HW_FEATURES;
 		netdev->vlan_features |= AIROHA_QDMA_TSO_HW_FEATURES;
-		netif_set_tso_max_size(netdev, U16_MAX);
+		netif_set_tso_max_size(netdev, tso_max);
 	}
 
 	netdev->watchdog_timeo = 5 * HZ;
@@ -9118,20 +9160,9 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 		netdev_features_t strip = AIROHA_XPON_TX_OFFLOAD_FEATURES;
 
 		if (frontend == AIROHA_GDM_FRONTEND_PON &&
-		    airoha_is(eth, econet_en751627, econet_en7528)) {
-			if (airoha_tso_version(eth) == AIROHA_TSO_V1) {
-				strip = 0;
-				/* Keep each WAN TSO burst within the 32 KB P5
-				 * PSE reservation (0x80 pages) on EN7528, or
-				 * 16 KB on EN7516/EN7527.
-				 */
-				netif_set_tso_max_size(netdev,
-						       airoha_is(eth, econet_en7528) ?
-						       SZ_32K : SZ_16K);
-			} else {
-				strip = AIROHA_QDMA_TSO_HW_FEATURES;
-			}
-		}
+		    airoha_is(eth, econet_en751627, econet_en7528))
+			strip = airoha_tso_version(eth) == AIROHA_TSO_V1 ?
+				0 : AIROHA_QDMA_TSO_HW_FEATURES;
 
 		netdev->hw_features &= ~strip;
 		netdev->features &= ~strip;
