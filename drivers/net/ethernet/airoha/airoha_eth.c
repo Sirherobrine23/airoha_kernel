@@ -328,6 +328,9 @@ static int airoha_qdma_rx_ndesc(struct airoha_qdma *qdma, int ring)
 		return ring ? 512 : 128;
 	}
 
+	if (airoha_is(qdma->eth, econet_en751627, econet_en7528))
+		return ring ? 256 : 512;
+
 	return 128;
 }
 
@@ -339,21 +342,32 @@ static int airoha_qdma_tx_ndesc(struct airoha_qdma *qdma, int ring)
 	if (airoha_is(qdma->eth, econet_en751221) && qdma->id && !ring)
 		return 1024;
 
+	if (airoha_is(qdma->eth, econet_en751627, econet_en7528) && !ring)
+		return 512;
+
 	return 128;
 }
 
 static int airoha_qdma_irq_queue_len(struct airoha_qdma *qdma, int ring)
 {
-	if (!airoha_has_legacy_qdma(qdma->eth))
-		return IRQ_QUEUE_LEN(ring);
-
-	return airoha_is(qdma->eth, econet_en751221) ? 2048 : 256;
+	switch (qdma->eth->soc->version) {
+	case econet_en751221:
+		return 2048;
+	case econet_en751627:
+	case econet_en7528:
+		return 1024;
+	default:
+		if (!airoha_has_legacy_qdma(qdma->eth))
+			return IRQ_QUEUE_LEN(ring);
+		return 256;
+	}
 }
 
 static int airoha_qdma_irq_threshold(struct airoha_qdma *qdma)
 {
 	if (airoha_has_legacy_qdma(qdma->eth) &&
-	    airoha_is(qdma->eth, econet_en751221))
+	    airoha_is(qdma->eth, econet_en751221, econet_en751627,
+		      econet_en7528))
 		return 16;
 
 	return 1;
@@ -1069,7 +1083,7 @@ static int econet_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
 	if (q->legacy.next_i != (q->legacy.cpu_i + 1) % q->ndesc)
 		return budget;
 
-	if (done < budget && napi_complete(napi)) {
+	if (done < budget && napi_complete_done(napi, done)) {
 		union econet_irq_purpose purpose;
 		union irq_bit b;
 
@@ -1278,7 +1292,7 @@ consume:
 		airoha_qdma_wr(qdma, REG_ECONET_IRQ_CLEAR_LEN, done & 0x7f);
 	}
 
-	if (done < budget && napi_complete(napi)) {
+	if (done < budget && napi_complete_done(napi, done)) {
 		int chain;
 
 		/*
@@ -1504,6 +1518,9 @@ static int econet_init_tx_doneq(struct airoha_tx_irq_queue *done_q,
 			FIELD_PREP(ECONET_TX_IRQ_DEPTH_MASK, size) |
 				FIELD_PREP(ECONET_TX_IRQ_THR_MASK,
 					   irq_threshold));
+	if (airoha_is(qdma->eth, econet_en751627, econet_en7528))
+		airoha_qdma_wr(qdma, REG_ECONET_IRQ_PTIME,
+			       FIELD_PREP(ECONET_IRQ_PTIME_MASK, 5));
 
 	return 0;
 }
@@ -1936,7 +1953,8 @@ static int econet_qdma_hw_init(struct airoha_qdma *qdma)
 
 				p = econet_irq_purpose(bit);
 
-				if (airoha_is(qdma->eth, econet_en751221)) {
+				if (airoha_is(qdma->eth, econet_en751221,
+					      econet_en751627, econet_en7528)) {
 					/*
 					 * Match qdma_dev.c's production mask. HWF
 					 * EMPTY/LOW are status/debug conditions, not
@@ -2021,7 +2039,18 @@ static int econet_qdma_hw_init(struct airoha_qdma *qdma)
 	}
 	airoha_qdma_wr(qdma, REG_QDMA_GLOBAL_CFG, qcfg);
 
-	airoha_qdma_wr(qdma, REG_ECONET_RX_DELAY_INT_CFG, 0U);
+	if (airoha_is(qdma->eth, econet_en751627, econet_en7528)) {
+		/* Coalesce up to 16 RX frames or 80 us (4 * 20 us) per ring. */
+		airoha_qdma_wr(qdma, REG_ECONET_RX_DELAY_INT_CFG,
+			       ECONET_RX0_DLY_INT_EN |
+			       FIELD_PREP(ECONET_RX0_MAX_PINT_MASK, 16) |
+			       FIELD_PREP(ECONET_RX0_MAX_PTIME_MASK, 4) |
+			       ECONET_RX1_DLY_INT_EN |
+			       FIELD_PREP(ECONET_RX1_MAX_PINT_MASK, 16) |
+			       FIELD_PREP(ECONET_RX1_MAX_PTIME_MASK, 4));
+	} else {
+		airoha_qdma_wr(qdma, REG_ECONET_RX_DELAY_INT_CFG, 0U);
+	}
 
 	if (airoha_is(qdma->eth, econet_en751221)) {
 		econet_init_en751221_qdma(qdma);
