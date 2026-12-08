@@ -891,6 +891,8 @@ static int airoha_ppe_debugfs_whnat_show(struct seq_file *m, void *private)
 	seq_printf(m, "returned=%u\n", (u32)atomic_read(&ppe->whnat.returned));
 	seq_printf(m, "downstream=%u\n",
 		   (u32)atomic_read(&ppe->whnat.downstream));
+	seq_printf(m, "tx_direct=%u\n",
+		   (u32)atomic_read(&ppe->whnat.tx_direct));
 	seq_printf(m, "fallback=%u\n", (u32)atomic_read(&ppe->whnat.fallback));
 
 	rcu_read_lock();
@@ -898,7 +900,9 @@ static int airoha_ppe_debugfs_whnat_show(struct seq_file *m, void *private)
 		struct net_device *dev = rcu_dereference(ppe->whnat.vifs[i]);
 
 		if (dev)
-			seq_printf(m, "vif[%d]=%s\n", i, netdev_name(dev));
+			seq_printf(m, "vif[%d]=%s%s\n", i, netdev_name(dev),
+				   rcu_access_pointer(ppe->whnat.tx_fn[i]) ?
+				   " (direct-tx)" : "");
 	}
 	rcu_read_unlock();
 

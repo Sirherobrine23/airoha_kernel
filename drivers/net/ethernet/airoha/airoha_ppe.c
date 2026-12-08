@@ -4573,8 +4573,10 @@ static void airoha_whnat_release_slot(struct airoha_ppe *ppe, int idx,
 	if (!dev)
 		return;
 
+	RCU_INIT_POINTER(ppe->whnat.tx_fn[idx], NULL);
 	RCU_INIT_POINTER(ppe->whnat.vifs[idx], NULL);
 	synchronize_net();
+	ppe->whnat.tx_priv[idx] = NULL;
 
 	if (invalidate)
 		airoha_whnat_invalidate_vif(ppe, idx);
@@ -4582,25 +4584,18 @@ static void airoha_whnat_release_slot(struct airoha_ppe *ppe, int idx,
 	dev_put(dev);
 }
 
-/* Give a WiFi netdev a slot; the slot index tags its frames in the PPE. */
-static int airoha_whnat_register_vif(struct airoha_ppe *ppe,
-				     struct net_device *dev)
+static int airoha_whnat_register_vif_locked(struct airoha_ppe *ppe,
+					    struct net_device *dev)
 {
 	int i, idx = -ENOSPC;
 
-	if (!dev || !ppe)
-		return -ENODEV;
-
-	mutex_lock(&ppe->whnat.vif_lock);
 	for (i = 0; i < AIROHA_WHNAT_VIFS; i++) {
 		struct net_device *cur;
 
 		cur = rcu_dereference_protected(ppe->whnat.vifs[i],
 						lockdep_is_held(&ppe->whnat.vif_lock));
-		if (cur == dev) {
-			idx = i;
-			goto out;
-		}
+		if (cur == dev)
+			return i;
 		if (!cur && idx < 0)
 			idx = i;
 	}
@@ -4609,11 +4604,83 @@ static int airoha_whnat_register_vif(struct airoha_ppe *ppe,
 		dev_hold(dev);
 		rcu_assign_pointer(ppe->whnat.vifs[idx], dev);
 	}
-out:
+
+	return idx;
+}
+
+/* Give a WiFi netdev a slot; the slot index tags its frames in the PPE. */
+static int airoha_whnat_register_vif(struct airoha_ppe *ppe,
+				     struct net_device *dev)
+{
+	int idx;
+
+	if (!dev || !ppe)
+		return -ENODEV;
+
+	mutex_lock(&ppe->whnat.vif_lock);
+	idx = airoha_whnat_register_vif_locked(ppe, dev);
 	mutex_unlock(&ppe->whnat.vif_lock);
 
 	return idx;
 }
+
+int airoha_whnat_register_tx(struct net_device *dev,
+			     airoha_whnat_tx_fn tx_fn, void *priv)
+{
+	struct airoha_ppe *ppe;
+	int idx;
+
+	if (!dev || !tx_fn)
+		return -EINVAL;
+
+	ppe = rcu_access_pointer(whnat_ppe);
+	if (!ppe)
+		return -ENODEV;
+
+	mutex_lock(&ppe->whnat.vif_lock);
+	idx = airoha_whnat_register_vif_locked(ppe, dev);
+	if (idx >= 0) {
+		ppe->whnat.tx_priv[idx] = priv;
+		rcu_assign_pointer(ppe->whnat.tx_fn[idx], tx_fn);
+	}
+	mutex_unlock(&ppe->whnat.vif_lock);
+
+	return idx < 0 ? idx : 0;
+}
+EXPORT_SYMBOL_GPL(airoha_whnat_register_tx);
+
+void airoha_whnat_unregister_tx(struct net_device *dev)
+{
+	struct airoha_ppe *ppe;
+	bool cleared = false;
+	int i;
+
+	if (!dev)
+		return;
+
+	ppe = rcu_access_pointer(whnat_ppe);
+	if (!ppe)
+		return;
+
+	mutex_lock(&ppe->whnat.vif_lock);
+	for (i = 0; i < AIROHA_WHNAT_VIFS; i++) {
+		if (rcu_access_pointer(ppe->whnat.vifs[i]) != dev)
+			continue;
+		if (rcu_access_pointer(ppe->whnat.tx_fn[i])) {
+			RCU_INIT_POINTER(ppe->whnat.tx_fn[i], NULL);
+			cleared = true;
+		}
+	}
+	if (cleared) {
+		synchronize_net();
+		for (i = 0; i < AIROHA_WHNAT_VIFS; i++) {
+			if (rcu_access_pointer(ppe->whnat.vifs[i]) == dev)
+				ppe->whnat.tx_priv[i] = NULL;
+		}
+	}
+	mutex_unlock(&ppe->whnat.vif_lock);
+}
+EXPORT_SYMBOL_GPL(airoha_whnat_unregister_tx);
 
 static void airoha_whnat_unregister_vif(struct airoha_ppe *ppe,
 					struct net_device *dev)
@@ -4874,38 +4941,61 @@ static bool airoha_whnat_dev_queueless(struct net_device *dev)
 
 void airoha_whnat_batch_flush(struct airoha_whnat_batch *batch)
 {
+	struct airoha_ppe *ppe;
 	int i;
+
+	rcu_read_lock_bh();
+	ppe = rcu_dereference_bh(whnat_ppe);
 
 	for (i = 0; i < AIROHA_WHNAT_VIFS; i++) {
 		struct sk_buff *skb, *head = NULL, *tail = NULL;
 		struct net_device *dev = batch->dev[i];
 		struct sk_buff_head *q = &batch->queue[i];
+		airoha_whnat_tx_fn tx_fn = NULL;
+		void *tx_priv = NULL;
 
 		if (!dev)
 			continue;
 
-		/* A queueless vif with no taps takes the whole batch as one
-		 * list; anything else goes through the qdisc frame by frame.
-		 */
-		if (q->qlen > 1 && airoha_whnat_dev_queueless(dev) &&
-		    !dev_nit_active(dev)) {
-			while ((skb = __skb_dequeue(q))) {
-				if (!head)
-					head = skb;
-				else
-					tail->next = skb;
-				tail = skb;
+		if (ppe && !dev_nit_active(dev) &&
+		    airoha_whnat_dev_queueless(dev)) {
+			tx_fn = rcu_dereference_bh(ppe->whnat.tx_fn[i]);
+			tx_priv = ppe->whnat.tx_priv[i];
+		}
+
+		if (tx_fn) {
+			unsigned int sent = tx_fn(dev, q, tx_priv);
+
+			if (sent)
+				atomic_add(sent, &ppe->whnat.tx_direct);
+		}
+
+		if (!skb_queue_empty(q)) {
+			/* A queueless vif with no taps takes the whole batch as one
+			 * list; anything else goes through the qdisc frame by frame.
+			 */
+			if (q->qlen > 1 && airoha_whnat_dev_queueless(dev) &&
+			    !dev_nit_active(dev)) {
+				while ((skb = __skb_dequeue(q))) {
+					if (!head)
+						head = skb;
+					else
+						tail->next = skb;
+					tail = skb;
+				}
+				tail->next = NULL;
+				dev_queue_xmit(head);
+			} else {
+				while ((skb = __skb_dequeue(q)))
+					dev_queue_xmit(skb);
 			}
-			tail->next = NULL;
-			dev_queue_xmit(head);
-		} else {
-			while ((skb = __skb_dequeue(q)))
-				dev_queue_xmit(skb);
 		}
 
 		dev_put(dev);
 		batch->dev[i] = NULL;
 	}
+
+	rcu_read_unlock_bh();
 }
 
 bool airoha_whnat_rx(struct sk_buff *skb, struct napi_struct *napi,
@@ -4945,7 +5035,8 @@ bool airoha_whnat_rx(struct sk_buff *skb, struct napi_struct *napi,
 		rcu_read_unlock_bh();
 		return false;
 	}
-	if (bound && skb_cow_head(skb, AIROHA_WHNAT_RX_HEADROOM)) {
+	if (bound && !rcu_access_pointer(ppe->whnat.tx_fn[idx]) &&
+	    skb_cow_head(skb, AIROHA_WHNAT_RX_HEADROOM)) {
 		rcu_read_unlock_bh();
 		dev_kfree_skb_any(skb);
 		return true;
@@ -6831,6 +6922,3 @@ void airoha_ppe_deinit(struct airoha_eth *eth)
 	else
 		airoha_ppe_datapath_deinit(eth);
 }
-
-MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Airoha PPE flow offload");

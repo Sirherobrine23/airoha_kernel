@@ -1427,6 +1427,8 @@ struct airoha_ppe {
 	struct {
 		struct airoha_qdma __rcu *qdma;
 		struct net_device __rcu *vifs[AIROHA_WHNAT_VIFS];
+		airoha_whnat_tx_fn __rcu tx_fn[AIROHA_WHNAT_VIFS];
+		void *tx_priv[AIROHA_WHNAT_VIFS];
 		struct mutex vif_lock;
 		struct notifier_block netdev_nb;
 		bool notifier_registered;
@@ -1435,6 +1437,7 @@ struct airoha_ppe {
 		atomic_t completed;
 		atomic_t returned;
 		atomic_t downstream;
+		atomic_t tx_direct;
 		atomic_t fallback;
 	} whnat;
 
