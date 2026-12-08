@@ -944,46 +944,11 @@ static int econet_qdma_rx_process(struct airoha_queue *q, int budget,
 	return done;
 }
 
-#define IRQ_PURPOSE(t, s, c) \
-	((union econet_irq_purpose){ .type = IPS_ ## t, .source = IPSC_ ## s, .chain = (c) })
-
-union irq_bit {
-	struct {
-		s8 irq_idx;
-		s8 reg_idx;
-		s8 bit_idx;
-		s8 _pad;
-	};
-	u32 word;
-};
-
 /* RX0/RX1/TX0/TX1 use the same low interrupt-status layout on all legacy
  * EcoNet QDMA variants. EN7516/EN7527/EN7528 additionally expose RX2..RX15
  * across INT_STATUS1 (DONE / NO_CPU_DSCP) and INT_STATUS2 (COHERENT / LOW)
  * and distribute RX rings over four IRQ banks matching the 16-ring SoCs.
  */
-
-static const union econet_irq_purpose ECONET_IRQ0_MAP[] = {
-	[0]  = IRQ_PURPOSE(DONE,		TX,	0),
-	[1]  = IRQ_PURPOSE(DONE,		RX,	0),
-	[2]  = IRQ_PURPOSE(NO_DSCP,		TX,	0),
-	[3]  = IRQ_PURPOSE(NO_DSCP,		RX,	0),
-	[4]  = IRQ_PURPOSE(DONE,		TX,	1),
-	[5]  = IRQ_PURPOSE(DONE,		RX,	1),
-	[6]  = IRQ_PURPOSE(NO_DSCP,		TX,	1),
-	[7]  = IRQ_PURPOSE(NO_DSCP,		RX,	1),
-	[8]  = IRQ_PURPOSE(NO_DSCP,		FWD,	-1),
-	[9]  = IRQ_PURPOSE(NO_DSCP,		DONE,	0),
-	[10] = IRQ_PURPOSE(LOW_DSCP,		FWD,	0),
-	[11] = IRQ_PURPOSE(OVERFLOW,		UNSPEC,	-1),
-	[12] = IRQ_PURPOSE(ERR_COHERENT,	TX,	0),
-	[13] = IRQ_PURPOSE(ERR_COHERENT,	RX,	0),
-	[14] = IRQ_PURPOSE(ERR_COHERENT,	TX,	1),
-	[15] = IRQ_PURPOSE(ERR_COHERENT,	RX,	1),
-	[16] = IRQ_PURPOSE(GPON_INT,		UNSPEC,	-1),
-	[17] = IRQ_PURPOSE(EPON_INT,		UNSPEC,	-1),
-	[18] = IRQ_PURPOSE(XPON_INT,		UNSPEC,	-1),
-};
 
 static int econet_rx_ring_irq_bank(struct airoha_qdma *qdma, int ring)
 {
@@ -998,114 +963,6 @@ static int econet_rx_ring_irq_bank(struct airoha_qdma *qdma, int ring)
 		return 1;
 
 	return 0;
-}
-
-static bool econet_valid_irq_bit(struct airoha_qdma *qdma, union irq_bit bit)
-{
-	int ring;
-
-	if (bit.irq_idx < 0 || bit.irq_idx >= qdma->eth->soc->irq_banks ||
-	    bit.reg_idx < 0 || bit.reg_idx >= ECONET_QDMA_IRQ_REGS ||
-	    bit.bit_idx < 0 || bit.bit_idx >= 32)
-		return false;
-
-	if (bit.reg_idx == 0) {
-		if (bit.bit_idx >= ARRAY_SIZE(ECONET_IRQ0_MAP))
-			return false;
-
-		if (ECONET_IRQ0_MAP[bit.bit_idx].source == IPSC_RX) {
-			ring = ECONET_IRQ0_MAP[bit.bit_idx].chain;
-			return ring < qdma->eth->soc->rx_ring &&
-			       bit.irq_idx == econet_rx_ring_irq_bank(qdma, ring);
-		}
-
-		return bit.irq_idx == 0;
-	}
-
-	if (!airoha_is(qdma->eth, econet_en751627, econet_en7528))
-		return false;
-
-	if (bit.bit_idx < 14)
-		ring = bit.bit_idx + 2;
-	else if (bit.bit_idx >= 16 && bit.bit_idx < 30)
-		ring = bit.bit_idx - 16 + 2;
-	else
-		return false;
-
-	return ring < qdma->eth->soc->rx_ring &&
-	       bit.irq_idx == econet_rx_ring_irq_bank(qdma, ring);
-}
-
-static union econet_irq_purpose econet_irq_purpose(struct airoha_qdma *qdma,
-						   union irq_bit bit)
-{
-	if (WARN_ON_ONCE(!econet_valid_irq_bit(qdma, bit)))
-		return (union econet_irq_purpose){0};
-
-	if (bit.reg_idx == 0)
-		return ECONET_IRQ0_MAP[bit.bit_idx];
-
-	if (bit.reg_idx == 1) {
-		if (bit.bit_idx < 14)
-			return IRQ_PURPOSE(DONE, RX, bit.bit_idx + 2);
-		return IRQ_PURPOSE(NO_DSCP, RX, bit.bit_idx - 16 + 2);
-	}
-
-	if (bit.bit_idx < 14)
-		return IRQ_PURPOSE(ERR_COHERENT, RX, bit.bit_idx + 2);
-
-	return IRQ_PURPOSE(LOW_DSCP, RX, bit.bit_idx - 16 + 2);
-}
-
-static union irq_bit econet_irq_bit(struct airoha_qdma *qdma,
-				    union econet_irq_purpose purpose)
-{
-	union irq_bit bit = {
-		.irq_idx = -1,
-		.reg_idx = -1,
-		.bit_idx = -1,
-	};
-
-	if (purpose.source == IPSC_RX && purpose.chain >= 2) {
-		if (!airoha_is(qdma->eth, econet_en751627, econet_en7528) ||
-		    purpose.chain >= qdma->eth->soc->rx_ring)
-			return bit;
-
-		bit.irq_idx = econet_rx_ring_irq_bank(qdma, purpose.chain);
-		switch (purpose.type) {
-		case IPS_DONE:
-			bit.reg_idx = 1;
-			bit.bit_idx = purpose.chain - 2;
-			return bit;
-		case IPS_NO_DSCP:
-			bit.reg_idx = 1;
-			bit.bit_idx = 16 + purpose.chain - 2;
-			return bit;
-		case IPS_ERR_COHERENT:
-			bit.reg_idx = 2;
-			bit.bit_idx = purpose.chain - 2;
-			return bit;
-		case IPS_LOW_DSCP:
-			bit.reg_idx = 2;
-			bit.bit_idx = 16 + purpose.chain - 2;
-			return bit;
-		default:
-			bit.irq_idx = -1;
-			return bit;
-		}
-	}
-
-	for (int i = 0; i < ARRAY_SIZE(ECONET_IRQ0_MAP); i++) {
-		if (ECONET_IRQ0_MAP[i].word == purpose.word) {
-			bit.irq_idx = purpose.source == IPSC_RX ?
-				      econet_rx_ring_irq_bank(qdma, purpose.chain) :
-				      0;
-			bit.reg_idx = 0;
-			bit.bit_idx = i;
-			return bit;
-		}
-	}
-	return bit;
 }
 
 
@@ -1154,44 +1011,41 @@ static u32 __iomem *econet_irq_enable_reg(struct airoha_qdma *qdma,
 
 /* End EcoNet QDMA IRQ layout helpers */
 
-static void econet_qdma_set_irqmask(struct airoha_qdma *qdma, union irq_bit b, bool enable)
+static void econet_qdma_set_irqmask(struct airoha_qdma *qdma, int bank, int reg,
+				    u32 mask, bool enable)
 {
 	struct airoha_irq_bank *irq;
 
-	if (WARN_ON_ONCE(b.irq_idx < 0 || b.irq_idx >= qdma->eth->soc->irq_banks))
+	if (WARN_ON_ONCE(bank < 0 || bank >= qdma->eth->soc->irq_banks))
 		return;
 
-	irq = &qdma->irq_banks[b.irq_idx];
+	irq = &qdma->irq_banks[bank];
 
-	if (WARN_ON_ONCE(b.reg_idx < 0 || b.reg_idx >= ECONET_QDMA_IRQ_REGS))
-		return;
-
-	if (WARN_ON_ONCE(b.bit_idx < 0 || b.bit_idx >= 32))
+	if (WARN_ON_ONCE(reg < 0 || reg >= ECONET_QDMA_IRQ_REGS))
 		return;
 
 	guard(spinlock_irqsave)(&irq->irq_lock);
 
 	if (enable)
-		irq->irqmask[b.reg_idx] |= BIT(b.bit_idx);
+		irq->irqmask[reg] |= mask;
 	else
-		irq->irqmask[b.reg_idx] &= ~BIT(b.bit_idx);
+		irq->irqmask[reg] &= ~mask;
 
-	if (WARN_ON_ONCE(!irq->mask_reg[b.reg_idx]))
+	if (WARN_ON_ONCE(!irq->mask_reg[reg]))
 		return;
 
-	writel(irq->irqmask[b.reg_idx], irq->mask_reg[b.reg_idx]);
+	writel(irq->irqmask[reg], irq->mask_reg[reg]);
 
 	/* Read irq_enable register in order to guarantee the update above
 	 * completes in the spinlock critical section.
 	 */
-	readl(irq->mask_reg[b.reg_idx]);
+	readl(irq->mask_reg[reg]);
 }
 
 static int econet_qdma_set_xpon_irq_mips(struct airoha_qdma *qdma,
 					 enum xpon_mode mode, bool enable)
 {
-	union econet_irq_purpose purpose;
-	union irq_bit bit;
+	u32 mask;
 
 	if (!qdma || qdma->id != 1 ||
 	    !airoha_is(qdma->eth, econet_en751221, econet_en751627, econet_en7528))
@@ -1199,22 +1053,18 @@ static int econet_qdma_set_xpon_irq_mips(struct airoha_qdma *qdma,
 
 	switch (mode) {
 	case XPON_MODE_GPON:
-		purpose = IRQ_PURPOSE(GPON_INT, UNSPEC, -1);
+		mask = ECONET_INT_GPON;
 		break;
 	case XPON_MODE_EPON:
-		purpose = IRQ_PURPOSE(EPON_INT, UNSPEC, -1);
+		mask = ECONET_INT_EPON;
 		break;
 	default:
 		return -EINVAL;
 	}
 
-	bit = econet_irq_bit(qdma, purpose);
-	if (!econet_valid_irq_bit(qdma, bit))
-		return -EINVAL;
-
-	econet_qdma_set_irqmask(qdma, bit, enable);
+	econet_qdma_set_irqmask(qdma, 0, 0, mask, enable);
 	if (!enable)
-		synchronize_irq(qdma->irq_banks[bit.irq_idx].irq);
+		synchronize_irq(qdma->irq_banks[0].irq);
 
 	return 0;
 }
@@ -1251,12 +1101,15 @@ static int econet_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
 		return budget;
 
 	if (done < budget && napi_complete_done(napi, done)) {
-		union econet_irq_purpose purpose;
-		union irq_bit b;
+		int ring = q - &qdma->q_rx[0];
+		int bank = econet_rx_ring_irq_bank(qdma, ring);
 
-		purpose = IRQ_PURPOSE(DONE, RX, q - &qdma->q_rx[0]);
-		b = econet_irq_bit(qdma, purpose);
-		econet_qdma_set_irqmask(qdma, b, true);
+		if (ring < 2)
+			econet_qdma_set_irqmask(qdma, bank, 0,
+						ECONET_INT_RX_DONE(ring), true);
+		else
+			econet_qdma_set_irqmask(qdma, bank, 1,
+						ECONET_INT1_RX_DONE(ring), true);
 	}
 
 	return done;
@@ -1293,43 +1146,62 @@ static irqreturn_t econet_irq_handler(int irq_num, void *dev_instance)
 			 */
 			writel((u32)regval, irq->status_reg[i]);
 
-			for_each_set_bit(bit, &regval, 32) {
-				union econet_irq_purpose p;
+			if (i == 0) {
+				unsigned long other;
+				int ring;
 
-				p = econet_irq_purpose(qdma, (union irq_bit){
-					.irq_idx = irq - &qdma->irq_banks[0],
-					.reg_idx = i,
-					.bit_idx = bit,
-				});
+				for (ring = 0; ring < 2; ring++) {
+					u32 mask = ECONET_INT_RX_DONE(ring);
 
-				if (p.type == IPS_DONE && p.source == IPSC_RX) {
-					if (p.chain >= 0 &&
-					    p.chain < qdma->eth->soc->rx_ring &&
-					    qdma->q_rx[p.chain].ndesc) {
-						napi_schedule_irqoff(&qdma->q_rx[p.chain].napi);
+					if (!(regval & mask))
+						continue;
+					if (ring < qdma->eth->soc->rx_ring &&
+					    qdma->q_rx[ring].ndesc) {
+						napi_schedule_irqoff(&qdma->q_rx[ring].napi);
+						disable_int |= mask;
+					}
+				}
+
+				if (regval & ECONET_INT_TX_DONE_MASK) {
+					napi_schedule_irqoff(&qdma->q_tx_irq[0].napi);
+					disable_int |= regval & ECONET_INT_TX_DONE_MASK;
+				}
+
+				if (regval & ECONET_INT_GPON)
+					xpon_pending |= XPON_MODE_GPON;
+				if (regval & ECONET_INT_EPON)
+					xpon_pending |= XPON_MODE_EPON;
+
+				other = regval & ~(ECONET_INT_RX_DONE_MASK |
+						   ECONET_INT_TX_DONE_MASK |
+						   ECONET_INT_GPON |
+						   ECONET_INT_EPON);
+				if (other)
+					dev_dbg_ratelimited(qdma->eth->dev,
+							    "QDMA%d IRQ reg0 status %#lx\n",
+							    qdma->id, other);
+			} else if (i == 1) {
+				unsigned long rx_done = regval & ECONET_INT1_RX_DONE_MASK;
+				unsigned long other = regval & ~ECONET_INT1_RX_DONE_MASK;
+
+				for_each_set_bit(bit, &rx_done, 14) {
+					int ring = bit + 2;
+
+					if (ring < qdma->eth->soc->rx_ring &&
+					    qdma->q_rx[ring].ndesc) {
+						napi_schedule_irqoff(&qdma->q_rx[ring].napi);
 						disable_int |= BIT(bit);
 					}
-					continue;
-				}
-				if (p.type == IPS_DONE && p.source == IPSC_TX) {
-					napi_schedule_irqoff(&qdma->q_tx_irq[0].napi);
-					disable_int |= BIT(bit);
-					continue;
 				}
 
-				if (p.type == IPS_GPON_INT) {
-					xpon_pending |= XPON_MODE_GPON;
-					continue;
-				}
-				if (p.type == IPS_EPON_INT) {
-					xpon_pending |= XPON_MODE_EPON;
-					continue;
-				}
+				if (other)
+					dev_dbg_ratelimited(qdma->eth->dev,
+							    "QDMA%d IRQ reg1 status %#lx\n",
+							    qdma->id, other);
+			} else {
 				dev_dbg_ratelimited(qdma->eth->dev,
-						    "%s IRQ from %s[%d]\n",
-						    econet_irq_purpose_type_str(p.type),
-						    econet_irq_purpose_source_str(p.source),
-						    p.chain);
+						    "QDMA%d IRQ reg%d status %#lx\n",
+						    qdma->id, i, regval);
 			}
 
 			if (disable_int) {
@@ -1504,22 +1376,14 @@ consume:
 	}
 
 	if (done < budget && napi_complete_done(napi, done)) {
-		int chain;
-
 		/*
 		 * EN751221 has a single completion list shared by TX0 and TX1.
 		 * Either DONE source can therefore schedule this NAPI instance.
 		 * Re-arm both sources after draining it; re-arming only TX0 leaves
 		 * TX1 permanently masked after its first interrupt.
 		 */
-		for (chain = 0; chain < QDMA_NUM_CHAINS; chain++) {
-			union econet_irq_purpose purpose;
-			union irq_bit b;
-
-			purpose = IRQ_PURPOSE(DONE, TX, chain);
-			b = econet_irq_bit(qdma, purpose);
-			econet_qdma_set_irqmask(qdma, b, true);
-		}
+		econet_qdma_set_irqmask(qdma, 0, 0, ECONET_INT_TX_DONE_MASK,
+					true);
 	}
 
 	return done;
@@ -2013,65 +1877,49 @@ static int econet_qdma_hw_init(struct airoha_qdma *qdma)
 		/* enable IRQs */
 		for (j = 0; j < ECONET_QDMA_IRQ_REGS; j++) {
 			u32 mask = 0;
+			int ring;
 
 			if (!qdma->irq_banks[i].mask_reg[j])
 				continue;
 
-			for (int k = 0; k < 32; k++) {
-				union econet_irq_purpose p;
-				union irq_bit bit = {
-					.irq_idx = i,
-					.reg_idx = j,
-					.bit_idx = k,
-				};
-				u32 en = 0;
-
-				if (!econet_valid_irq_bit(qdma, bit))
-					continue;
-
-				p = econet_irq_purpose(qdma, bit);
-
-				if (airoha_is(qdma->eth, econet_en751221,
-					      econet_en751627, econet_en7528)) {
+			if (j == 0) {
+				if (i == 0) {
 					/*
-					 * Match qdma_dev.c's production mask. HWF
-					 * EMPTY/LOW are status/debug conditions, not
-					 * runtime interrupts; keeping them enabled while
-					 * PPE consumes LMGR descriptors can cause a hard
-					 * IRQ storm. Bit 9 is the vendor IRQ_FULL event,
-					 * represented as NO_DSCP/DONE in our map.
+					 * Match qdma_dev.c's production mask on
+					 * EN751221/EN751627/EN7528. HWF EMPTY/LOW
+					 * are status/debug conditions, not runtime
+					 * interrupts; keeping them enabled while
+					 * PPE consumes LMGR descriptors can cause
+					 * a hard IRQ storm. Do not enable xPON
+					 * aggregator sources here: they are enabled
+					 * explicitly via econet_qdma_set_xpon_irq_mips().
 					 */
-					en |= p.type == IPS_DONE;
-					en |= p.type == IPS_NO_DSCP &&
-					      (p.source == IPSC_RX ||
-					       p.source == IPSC_DONE);
-					en |= p.type == IPS_ERR_COHERENT;
-					en |= p.type == IPS_OVERFLOW;
-				} else {
-					/* RX and TX done */
-					en |= (p.type == IPS_DONE);
-
-					/* Running out of resources */
-					en |= (p.type == IPS_NO_DSCP &&
-					       p.source != IPSC_TX);
-					en |= (p.type == IPS_LOW_DSCP &&
-					       p.source != IPSC_TX);
-
-					/* Error conditions */
-					en |= (p.type == IPS_ERR_COHERENT);
-					en |= (p.type == IPS_OVERFLOW);
-
-					/* External hardware */
-					/*
-					 * Do not enable xPON aggregator sources here.
-					 *
-					 * SoCs whose xPON MAC interrupt is routed through
-					 * QDMA enable the appropriate source explicitly via
-					 * econet_qdma_set_xpon_irq_mips().
-					 */
+					mask = ECONET_INT_TX_DONE_MASK |
+					       ECONET_INT_IRQ_FULL |
+					       ECONET_INT_OVERFLOW |
+					       ECONET_INT_TX_COHERENT_MASK;
+					if (!airoha_is(qdma->eth, econet_en751221,
+						       econet_en751627, econet_en7528))
+						mask |= ECONET_INT_FWD_NO_DSCP |
+							ECONET_INT_FWD_LOW_DSCP;
+					for (ring = 0; ring < 2 &&
+					     ring < qdma->eth->soc->rx_ring; ring++)
+						mask |= ECONET_INT_RX_DONE(ring) |
+							ECONET_INT_RX_NO_DSCP(ring) |
+							ECONET_INT_RX_COHERENT(ring);
 				}
+			} else if (airoha_is(qdma->eth, econet_en751627, econet_en7528)) {
+				for (ring = 2; ring < qdma->eth->soc->rx_ring &&
+				     ring < 16; ring++) {
+					if (econet_rx_ring_irq_bank(qdma, ring) != i)
+						continue;
 
-				mask |= en << k;
+					if (j == 1)
+						mask |= ECONET_INT1_RX_DONE(ring) |
+							ECONET_INT1_RX_NO_DSCP(ring);
+					else
+						mask |= ECONET_INT2_RX_COHERENT(ring);
+				}
 			}
 
 			qdma->irq_banks[i].irqmask[j] = mask;
