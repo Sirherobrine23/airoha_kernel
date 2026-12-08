@@ -1345,16 +1345,6 @@ struct airoha_ppe_host_ops {
 	void (*npu_stats_clear)(struct airoha_npu *npu, u32 index);
 };
 
-struct airoha_ppe_common {
-	struct airoha_ppe_dev dev;
-	struct airoha_eth *eth;
-
-	void *foe;
-	dma_addr_t foe_dma;
-
-	struct dentry *debugfs_dir;
-};
-
 struct airoha_ppe_v1 {
 	/* Protects flow ownership in the hardware-created V1 hash buckets. */
 	spinlock_t lock;
@@ -1388,7 +1378,11 @@ struct airoha_ppe_lro_entry {
 };
 
 struct airoha_ppe {
-	struct airoha_ppe_common common;
+	struct airoha_ppe_dev dev;
+	struct airoha_eth *eth;
+
+	void *foe;
+	dma_addr_t foe_dma;
 
 	/* TC block ownership is common; only the v1 backend needs to arm the
 	 * engine on first bind and disarm it after the last user.
@@ -1415,6 +1409,7 @@ struct airoha_ppe {
 		lro[AIROHA_MAX_NUM_QDMA][EN7523_AIROHA_MAX_NUM_LRO_QUEUES];
 
 	struct airoha_ppe_v1 v1;
+	struct dentry *debugfs_dir;
 };
 
 struct platform_device;
@@ -1797,9 +1792,9 @@ int airoha_ppe_debugfs_read_entry(struct airoha_ppe *ppe, u32 index,
 int airoha_ppe_debugfs_get_flows(struct airoha_ppe *ppe,
 				 struct airoha_ppe_flow_snapshot **snapshot,
 				 u32 *count);
-int airoha_ppe_debugfs_init(struct airoha_ppe_common *ppe);
+int airoha_ppe_debugfs_init(struct airoha_ppe *ppe);
 #else
-static inline int airoha_ppe_debugfs_init(struct airoha_ppe_common *ppe)
+static inline int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
 {
 	return 0;
 }

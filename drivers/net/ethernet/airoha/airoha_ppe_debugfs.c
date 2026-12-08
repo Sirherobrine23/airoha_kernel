@@ -879,19 +879,19 @@ static int airoha_ppe_v1_debugfs_foe_json_show(struct seq_file *m, void *private
 DEFINE_SHOW_ATTRIBUTE(airoha_ppe_v1_debugfs_foe_json);
 
 static int
-airoha_ppe_debugfs_create_common(struct airoha_ppe_common *common,
+airoha_ppe_debugfs_create_common(struct airoha_ppe *ppe,
 				 const struct file_operations *entries_fops,
 				 const struct file_operations *json_fops,
 				 const struct file_operations *bind_fops)
 {
 	struct dentry *dir;
-	void *priv = common->dev.priv;
+	void *priv = ppe->dev.priv;
 
 	dir = debugfs_create_dir("ppe", NULL);
 	if (IS_ERR(dir))
 		return PTR_ERR(dir);
 
-	common->debugfs_dir = dir;
+	ppe->debugfs_dir = dir;
 	debugfs_create_file("entries", 0444, dir, priv, entries_fops);
 	debugfs_create_file("entries.json", 0444, dir, priv, json_fops);
 	debugfs_create_file("bind", 0444, dir, priv, bind_fops);
@@ -899,12 +899,12 @@ airoha_ppe_debugfs_create_common(struct airoha_ppe_common *common,
 	return 0;
 }
 
-int airoha_ppe_debugfs_init(struct airoha_ppe_common *common)
+int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
 {
-	bool v1 = common->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1;
+	bool v1 = ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1;
 	int err;
 
-	err = airoha_ppe_debugfs_create_common(common,
+	err = airoha_ppe_debugfs_create_common(ppe,
 		v1 ? &airoha_ppe_v1_debugfs_foe_all_fops : &airoha_ppe_debugfs_foe_all_fops,
 		v1 ? &airoha_ppe_v1_debugfs_foe_json_fops : &airoha_ppe_debugfs_foe_json_fops,
 		v1 ? &airoha_ppe_v1_debugfs_foe_bind_fops : &airoha_ppe_debugfs_foe_bind_fops);
@@ -912,19 +912,19 @@ int airoha_ppe_debugfs_init(struct airoha_ppe_common *common)
 		return err;
 
 	if (v1) {
-		struct airoha_ppe *ppe = common->dev.priv;
+		struct airoha_ppe *ppe = ppe->dev.priv;
 
-		debugfs_create_bool("diag", 0600, common->debugfs_dir,
+		debugfs_create_bool("diag", 0600, ppe->debugfs_dir,
 				    &ppe->v1.diag_enabled);
 	}
 
-	debugfs_create_file("raw", 0444, common->debugfs_dir,
-			    common->dev.priv, &airoha_ppe_debugfs_foe_raw_fops);
-	debugfs_create_file("flows", 0444, common->debugfs_dir,
-			    common->dev.priv, v1 ? &airoha_ppe_v1_debugfs_flows_fops :
+	debugfs_create_file("raw", 0444, ppe->debugfs_dir,
+			    ppe->dev.priv, &airoha_ppe_debugfs_foe_raw_fops);
+	debugfs_create_file("flows", 0444, ppe->debugfs_dir,
+			    ppe->dev.priv, v1 ? &airoha_ppe_v1_debugfs_flows_fops :
 			    &airoha_ppe_debugfs_flows_fops);
-	debugfs_create_file("regs", 0444, common->debugfs_dir,
-			    common->dev.priv, v1 ? &airoha_ppe_v1_debugfs_regs_fops :
+	debugfs_create_file("regs", 0444, ppe->debugfs_dir,
+			    ppe->dev.priv, v1 ? &airoha_ppe_v1_debugfs_regs_fops :
 			    &airoha_ppe_debugfs_regs_fops);
 
 	return 0;

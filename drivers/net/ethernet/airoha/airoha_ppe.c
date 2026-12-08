@@ -66,10 +66,10 @@ static int airoha_ppe_get_num_stats_entries(struct airoha_ppe *ppe)
 	if (!IS_ENABLED(CONFIG_NET_AIROHA_FLOW_STATS))
 		return -EOPNOTSUPP;
 
-	if (airoha_is(ppe->common.eth, 7583))
+	if (airoha_is(ppe->eth, 7583))
 		return -EOPNOTSUPP;
 
-	return ppe->common.eth->soc->ppe_stats_entries;
+	return ppe->eth->soc->ppe_stats_entries;
 }
 
 static int airoha_ppe_get_total_num_stats_entries(struct airoha_ppe *ppe)
@@ -77,7 +77,7 @@ static int airoha_ppe_get_total_num_stats_entries(struct airoha_ppe *ppe)
 	int num_stats = airoha_ppe_get_num_stats_entries(ppe);
 
 	if (num_stats > 0) {
-		struct airoha_eth *eth = ppe->common.eth;
+		struct airoha_eth *eth = ppe->eth;
 
 		num_stats = num_stats * eth->soc->num_ppe;
 	}
@@ -87,9 +87,9 @@ static int airoha_ppe_get_total_num_stats_entries(struct airoha_ppe *ppe)
 
 static u32 airoha_ppe_get_total_sram_num_entries(struct airoha_ppe *ppe)
 {
-	struct airoha_eth *eth = ppe->common.eth;
+	struct airoha_eth *eth = ppe->eth;
 
-	return ppe->common.eth->soc->ppe_sram_entries * eth->soc->num_ppe;
+	return ppe->eth->soc->ppe_sram_entries * eth->soc->num_ppe;
 }
 
 static u32 airoha_ppe_get_num_entries_shift(u32 entries)
@@ -108,10 +108,10 @@ static int airoha_ppe_hw_to_sw_idx(struct airoha_ppe *ppe, u32 hw_idx,
 				   u32 *sw_idx)
 {
 	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
-	u32 dram_num_entries = ppe->common.eth->soc->ppe_dram_entries;
+	u32 dram_num_entries = ppe->eth->soc->ppe_dram_entries;
 	u32 ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
 
-	if (!airoha_is(ppe->common.eth, 7523)) {
+	if (!airoha_is(ppe->eth, 7523)) {
 		if (hw_idx >= ppe_num_entries)
 			return -ERANGE;
 
@@ -124,8 +124,8 @@ static int airoha_ppe_hw_to_sw_idx(struct airoha_ppe *ppe, u32 hw_idx,
 		return 0;
 	}
 
-	if (hw_idx >= ppe->common.eth->soc->ppe_dram_entries &&
-	    hw_idx < ppe->common.eth->soc->ppe_dram_entries + dram_num_entries) {
+	if (hw_idx >= ppe->eth->soc->ppe_dram_entries &&
+	    hw_idx < ppe->eth->soc->ppe_dram_entries + dram_num_entries) {
 		*sw_idx = sram_num_entries + hw_idx - dram_num_entries;
 		return 0;
 	}
@@ -137,8 +137,8 @@ static u32 airoha_ppe_sw_to_hw_idx(struct airoha_ppe *ppe, u32 sw_idx)
 {
 	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
 
-	if (airoha_is(ppe->common.eth, 7523) && sw_idx >= sram_num_entries)
-		return ppe->common.eth->soc->ppe_dram_entries + sw_idx - sram_num_entries;
+	if (airoha_is(ppe->eth, 7523) && sw_idx >= sram_num_entries)
+		return ppe->eth->soc->ppe_dram_entries + sw_idx - sram_num_entries;
 
 	return sw_idx;
 }
@@ -153,11 +153,11 @@ u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe)
 	 * foe_dma + hw_idx * AIROHA_FOE_ENTRY_SIZE, so the allocation must
 	 * cover AN7552_FOE_DRAM_HASH_BASE + ppe_dram_entries.
 	 */
-	if (airoha_is(ppe->common.eth, 7552))
+	if (airoha_is(ppe->eth, 7552))
 		return AN7552_FOE_DRAM_HASH_BASE +
-		       ppe->common.eth->soc->ppe_dram_entries;
+		       ppe->eth->soc->ppe_dram_entries;
 
-	return sram_num_entries + ppe->common.eth->soc->ppe_dram_entries;
+	return sram_num_entries + ppe->eth->soc->ppe_dram_entries;
 }
 
 static void airoha_ppe_foe_decode_entry(struct airoha_eth *eth,
@@ -236,7 +236,7 @@ bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index)
 
 static u32 airoha_ppe_get_timestamp(struct airoha_ppe *ppe)
 {
-	return airoha_fe_get(ppe->common.eth, REG_FE_FOE_TS,
+	return airoha_fe_get(ppe->eth, REG_FE_FOE_TS,
 			     AIROHA_FOE_IB1_BIND_TIMESTAMP);
 }
 
@@ -308,9 +308,9 @@ void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
 
 static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 {
-	u32 sram_ppe_num_data_entries = ppe->common.eth->soc->ppe_sram_entries, sram_num_entries;
+	u32 sram_ppe_num_data_entries = ppe->eth->soc->ppe_sram_entries, sram_num_entries;
 	u32 sram_tb_size, dram_num_entries;
-	struct airoha_eth *eth = ppe->common.eth;
+	struct airoha_eth *eth = ppe->eth;
 	int i, sram_num_stats_entries;
 
 	if (airoha_is(eth, 7552) &&
@@ -342,7 +342,7 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 			 i, sram_ppe_num_data_entries, dram_num_entries, sram_num_stats_entries);
 
 		airoha_fe_wr(eth, REG_PPE_TB_BASE(i),
-			     ppe->common.foe_dma + sram_tb_size);
+			     ppe->foe_dma + sram_tb_size);
 
 		airoha_fe_rmw(eth, REG_PPE_BND_AGE0(i),
 			      PPE_BIND_AGE0_DELTA_NON_L4 |
@@ -1218,9 +1218,9 @@ static bool airoha_ppe_xpon_logical_pop_match(struct airoha_ppe *ppe,
 					     struct sk_buff *skb, u16 gem,
 					     __be16 proto, u16 tci)
 {
-	struct airoha_gdm_dev *port = airoha_ppe_xpon_port(ppe->common.eth);
+	struct airoha_gdm_dev *port = airoha_ppe_xpon_port(ppe->eth);
 	struct xpon_vlan_config config;
-	bool diag = ppe->common.eth->soc->foe_format == AIROHA_FOE_FORMAT_V1 &&
+	bool diag = ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1 &&
 		    READ_ONCE(ppe->v1.diag_enabled);
 	bool valid = false;
 	u16 vid = tci & VLAN_VID_MASK;
@@ -1292,7 +1292,7 @@ static bool airoha_ppe_vlan_match(struct airoha_ppe *ppe,
 				  u16 *output, bool *keep_pcp)
 {
 	const u16 pbits = VLAN_PRIO_MASK | VLAN_CFI_MASK;
-	struct airoha_gdm_dev *port = airoha_ppe_xpon_port(ppe->common.eth);
+	struct airoha_gdm_dev *port = airoha_ppe_xpon_port(ppe->eth);
 	bool preserve = true, constant = true;
 	bool from_xpon = gem != AIROHA_PPE_RX_GEM_NONE;
 	__be16 proto;
@@ -1387,7 +1387,7 @@ static int airoha_ppe_vlan_prepare(struct airoha_ppe *ppe,
 				   struct airoha_foe_entry *entry)
 {
 	struct airoha_ppe_vlan_path *path = &flow->vlan_path;
-	struct airoha_eth *eth = ppe->common.eth;
+	struct airoha_eth *eth = ppe->eth;
 	struct airoha_xpon_tx_info info = {};
 	bool keep_pcp = path->bridge_preserve;
 	u16 tci = path->output_tci;
@@ -1854,8 +1854,8 @@ static u32 airoha_ppe_foe_get_entry_hash(struct airoha_ppe *ppe,
 	hash ^= hv1 ^ hv2 ^ hv3;
 	hash ^= hash >> 16;
 
-	if (airoha_is(ppe->common.eth, 7523, 7552)) {
-		u32 dram_entries = ppe->common.eth->soc->ppe_dram_entries;
+	if (airoha_is(ppe->eth, 7523, 7552)) {
+		u32 dram_entries = ppe->eth->soc->ppe_dram_entries;
 		u32 sram_entries = airoha_ppe_get_total_sram_num_entries(ppe);
 
 		/* These SoCs have 512 SRAM entries plus a power-of-two DRAM
@@ -1886,7 +1886,7 @@ static int airoha_ppe_foe_get_flow_stats_index(struct airoha_ppe *ppe,
 	if (ppe_num_stats_entries < 0)
 		return ppe_num_stats_entries;
 
-	*index = sw_idx >= ppe_num_stats_entries ? sw_idx - ppe->common.eth->soc->ppe_stats_entries
+	*index = sw_idx >= ppe_num_stats_entries ? sw_idx - ppe->eth->soc->ppe_stats_entries
 					       : sw_idx;
 
 	return 0;
@@ -1895,7 +1895,7 @@ static int airoha_ppe_foe_get_flow_stats_index(struct airoha_ppe *ppe,
 void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 sw_idx,
 				    struct airoha_foe_stats64 *stats)
 {
-	struct airoha_eth *eth = ppe->common.eth;
+	struct airoha_eth *eth = ppe->eth;
 	int ppe_num_stats_entries;
 	struct airoha_npu *npu;
 	u32 index;
@@ -1933,8 +1933,8 @@ static void airoha_ppe_foe_flow_stat_entry_reset(struct airoha_ppe *ppe,
 						 struct airoha_npu *npu,
 						 int index)
 {
-	if (ppe->common.eth->ppe_host_ops && ppe->common.eth->ppe_host_ops->npu_stats_clear)
-		ppe->common.eth->ppe_host_ops->npu_stats_clear(npu, index);
+	if (ppe->eth->ppe_host_ops && ppe->eth->ppe_host_ops->npu_stats_clear)
+		ppe->eth->ppe_host_ops->npu_stats_clear(npu, index);
 	memset(&ppe->foe_stats[index], 0, sizeof(*ppe->foe_stats));
 }
 
@@ -1989,7 +1989,7 @@ static void airoha_ppe_foe_flow_stats_update(struct airoha_ppe *ppe,
 
 	pse_port = FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, *ib2);
 	if (pse_port == FE_PSE_PORT_CDM4 ||
-	    (airoha_is(ppe->common.eth, 7523) &&
+	    (airoha_is(ppe->eth, 7523) &&
 	     pse_port == FE_PSE_PORT_GDM3))
 		return;
 
@@ -2022,13 +2022,13 @@ airoha_ppe_foe_get_entry_locked(struct airoha_ppe *ppe, u32 sw_idx)
 
 	if (sw_idx < sram_num_entries) {
 		u32 hw_idx = airoha_ppe_sw_to_hw_idx(ppe, sw_idx);
-		u32 *hwe = ppe->common.foe + sw_idx * AIROHA_FOE_ENTRY_SIZE;
-		bool ppe2 = sw_idx >= ppe->common.eth->soc->ppe_sram_entries;
-		struct airoha_eth *eth = ppe->common.eth;
+		u32 *hwe = ppe->foe + sw_idx * AIROHA_FOE_ENTRY_SIZE;
+		bool ppe2 = sw_idx >= ppe->eth->soc->ppe_sram_entries;
+		struct airoha_eth *eth = ppe->eth;
 		u32 val;
 		int i;
 
-		airoha_fe_wr(ppe->common.eth, REG_PPE_RAM_CTRL(ppe2),
+		airoha_fe_wr(ppe->eth, REG_PPE_RAM_CTRL(ppe2),
 			     FIELD_PREP(PPE_SRAM_CTRL_ENTRY_MASK, hw_idx) |
 			     PPE_SRAM_CTRL_REQ_MASK);
 		if (read_poll_timeout_atomic(airoha_fe_rr, val,
@@ -2044,7 +2044,7 @@ airoha_ppe_foe_get_entry_locked(struct airoha_ppe *ppe, u32 sw_idx)
 					      REG_PPE_RAM_ENTRY(ppe2, i));
 	}
 
-	return ppe->common.foe + sw_idx * AIROHA_FOE_ENTRY_SIZE;
+	return ppe->foe + sw_idx * AIROHA_FOE_ENTRY_SIZE;
 }
 
 static int airoha_ppe_foe_read_entry_locked(struct airoha_ppe *ppe,
@@ -2059,7 +2059,7 @@ static int airoha_ppe_foe_read_entry_locked(struct airoha_ppe *ppe,
 
 	dma_rmb();
 	memcpy(entry, hwe, sizeof(*entry));
-	airoha_ppe_foe_decode_entry(ppe->common.eth, entry);
+	airoha_ppe_foe_decode_entry(ppe->eth, entry);
 	return 0;
 }
 
@@ -2069,8 +2069,8 @@ int airoha_ppe_debugfs_read_entry(struct airoha_ppe *ppe, u32 index,
 {
 	int err = 0;
 
-	if (ppe->common.eth->soc->foe_format == AIROHA_FOE_FORMAT_V1) {
-		if (index >= ppe->common.eth->soc->ppe_dram_entries)
+	if (ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1) {
+		if (index >= ppe->eth->soc->ppe_dram_entries)
 			return -EINVAL;
 
 		spin_lock_bh(&ppe->v1.lock);
@@ -2094,7 +2094,7 @@ int airoha_ppe_debugfs_get_flows(struct airoha_ppe *ppe,
 				 struct airoha_ppe_flow_snapshot **snapshot,
 				 u32 *count)
 {
-	struct airoha_eth *eth = ppe->common.eth;
+	struct airoha_eth *eth = ppe->eth;
 	struct airoha_ppe_flow_snapshot *entries;
 	struct airoha_flow_table_entry *flow;
 	struct rhashtable_iter iter;
@@ -2178,26 +2178,26 @@ static bool airoha_ppe_foe_compare_entry(struct airoha_flow_table_entry *e,
 
 static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 sw_idx)
 {
-	struct airoha_foe_entry *hwe = ppe->common.foe + sw_idx * AIROHA_FOE_ENTRY_SIZE;
-	bool ppe2 = sw_idx >= ppe->common.eth->soc->ppe_sram_entries;
+	struct airoha_foe_entry *hwe = ppe->foe + sw_idx * AIROHA_FOE_ENTRY_SIZE;
+	bool ppe2 = sw_idx >= ppe->eth->soc->ppe_sram_entries;
 	u32 hw_idx = airoha_ppe_sw_to_hw_idx(ppe, sw_idx);
 	u32 *ptr = (u32 *)hwe, val;
 	int i, err;
 
 	for (i = 0; i < AIROHA_FOE_ENTRY_WORDS; i++)
-		airoha_fe_wr(ppe->common.eth, REG_PPE_RAM_ENTRY(ppe2, i), ptr[i]);
+		airoha_fe_wr(ppe->eth, REG_PPE_RAM_ENTRY(ppe2, i), ptr[i]);
 
 	wmb();
-	airoha_fe_wr(ppe->common.eth, REG_PPE_RAM_CTRL(ppe2),
+	airoha_fe_wr(ppe->eth, REG_PPE_RAM_CTRL(ppe2),
 		     FIELD_PREP(PPE_SRAM_CTRL_ENTRY_MASK, hw_idx) |
 		     PPE_SRAM_CTRL_WR_MASK | PPE_SRAM_CTRL_REQ_MASK);
 
 	err = read_poll_timeout_atomic(airoha_fe_rr, val,
 					val & PPE_SRAM_CTRL_ACK_MASK,
-					10, 100, false, ppe->common.eth,
+					10, 100, false, ppe->eth,
 					REG_PPE_RAM_CTRL(ppe2));
 	if (err)
-		dev_err(ppe->common.eth->dev, "Timeout committing SRAM entry hash %u\n", hw_idx);
+		dev_err(ppe->eth->dev, "Timeout committing SRAM entry hash %u\n", hw_idx);
 
 	return err;
 }
@@ -2207,9 +2207,9 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
 				       u32 sw_idx, bool rx_wlan)
 {
 	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
-	struct airoha_foe_entry *hwe = ppe->common.foe + sw_idx * AIROHA_FOE_ENTRY_SIZE;
+	struct airoha_foe_entry *hwe = ppe->foe + sw_idx * AIROHA_FOE_ENTRY_SIZE;
 	u32 ts = airoha_ppe_get_timestamp(ppe);
-	struct airoha_eth *eth = ppe->common.eth;
+	struct airoha_eth *eth = ppe->eth;
 	struct airoha_foe_entry encoded;
 	struct airoha_npu *npu;
 	int err = 0;
@@ -2234,7 +2234,7 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
 
 	if (sw_idx < sram_num_entries) {
 		if (npu && eth->ppe_host_ops && eth->ppe_host_ops->npu_foe_commit) {
-			dma_addr_t addr = ppe->common.foe_dma +
+			dma_addr_t addr = ppe->foe_dma +
 					  sw_idx * AIROHA_FOE_ENTRY_SIZE;
 			bool ppe2 = sw_idx >= eth->soc->ppe_sram_entries;
 
@@ -2312,7 +2312,7 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
 	int type;
 
 	if (airoha_ppe_foe_read_entry_locked(ppe, sw_idx, &hwe)) {
-		dev_err(ppe->common.eth->dev,
+		dev_err(ppe->eth->dev,
 			"Failed to get locked entry for subflow commit (hash: %u)\n",
 			sw_idx);
 		return -EINVAL;
@@ -2320,7 +2320,7 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
 
 	f = kzalloc(sizeof(*f), GFP_ATOMIC);
 	if (!f) {
-		dev_err(ppe->common.eth->dev, "OOM in subflow commit\n");
+		dev_err(ppe->eth->dev, "OOM in subflow commit\n");
 		return -ENOMEM;
 	}
 
@@ -2962,7 +2962,7 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
 
 	spin_lock_bh(&ppe_lock);
 
-	if (READ_ONCE(ppe->common.eth->xpon_vlan_updating))
+	if (READ_ONCE(ppe->eth->xpon_vlan_updating))
 		goto unlock;
 	if (airoha_ppe_foe_read_entry_locked(ppe, sw_idx, hwe))
 		goto unlock;
@@ -2971,7 +2971,7 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
 	if (state == AIROHA_FOE_STATE_BIND)
 		goto unlock;
 
-	if (airoha_is(ppe->common.eth, 7523, 7552)) {
+	if (airoha_is(ppe->eth, 7523, 7552)) {
 		/* Match EN7523/AN7552 flows by tuple, using the hardware-learned
 		 * slot instead of assuming the software and hardware hash modes
 		 * agree. The HW may present
@@ -2995,7 +2995,7 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
 			}
 		}
 
-		if (e || !airoha_is(ppe->common.eth, 7552))
+		if (e || !airoha_is(ppe->eth, 7552))
 			goto unlock;
 	}
 
@@ -3049,7 +3049,7 @@ airoha_ppe_foe_l2_flow_commit_entry(struct airoha_ppe *ppe,
 		return 0;
 
 	if (IS_ERR(prev)) {
-		dev_err(ppe->common.eth->dev,
+		dev_err(ppe->eth->dev,
 			"Error inserting L2 flow to rhashtable: %ld\n",
 			PTR_ERR(prev));
 		return PTR_ERR(prev);
@@ -3074,7 +3074,7 @@ static int airoha_ppe_foe_flow_commit_entry(struct airoha_ppe *ppe,
 	e->hash = 0xffff;
 
 	spin_lock_bh(&ppe_lock);
-	if (airoha_is(ppe->common.eth, 7523, 7552))
+	if (airoha_is(ppe->eth, 7523, 7552))
 		hlist_add_head(&e->list, &ppe->pending_flows);
 	else
 		hlist_add_head(&e->list, &ppe->foe_flow[hash]);
@@ -3156,7 +3156,7 @@ static void airoha_ppe_foe_flow_entry_update(struct airoha_ppe *ppe,
 	if (airoha_ppe_foe_read_entry_locked(ppe, e->hash, &hwe))
 		goto unlock;
 
-	if (airoha_is(ppe->common.eth, 7552) &&
+	if (airoha_is(ppe->eth, 7552) &&
 	    (!airoha_ppe_foe_compare_entry(e, &hwe) ||
 	     FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe.ib1) == AIROHA_FOE_STATE_INVALID ||
 	     FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe.ib1) == AIROHA_FOE_STATE_UNBIND)) {
@@ -3501,17 +3501,17 @@ static int airoha_ppe_flow_offload_cmd(struct airoha_eth *eth,
 static int airoha_ppe_flush_sram_entries(struct airoha_ppe *ppe)
 {
 	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
-	struct airoha_foe_entry *hwe = ppe->common.foe;
+	struct airoha_foe_entry *hwe = ppe->foe;
 	int i;
 
-	dev_info(ppe->common.eth->dev, "Flushing %u SRAM entries\n", sram_num_entries);
+	dev_info(ppe->eth->dev, "Flushing %u SRAM entries\n", sram_num_entries);
 	for (i = 0; i < sram_num_entries; i++) {
 		int err;
 
 		memset(&hwe[i], 0, sizeof(*hwe));
 		err = airoha_ppe_foe_commit_sram_entry(ppe, i);
 		if (err) {
-			dev_err(ppe->common.eth->dev,
+			dev_err(ppe->eth->dev,
 				"failed to flush SRAM entry %d, err %d\n",
 				i, err);
 			return err;
@@ -3640,7 +3640,7 @@ error_npu_put:
 int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data)
 {
 	struct airoha_ppe *ppe = dev->priv;
-	struct airoha_eth *eth = ppe->common.eth;
+	struct airoha_eth *eth = ppe->eth;
 	int err = 0;
 
 	/* Netfilter flowtable can try to offload flower rules while not all
@@ -3781,7 +3781,7 @@ void airoha_ppe_put_dev(struct airoha_ppe_dev *dev)
 }
 EXPORT_SYMBOL_GPL(airoha_ppe_put_dev);
 
-static void airoha_ppe_common_init(struct airoha_ppe_common *common,
+static void airoha_ppe_common_init(struct airoha_ppe *common,
 				   struct airoha_eth *eth, void *priv)
 {
 	common->eth = eth;
@@ -3789,7 +3789,7 @@ static void airoha_ppe_common_init(struct airoha_ppe_common *common,
 	common->dev.parent = eth->dev;
 }
 
-static int airoha_ppe_common_alloc_foe(struct airoha_ppe_common *common,
+static int airoha_ppe_common_alloc_foe(struct airoha_ppe *common,
 				       size_t size)
 {
 	struct device *dev = common->eth->dev;
@@ -3803,13 +3803,13 @@ static int airoha_ppe_common_alloc_foe(struct airoha_ppe_common *common,
 	return 0;
 }
 
-static void airoha_ppe_common_enable(struct airoha_ppe_common *common)
+static void airoha_ppe_common_enable(struct airoha_ppe *common)
 {
 	common->dev.enabled = true;
 	common->eth->ppe_dev = &common->dev;
 }
 
-static void airoha_ppe_common_disable(struct airoha_ppe_common *common)
+static void airoha_ppe_common_disable(struct airoha_ppe *common)
 {
 	debugfs_remove_recursive(common->debugfs_dir);
 	common->debugfs_dir = NULL;
@@ -3831,15 +3831,15 @@ static int airoha_ppe_datapath_init(struct airoha_eth *eth)
 		return -ENOMEM;
 	}
 
-	airoha_ppe_common_init(&ppe->common, eth, ppe);
-	ppe->common.dev.ops.setup_tc_block_cb = airoha_ppe_setup_tc_block_cb;
-	ppe->common.dev.ops.check_skb = airoha_ppe_check_skb;
+	airoha_ppe_common_init(ppe, eth, ppe);
+	ppe->dev.ops.setup_tc_block_cb = airoha_ppe_setup_tc_block_cb;
+	ppe->dev.ops.check_skb = airoha_ppe_check_skb;
 	INIT_LIST_HEAD(&ppe->block_cb_list);
 	INIT_HLIST_HEAD(&ppe->pending_flows);
 
 	ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
 	foe_size = ppe_num_entries * AIROHA_FOE_ENTRY_SIZE;
-	err = airoha_ppe_common_alloc_foe(&ppe->common, foe_size);
+	err = airoha_ppe_common_alloc_foe(ppe, foe_size);
 	if (err)
 		return err;
 
@@ -3888,7 +3888,7 @@ static int airoha_ppe_datapath_init(struct airoha_eth *eth)
 		goto error_flow_table_destroy;
 	}
 
-	err = airoha_ppe_debugfs_init(&ppe->common);
+	err = airoha_ppe_debugfs_init(ppe);
 	if (err) {
 		dev_err(eth->dev, "Failed to init PPE debugfs (err: %d)\n", err);
 		goto error_l2_flow_table_destroy;
@@ -3900,7 +3900,7 @@ static int airoha_ppe_datapath_init(struct airoha_eth *eth)
 		airoha_ppe_hw_init(ppe);
 		ppe->offload_setup_done = true;
 	}
-	airoha_ppe_common_enable(&ppe->common);
+	airoha_ppe_common_enable(ppe);
 	airoha_whnat_set_ppe(ppe);
 	dev_info(eth->dev, "PPE Initialization completed successfully\n");
 	return 0;
@@ -3936,7 +3936,7 @@ static void airoha_ppe_datapath_deinit(struct airoha_eth *eth)
 
 	mutex_unlock(&flow_offload_mutex);
 
-	airoha_ppe_common_disable(&eth->ppe->common);
+	airoha_ppe_common_disable(eth->ppe);
 	rhashtable_destroy(&eth->ppe->l2_flows);
 	rhashtable_destroy(&eth->flow_table);
 	eth->ppe = NULL;
@@ -3951,7 +3951,7 @@ static size_t airoha_ppe_v1_foe_size(struct airoha_eth *eth)
 
 static u32 *airoha_ppe_v1_slot(struct airoha_ppe *ppe, u16 hash)
 {
-	return (u32 *)((u8 *)ppe->common.foe +
+	return (u32 *)((u8 *)ppe->foe +
 			 (size_t)hash * AIROHA_FOE_ENTRY_SIZE);
 }
 
@@ -3968,7 +3968,7 @@ void airoha_ppe_v1_read_entry(struct airoha_ppe *ppe, u16 hash,
 
 static bool airoha_ppe_v1_cache_cmd(struct airoha_ppe *ppe, u32 cmd)
 {
-	void __iomem *reg = ppe->common.eth->fe_regs + REG_EN751221_PPE_CACHE_CTL;
+	void __iomem *reg = ppe->eth->fe_regs + REG_EN751221_PPE_CACHE_CTL;
 	u32 val;
 
 	writel(FIELD_PREP(EN751221_PPE_CACHE_CTL_CMD, cmd) |
@@ -3980,20 +3980,20 @@ static bool airoha_ppe_v1_cache_cmd(struct airoha_ppe *ppe, u32 cmd)
 
 static void airoha_ppe_v1_cache_clean(struct airoha_ppe *ppe)
 {
-	u32 gate = airoha_fe_rr(ppe->common.eth, REG_EN751221_PPE_CAH_GATE);
+	u32 gate = airoha_fe_rr(ppe->eth, REG_EN751221_PPE_CAH_GATE);
 
 	if (!(gate & EN751221_PPE_CAH_GATE_EN)) {
-		airoha_fe_wr(ppe->common.eth, REG_EN751221_PPE_CAH_GATE,
+		airoha_fe_wr(ppe->eth, REG_EN751221_PPE_CAH_GATE,
 			     EN751221_PPE_CAH_GATE_DEFAULT);
-		gate = airoha_fe_rr(ppe->common.eth, REG_EN751221_PPE_CAH_GATE);
+		gate = airoha_fe_rr(ppe->eth, REG_EN751221_PPE_CAH_GATE);
 	}
 
-	airoha_fe_wr(ppe->common.eth, REG_EN751221_PPE_CAH_GATE,
+	airoha_fe_wr(ppe->eth, REG_EN751221_PPE_CAH_GATE,
 		     gate & ~EN751221_PPE_CAH_GATE_EN);
 	if (!airoha_ppe_v1_cache_cmd(ppe, 4))
-		dev_warn(ppe->common.eth->dev,
+		dev_warn(ppe->eth->dev,
 			 "PPE cache clear-all timed out\n");
-	airoha_fe_wr(ppe->common.eth, REG_EN751221_PPE_CAH_GATE,
+	airoha_fe_wr(ppe->eth, REG_EN751221_PPE_CAH_GATE,
 		     gate | EN751221_PPE_CAH_GATE_EN);
 }
 
@@ -4250,7 +4250,7 @@ static void airoha_ppe_v1_commit_entry(struct airoha_ppe *ppe,
 				    const struct airoha_foe_entry *lookup_raw)
 {
 	u32 *slot = airoha_ppe_v1_slot(ppe, hash);
-	u16 timestamp = airoha_fe_rr(ppe->common.eth, REG_FE_FOE_TS) &
+	u16 timestamp = airoha_fe_rr(ppe->eth, REG_FE_FOE_TS) &
 			AIROHA_FOE_IB1_BIND_TIMESTAMP;
 	int i;
 
@@ -4289,7 +4289,7 @@ static void airoha_ppe_v1_commit_entry(struct airoha_ppe *ppe,
 static void airoha_ppe_v1_invalidate_entry(struct airoha_ppe *ppe, u16 hash)
 {
 	if (hash == AIROHA_FOE_V1_INVALID_HASH ||
-	    hash >= ppe->common.eth->soc->ppe_dram_entries)
+	    hash >= ppe->eth->soc->ppe_dram_entries)
 		return;
 	WRITE_ONCE(airoha_ppe_v1_slot(ppe, hash)[0], 0);
 	/* Publish the invalid state before the caller clears the cache. */
@@ -4306,7 +4306,7 @@ static void airoha_ppe_v1_clear_owner(struct airoha_ppe *ppe, u16 hash)
 	struct airoha_flow_table_entry *owner;
 
 	if (hash == AIROHA_FOE_V1_INVALID_HASH ||
-	    hash >= ppe->common.eth->soc->ppe_dram_entries)
+	    hash >= ppe->eth->soc->ppe_dram_entries)
 		return;
 
 	owner = ppe->v1.foe_owner[hash];
@@ -4324,7 +4324,7 @@ static void airoha_ppe_v1_release_flow_slot(struct airoha_ppe *ppe,
 	u16 hash = flow->hash;
 
 	if (hash == AIROHA_FOE_V1_INVALID_HASH ||
-	    hash >= ppe->common.eth->soc->ppe_dram_entries ||
+	    hash >= ppe->eth->soc->ppe_dram_entries ||
 	    ppe->v1.foe_owner[hash] != flow) {
 		flow->hash = AIROHA_FOE_V1_INVALID_HASH;
 		flow->v1_ingress_gem = AIROHA_PPE_RX_GEM_NONE;
@@ -4377,7 +4377,7 @@ static bool airoha_ppe_v1_ingress_dev_event(struct airoha_ppe *ppe,
 	     path->ingress_lower_ifindex != dev->ifindex))
 		return false;
 
-	port = airoha_ppe_xpon_port(ppe->common.eth);
+	port = airoha_ppe_xpon_port(ppe->eth);
 	return port && dev_net(netdev_from_priv(port)) == dev_net(dev);
 }
 
@@ -4448,7 +4448,7 @@ void airoha_whnat_invalidate_vif(struct airoha_ppe *ppe, int idx)
 {
 	struct airoha_flow_table_entry *flow, *tmp;
 
-	if (ppe->common.eth->soc->foe_format != AIROHA_FOE_FORMAT_V1) {
+	if (ppe->eth->soc->foe_format != AIROHA_FOE_FORMAT_V1) {
 		u32 i;
 
 		spin_lock_bh(&ppe_lock);
@@ -4506,7 +4506,7 @@ static u16 airoha_ppe_v1_find_bind_way(struct airoha_ppe *ppe,
 	for (i = 0; i < ARRAY_SIZE(way); i++) {
 		struct airoha_flow_table_entry *owner;
 
-		if (way[i] >= ppe->common.eth->soc->ppe_dram_entries)
+		if (way[i] >= ppe->eth->soc->ppe_dram_entries)
 			continue;
 		airoha_ppe_v1_read_entry(ppe, way[i], &raw[i]);
 		state[i] = airoha_ppe_v1_raw_state(&raw[i]);
@@ -4529,7 +4529,7 @@ static u16 airoha_ppe_v1_find_bind_way(struct airoha_ppe *ppe,
 	 * logical tuple from flow->data instead.
 	 */
 	for (i = 0; i < ARRAY_SIZE(way); i++) {
-		if (way[i] >= ppe->common.eth->soc->ppe_dram_entries ||
+		if (way[i] >= ppe->eth->soc->ppe_dram_entries ||
 		    ppe->v1.foe_owner[way[i]])
 			continue;
 
@@ -4929,7 +4929,7 @@ airoha_ppe_v1_l2_subflow(struct airoha_ppe *ppe,
 	list_add_tail(&flow->v1_list, &ppe->v1.flows);
 	parent->v1_children++;
 	ppe->v1.l2_subflows++;
-	dev_dbg(ppe->common.eth->dev,
+	dev_dbg(ppe->eth->dev,
 		"L2 subflow %pM -> %pM vlan %u pppoe %u/%04x children %u\n",
 		tuple->smac, tuple->dmac, tuple->vlan, tuple->pppoe,
 		tuple->pppoe_sid, parent->v1_children);
@@ -4951,7 +4951,7 @@ static void airoha_ppe_v1_rx_check(struct airoha_ppe *ppe, struct sk_buff *skb,
 	diag = READ_ONCE(ppe->v1.diag_enabled);
 	if (diag && reason < ARRAY_SIZE(ppe->v1.rx_reason[dir]))
 		atomic_inc(&ppe->v1.rx_reason[dir][reason]);
-	if (hash >= ppe->common.eth->soc->ppe_dram_entries) {
+	if (hash >= ppe->eth->soc->ppe_dram_entries) {
 		if (diag)
 			atomic_inc(&ppe->v1.rx_bad_hash[dir]);
 		return;
@@ -4980,7 +4980,7 @@ static void airoha_ppe_v1_rx_check(struct airoha_ppe *ppe, struct sk_buff *skb,
 		return;
 
 	spin_lock_bh(&ppe->v1.lock);
-	if (READ_ONCE(ppe->common.eth->xpon_vlan_updating))
+	if (READ_ONCE(ppe->eth->xpon_vlan_updating))
 		goto out;
 	list_for_each_entry(flow, &ppe->v1.flows, v1_list) {
 		if (flow->v1_dead ||
@@ -5052,7 +5052,7 @@ static void airoha_ppe_check_skb_reason(struct airoha_ppe_dev *ppe_dev,
 {
 	struct airoha_ppe *ppe = ppe_dev->priv;
 
-	if (ppe->common.eth->soc->foe_format == AIROHA_FOE_FORMAT_V1)
+	if (ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1)
 		airoha_ppe_v1_rx_check(ppe, skb, hash, reason, ingress_gem);
 }
 
@@ -5071,14 +5071,14 @@ static void airoha_ppe_v1_flush(struct airoha_ppe *ppe)
 	list_for_each_entry_safe(flow, tmp, &free_list, v1_list) {
 		/* Subflows are never in the cookie table. */
 		if (!flow->v1_parent)
-			rhashtable_remove_fast(&ppe->common.eth->flow_table,
+			rhashtable_remove_fast(&ppe->eth->flow_table,
 					       &flow->node,
 					       airoha_flow_table_params);
 		list_del(&flow->v1_list);
 		airoha_ppe_v1_free_flow(flow);
 	}
 
-	memset(ppe->common.foe, 0, airoha_ppe_v1_foe_size(ppe->common.eth));
+	memset(ppe->foe, 0, airoha_ppe_v1_foe_size(ppe->eth));
 	/* Publish the cleared table before invalidating the lookup cache. */
 	dma_wmb();
 	airoha_ppe_v1_cache_clean(ppe);
@@ -5116,7 +5116,7 @@ static void airoha_ppe_v1_flush_owner(struct airoha_ppe *ppe,
 
 	list_for_each_entry_safe(flow, tmp, &free_list, v1_list) {
 		if (!flow->v1_parent)
-			rhashtable_remove_fast(&ppe->common.eth->flow_table,
+			rhashtable_remove_fast(&ppe->eth->flow_table,
 					       &flow->node,
 					       airoha_flow_table_params);
 		list_del(&flow->v1_list);
@@ -5157,14 +5157,14 @@ static void airoha_ppe_v1_flush_owner(struct airoha_ppe *ppe,
 
 static void airoha_ppe_v1_set_flow_profile(struct airoha_ppe *ppe)
 {
-	airoha_fe_wr(ppe->common.eth, REG_PPE_PPE_FLOW_CFG(0),
+	airoha_fe_wr(ppe->eth, REG_PPE_PPE_FLOW_CFG(0),
 		     EN751221_PPE_FLOW_CFG_TYPE3 |
 		     PPE_FLOW_CFG_IP_PROTO_BLACKLIST_MASK);
 }
 
 static void airoha_ppe_v1_hw_init(struct airoha_ppe *ppe)
 {
-	struct airoha_eth *eth = ppe->common.eth;
+	struct airoha_eth *eth = ppe->eth;
 	u32 dram_num_entries;
 	u32 tb_cfg;
 
@@ -5183,11 +5183,11 @@ static void airoha_ppe_v1_hw_init(struct airoha_ppe *ppe)
 		     EN751221_PPE_CAH_GATE_DEFAULT);
 	airoha_ppe_v1_cache_clean(ppe);
 
-	memset(ppe->common.foe, 0, airoha_ppe_v1_foe_size(eth));
+	memset(ppe->foe, 0, airoha_ppe_v1_foe_size(eth));
 	dma_wmb();
 
 	airoha_fe_wr(eth, REG_PPE_TB_BASE(0),
-		     lower_32_bits(ppe->common.foe_dma));
+		     lower_32_bits(ppe->foe_dma));
 	tb_cfg = PPE_TB_CFG_AGE_TCP_FIN_MASK | PPE_TB_CFG_AGE_UDP_MASK |
 		 PPE_TB_CFG_AGE_TCP_MASK | PPE_TB_CFG_AGE_UNBIND_MASK |
 		 PPE_TB_CFG_AGE_NON_L4_MASK |
@@ -5235,7 +5235,7 @@ static void airoha_ppe_v1_hw_init(struct airoha_ppe *ppe)
 
 static int airoha_ppe_v1_engine_set(struct airoha_ppe *ppe, bool enable)
 {
-	void __iomem *reg = ppe->common.eth->fe_regs + REG_PPE_GLO_CFG(0);
+	void __iomem *reg = ppe->eth->fe_regs + REG_PPE_GLO_CFG(0);
 	u32 val;
 
 	if (enable) {
@@ -5282,7 +5282,7 @@ static void airoha_ppe_v1_set_gdm_ingress(struct airoha_ppe *ppe, int gdm,
 	 * HWNAT is enabled (the observed low word is 0x4444). Keep this an
 	 * RMW so EN751221 special-tag/UNTAG state in the upper bits survives.
 	 */
-	airoha_fe_rmw(ppe->common.eth, REG_GDM_FWD_CFG(gdm), mask, val);
+	airoha_fe_rmw(ppe->eth, REG_GDM_FWD_CFG(gdm), mask, val);
 }
 
 static int airoha_ppe_v1_engine_arm(struct airoha_ppe *ppe)
@@ -5298,13 +5298,13 @@ static int airoha_ppe_v1_engine_arm(struct airoha_ppe *ppe)
 		 * ingress paths whenever a flow block binds.
 		 */
 		airoha_ppe_v1_set_gdm_ingress(ppe, 1,
-					      ppe->common.eth->soc->ppe_fport);
+					      ppe->eth->soc->ppe_fport);
 		airoha_ppe_v1_set_gdm_ingress(ppe, 2,
-					      ppe->common.eth->soc->ppe_fport);
+					      ppe->eth->soc->ppe_fport);
 		return 0;
 	}
 
-	airoha_fe_wr(ppe->common.eth, REG_PPE_TB_CFG(0),
+	airoha_fe_wr(ppe->eth, REG_PPE_TB_CFG(0),
 		     FIELD_PREP(PPE_TB_CFG_HASH_MODE_MASK, 3) |
 		     FIELD_PREP(PPE_TB_CFG_KEEPALIVE_MASK, 3) |
 		     PPE_TB_CFG_AGE_TCP_FIN_MASK | PPE_TB_CFG_AGE_UDP_MASK |
@@ -5313,7 +5313,7 @@ static int airoha_ppe_v1_engine_arm(struct airoha_ppe *ppe)
 		     FIELD_PREP(PPE_TB_CFG_SEARCH_MISS_MASK, 3) |
 		     PPE_TB_ENTRY_SIZE_MASK |
 		     FIELD_PREP(PPE_DRAM_TB_NUM_ENTRY_MASK, 4));
-	airoha_fe_wr(ppe->common.eth, REG_PPE_KEEPALIVE(0),
+	airoha_fe_wr(ppe->eth, REG_PPE_KEEPALIVE(0),
 		     FIELD_PREP(PPE_KEEPALIVE_UDP_MASK, 1) |
 		     FIELD_PREP(PPE_KEEPALIVE_TCP_MASK, 1) |
 		     FIELD_PREP(PPE_KEEPALIVE_NTU_MASK, 1));
@@ -5323,25 +5323,25 @@ static int airoha_ppe_v1_engine_arm(struct airoha_ppe *ppe)
 	 * stock module only calls SetGdmaFwd(1) after cache, FoE/table state,
 	 * protocol parsing and the PPE engine itself are ready.
 	 */
-	airoha_fe_wr(ppe->common.eth, REG_EN751221_PPE_CAH_GATE,
+	airoha_fe_wr(ppe->eth, REG_EN751221_PPE_CAH_GATE,
 		     EN751221_PPE_CAH_GATE_DEFAULT);
 	airoha_ppe_v1_set_flow_profile(ppe);
-	airoha_fe_wr(ppe->common.eth, REG_PPE_VPM_TPID(0), ETH_P_8021Q);
-	airoha_fe_wr(ppe->common.eth, REG_CDM_VLAN_CTRL(1),
+	airoha_fe_wr(ppe->eth, REG_PPE_VPM_TPID(0), ETH_P_8021Q);
+	airoha_fe_wr(ppe->eth, REG_CDM_VLAN_CTRL(1),
 		     FIELD_PREP(CDM_VLAN_MASK, ETH_P_8021Q) | STAG_EN);
 
 	/* SetGdmaFwd() in the stock module writes PPE_DFT_CPORT = 0x500. */
-	airoha_fe_wr(ppe->common.eth, REG_PPE_DFT_CPORT_BASE(0),
+	airoha_fe_wr(ppe->eth, REG_PPE_DFT_CPORT_BASE(0),
 		     FIELD_PREP(DFT_CPORT_MASK(2),
-				ppe->common.eth->soc->ppe_cpu_fport[1]));
+				ppe->eth->soc->ppe_cpu_fport[1]));
 
 	err = airoha_ppe_v1_engine_set(ppe, true);
 	if (err)
 		return err;
 
 	/* GDM redirection is deliberately the last arm step. */
-	airoha_ppe_v1_set_gdm_ingress(ppe, 1, ppe->common.eth->soc->ppe_fport);
-	airoha_ppe_v1_set_gdm_ingress(ppe, 2, ppe->common.eth->soc->ppe_fport);
+	airoha_ppe_v1_set_gdm_ingress(ppe, 1, ppe->eth->soc->ppe_fport);
+	airoha_ppe_v1_set_gdm_ingress(ppe, 2, ppe->eth->soc->ppe_fport);
 	WRITE_ONCE(ppe->v1.armed, true);
 	return 0;
 }
@@ -5352,8 +5352,8 @@ static void airoha_ppe_v1_engine_disarm(struct airoha_ppe *ppe)
 		return;
 
 	/* Restore the CPU ingress paths while preserving STAG/UNTAG state. */
-	airoha_ppe_v1_set_gdm_ingress(ppe, 1, ppe->common.eth->soc->ppe_cpu_fport[0]);
-	airoha_ppe_v1_set_gdm_ingress(ppe, 2, ppe->common.eth->soc->ppe_cpu_fport[1]);
+	airoha_ppe_v1_set_gdm_ingress(ppe, 1, ppe->eth->soc->ppe_cpu_fport[0]);
+	airoha_ppe_v1_set_gdm_ingress(ppe, 2, ppe->eth->soc->ppe_cpu_fport[1]);
 	WRITE_ONCE(ppe->v1.armed, false);
 	airoha_ppe_v1_flush(ppe);
 	airoha_ppe_v1_engine_set(ppe, false);
@@ -5393,7 +5393,7 @@ static int airoha_ppe_v1_flow_set_output(struct airoha_ppe *ppe,
 
 	put_unaligned_be32(l2[1], dmac);
 	put_unaligned_be16(FIELD_GET(AIROHA_FOE_L2_DMAC_LO, l2[2]), dmac + 4);
-	if (airoha_is(ppe->common.eth, 7528) &&
+	if (airoha_is(ppe->eth, 7528) &&
 	    !airoha_ppe_get_wdma_info(odev, dmac, &info)) {
 		u8 ring = info.idx * 2 + info.queue;
 		u32 *data = airoha_foe_v1_data(entry);
@@ -5483,7 +5483,7 @@ static int airoha_ppe_v1_flow_set_output(struct airoha_ppe *ppe,
 		airoha_foe_v1_entry_set_pse_port(entry, AIROHA_FOE_V1_FP_QDMA_LAN);
 		airoha_foe_v1_entry_set_queue(entry, 0);
 		*data &= ~(AIROHA_FOE_V1_SHAPER_ID | AIROHA_FOE_V1_CHANNEL);
-		if (airoha_is(ppe->common.eth, 7528))
+		if (airoha_is(ppe->eth, 7528))
 			*data |= FIELD_PREP(AIROHA_FOE_V1_CHANNEL, 1);
 		return 0;
 	}
@@ -5493,7 +5493,7 @@ static int airoha_ppe_v1_flow_set_output(struct airoha_ppe *ppe,
 	 * intercepts channel 0 (WDMA1 RX1) even for direct GDM1 PPE entries.
 	 * Use channel 1 (wired GDM1/GSW) for all non-WDMA GDM1 egress flows.
 	 */
-	if (airoha_is(ppe->common.eth, 7528) &&
+	if (airoha_is(ppe->eth, 7528) &&
 	    gdm->port->id == FE_PSE_PORT_GDM1) {
 		u32 *data = airoha_foe_v1_data(entry);
 
@@ -5571,7 +5571,7 @@ static int airoha_ppe_v1_l2_flow_replace(struct airoha_ppe *ppe,
 		}
 	}
 
-	err = airoha_ppe_vlan_path(ppe->common.eth, rule, odev, true, &vlan_path, idev);
+	err = airoha_ppe_vlan_path(ppe->eth, rule, odev, true, &vlan_path, idev);
 	if (err)
 		return err;
 	if (airoha_ppe_vlan_affected(&vlan_path)) {
@@ -5621,14 +5621,14 @@ static int airoha_ppe_v1_l2_flow_replace(struct airoha_ppe *ppe,
 		dev_hold(odev);
 	}
 
-	err = rhashtable_insert_fast(&ppe->common.eth->flow_table, &flow->node,
+	err = rhashtable_insert_fast(&ppe->eth->flow_table, &flow->node,
 				     airoha_flow_table_params);
 	if (err) {
 		airoha_ppe_v1_free_flow(flow);
 		return err;
 	}
 
-	dev_dbg(ppe->common.eth->dev,
+	dev_dbg(ppe->eth->dev,
 		"L2 flow %pM -> %pM vlan %u out %s push %u/%u ib2 %08x l2 %08x\n",
 		flow->v1_l2_smac, flow->v1_l2_dmac, vlan, netdev_name(odev),
 		vlan_push, vlan_id, *airoha_foe_v1_ib2(&flow->data),
@@ -5664,7 +5664,7 @@ static int airoha_ppe_v1_flow_offload_replace(struct airoha_ppe *ppe,
 
 	if (!ppe)
 		return -EOPNOTSUPP;
-	if (rhashtable_lookup(&ppe->common.eth->flow_table, &cls->cookie,
+	if (rhashtable_lookup(&ppe->eth->flow_table, &cls->cookie,
 			      airoha_flow_table_params))
 		return -EEXIST;
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ETH_ADDRS) &&
@@ -5805,9 +5805,9 @@ static int airoha_ppe_v1_flow_offload_replace(struct airoha_ppe *ppe,
 		return -EOPNOTSUPP;
 	}
 
-	err = airoha_ppe_vlan_path(ppe->common.eth, rule, odev, false, &vlan_path, idev);
+	err = airoha_ppe_vlan_path(ppe->eth, rule, odev, false, &vlan_path, idev);
 	if (err) {
-		dev_dbg(ppe->common.eth->dev,
+		dev_dbg(ppe->eth->dev,
 			"FoE v1 VLAN path rejected: cookie=%lx in=%s out=%s err=%d\n",
 			cls->cookie, idev ? idev->name : "none",
 			odev ? odev->name : "none", err);
@@ -5852,7 +5852,7 @@ static int airoha_ppe_v1_flow_offload_replace(struct airoha_ppe *ppe,
 					    vlan_prio, &xpon, vlan_path.egress_xpon,
 					    &endpoint);
 	if (err) {
-		dev_dbg(ppe->common.eth->dev,
+		dev_dbg(ppe->eth->dev,
 			"FoE v1 output rejected: cookie=%lx out=%s vid=%u err=%d\n",
 			cls->cookie, odev ? odev->name : "none", vlan_id, err);
 		return err;
@@ -5887,7 +5887,7 @@ static int airoha_ppe_v1_flow_offload_replace(struct airoha_ppe *ppe,
 		dev_hold(odev);
 	}
 
-	err = rhashtable_insert_fast(&ppe->common.eth->flow_table, &flow->node,
+	err = rhashtable_insert_fast(&ppe->eth->flow_table, &flow->node,
 				     airoha_flow_table_params);
 	if (err) {
 		airoha_ppe_v1_free_flow(flow);
@@ -5908,7 +5908,7 @@ static int airoha_ppe_v1_flow_offload_destroy(struct airoha_ppe *ppe,
 	if (!ppe)
 		return -EOPNOTSUPP;
 
-	flow = rhashtable_lookup(&ppe->common.eth->flow_table, &cls->cookie,
+	flow = rhashtable_lookup(&ppe->eth->flow_table, &cls->cookie,
 				 airoha_flow_table_params);
 	if (!flow)
 		return -ENOENT;
@@ -5921,7 +5921,7 @@ static int airoha_ppe_v1_flow_offload_destroy(struct airoha_ppe *ppe,
 	list_del_init(&flow->v1_list);
 	spin_unlock_bh(&ppe->v1.lock);
 
-	rhashtable_remove_fast(&ppe->common.eth->flow_table, &flow->node,
+	rhashtable_remove_fast(&ppe->eth->flow_table, &flow->node,
 			       airoha_flow_table_params);
 	airoha_ppe_v1_free_flow(flow);
 
@@ -5951,7 +5951,7 @@ static unsigned long airoha_ppe_v1_flow_lastused(struct airoha_ppe *ppe,
 		flow->v1_xpon_dev = NULL;
 	}
 	if (!READ_ONCE(ppe->v1.armed) || hash == AIROHA_FOE_V1_INVALID_HASH ||
-	    hash >= ppe->common.eth->soc->ppe_dram_entries ||
+	    hash >= ppe->eth->soc->ppe_dram_entries ||
 	    ppe->v1.foe_owner[hash] != flow)
 		return flow->v1_lastused;
 
@@ -5963,7 +5963,7 @@ static unsigned long airoha_ppe_v1_flow_lastused(struct airoha_ppe *ppe,
 		return flow->v1_lastused;
 
 	/* The FE clock counts seconds and wraps at the timestamp width. */
-	now = airoha_fe_rr(ppe->common.eth, REG_FE_FOE_TS);
+	now = airoha_fe_rr(ppe->eth, REG_FE_FOE_TS);
 	idle = (now - FIELD_GET(AIROHA_FOE_IB1_BIND_TIMESTAMP, ib1)) &
 	       AIROHA_FOE_IB1_BIND_TIMESTAMP;
 	lastused = jiffies - idle * HZ;
@@ -5982,7 +5982,7 @@ static int airoha_ppe_v1_flow_offload_stats(struct airoha_ppe *ppe,
 	if (!ppe)
 		return -EOPNOTSUPP;
 
-	flow = rhashtable_lookup_fast(&ppe->common.eth->flow_table,
+	flow = rhashtable_lookup_fast(&ppe->eth->flow_table,
 				      &cls->cookie, airoha_flow_table_params);
 	if (!flow)
 		return -ENOENT;
@@ -6040,11 +6040,11 @@ static int airoha_ppe_tc_block_cb(enum tc_setup_type type, void *type_data,
 	if (!ppe || type != TC_SETUP_CLSFLOWER)
 		return -EOPNOTSUPP;
 
-	if (ppe->common.eth->soc->foe_format != AIROHA_FOE_FORMAT_V1)
-		return airoha_ppe_setup_tc_block_cb(&ppe->common.dev, type_data);
+	if (ppe->eth->soc->foe_format != AIROHA_FOE_FORMAT_V1)
+		return airoha_ppe_setup_tc_block_cb(&ppe->dev, type_data);
 
 	mutex_lock(&flow_offload_mutex);
-	ret = airoha_ppe_flow_offload_cmd(ppe->common.eth, dev, type_data, priv);
+	ret = airoha_ppe_flow_offload_cmd(ppe->eth, dev, type_data, priv);
 	mutex_unlock(&flow_offload_mutex);
 	return ret;
 }
@@ -6070,7 +6070,7 @@ static int airoha_ppe_setup_tc_block(struct airoha_ppe *ppe,
 			return 0;
 		}
 		err = 0;
-		if (ppe->common.eth->soc->foe_format == AIROHA_FOE_FORMAT_V1)
+		if (ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1)
 			err = airoha_ppe_v1_engine_arm(ppe);
 		if (err)
 			return err;
@@ -6086,7 +6086,7 @@ static int airoha_ppe_setup_tc_block(struct airoha_ppe *ppe,
 		if (IS_ERR(block_cb)) {
 			kfree(priv);
 			if (list_empty(&ppe->block_cb_list) &&
-			    !ppe->common.eth->soc->ppe_datapath)
+			    !ppe->eth->soc->ppe_datapath)
 				airoha_ppe_v1_engine_disarm(ppe);
 			return PTR_ERR(block_cb);
 		}
@@ -6100,14 +6100,14 @@ static int airoha_ppe_setup_tc_block(struct airoha_ppe *ppe,
 			return -ENOENT;
 		if (!flow_block_cb_decref(block_cb)) {
 			priv = flow_block_cb_priv(block_cb);
-			if (ppe->common.eth->soc->foe_format ==
+			if (ppe->eth->soc->foe_format ==
 			    AIROHA_FOE_FORMAT_V1)
 				airoha_ppe_v1_flush_owner(ppe, priv);
 			flow_block_cb_remove(block_cb, offload);
 			list_del(&block_cb->driver_list);
 		}
 		if (list_empty(&ppe->block_cb_list) &&
-		    !ppe->common.eth->soc->ppe_datapath)
+		    !ppe->eth->soc->ppe_datapath)
 			airoha_ppe_v1_engine_disarm(ppe);
 		return 0;
 	default:
@@ -6226,8 +6226,8 @@ static int airoha_ppe_v1_init(struct airoha_eth *eth)
 	if (!ppe)
 		return -ENOMEM;
 
-	airoha_ppe_common_init(&ppe->common, eth, ppe);
-	err = airoha_ppe_common_alloc_foe(&ppe->common, foe_size);
+	airoha_ppe_common_init(ppe, eth, ppe);
+	err = airoha_ppe_common_alloc_foe(ppe, foe_size);
 	if (err)
 		return err;
 
@@ -6247,14 +6247,14 @@ static int airoha_ppe_v1_init(struct airoha_eth *eth)
 
 	airoha_ppe_hw_init(ppe);
 
-	ppe->common.dev.ops.check_skb_reason = airoha_ppe_check_skb_reason;
-	ppe->common.dev.ops.setup_tc = airoha_ppe_setup_tc;
+	ppe->dev.ops.check_skb_reason = airoha_ppe_check_skb_reason;
+	ppe->dev.ops.setup_tc = airoha_ppe_setup_tc;
 
-	if (airoha_ppe_debugfs_init(&ppe->common))
+	if (airoha_ppe_debugfs_init(ppe))
 		dev_warn(dev, "failed to initialize generation-1 PPE debugfs\n");
 
 	eth->ppe = ppe;
-	airoha_ppe_common_enable(&ppe->common);
+	airoha_ppe_common_enable(ppe);
 
 	ppe->v1.netdev_nb.notifier_call = airoha_ppe_v1_netdev_event;
 	err = register_netdevice_notifier(&ppe->v1.netdev_nb);
@@ -6268,14 +6268,14 @@ static int airoha_ppe_v1_init(struct airoha_eth *eth)
 	}
 
 	dev_info(dev, "PPE FoE table at %pad, %u entries\n",
-		 &ppe->common.foe_dma, dram_entries);
+		 &ppe->foe_dma, dram_entries);
 	airoha_whnat_set_ppe(ppe);
 	return 0;
 
 error_notifier:
 	unregister_netdevice_notifier(&ppe->v1.netdev_nb);
 error_disable:
-	airoha_ppe_common_disable(&ppe->common);
+	airoha_ppe_common_disable(ppe);
 	eth->ppe = NULL;
 	rhashtable_destroy(&eth->flow_table);
 
@@ -6295,7 +6295,7 @@ static void airoha_ppe_v1_deinit(struct airoha_eth *eth)
 		airoha_ppe_v1_engine_disarm(ppe);
 	else
 		airoha_ppe_v1_flush(ppe);
-	airoha_ppe_common_disable(&ppe->common);
+	airoha_ppe_common_disable(ppe);
 	rhashtable_destroy(&eth->flow_table);
 	eth->ppe = NULL;
 }

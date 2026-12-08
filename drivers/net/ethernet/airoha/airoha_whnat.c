@@ -105,7 +105,7 @@ void airoha_whnat_set_ppe(struct airoha_ppe *ppe)
 {
 	int err;
 
-	if (!airoha_whnat_supported(ppe->common.eth))
+	if (!airoha_whnat_supported(ppe->eth))
 		return;
 
 	rcu_assign_pointer(active_ppe, ppe);
@@ -330,7 +330,7 @@ bool airoha_whnat_upstream_early(struct sk_buff *skb)
 	qdma = rcu_dereference_bh(active_qdma);
 	if (!ppe || !qdma)
 		goto out;
-	if (ppe->common.eth->soc->foe_format == AIROHA_FOE_FORMAT_V1 ?
+	if (ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1 ?
 	    !READ_ONCE(ppe->v1.armed) : !READ_ONCE(ppe->offload_setup_done))
 		goto out;
 
@@ -375,7 +375,7 @@ void airoha_npu_rx_skb(struct sk_buff *skb, struct napi_struct *napi,
 	rcu_read_lock_bh();
 	ppe = rcu_dereference_bh(active_ppe);
 	dev = rcu_dereference_bh(vifs[vif]);
-	if (!ppe || !airoha_is(ppe->common.eth, 7523) ||
+	if (!ppe || !airoha_is(ppe->eth, 7523) ||
 	    !dev || !netif_running(dev)) {
 		rcu_read_unlock_bh();
 		goto drop;
@@ -387,7 +387,7 @@ void airoha_npu_rx_skb(struct sk_buff *skb, struct napi_struct *napi,
 	    (reason == AIROHA_PPE_CPU_REASON_FOE_UNHIT ||
 	     reason == AIROHA_PPE_CPU_REASON_HIT_UNBIND ||
 	     reason == AIROHA_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED))
-		airoha_ppe_check_skb(&ppe->common.dev, skb, hash, true);
+		airoha_ppe_check_skb(&ppe->dev, skb, hash, true);
 	/* This packet has already visited the PPE; bypass the mt76 ingress hook. */
 	napi_gro_receive(napi, skb);
 	rcu_read_unlock_bh();
@@ -491,7 +491,7 @@ bool airoha_whnat_rx(struct sk_buff *skb, struct napi_struct *napi,
 
 	rcu_read_lock_bh();
 	ppe = rcu_dereference_bh(active_ppe);
-	if (!ppe || (airoha_is(ppe->common.eth, 7523) && qdma_id)) {
+	if (!ppe || (airoha_is(ppe->eth, 7523) && qdma_id)) {
 		rcu_read_unlock_bh();
 		return false;
 	}
@@ -528,14 +528,21 @@ bool airoha_whnat_rx(struct sk_buff *skb, struct napi_struct *napi,
 			dev_queue_xmit(skb);
 		}
 	} else {
-		skb->protocol = eth_type_trans(skb, dev);
 		/* Learn against the original vif, after removing its private tag. */
-		if (airoha_is(ppe->common.eth, 7523) &&
-		    hash != EN7523_AIROHA_RXD4_FOE_ENTRY_INVALID &&
-		    (reason == AIROHA_PPE_CPU_REASON_FOE_UNHIT ||
-		     reason == AIROHA_PPE_CPU_REASON_HIT_UNBIND ||
-		     reason == AIROHA_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED))
-			airoha_ppe_check_skb(&ppe->common.dev, skb, hash, true);
+		if (ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1) {
+			airoha_ppe_dev_check_skb_reason(ppe->eth->ppe_dev,
+							skb, hash, reason,
+							AIROHA_PPE_RX_GEM_NONE);
+			skb->protocol = eth_type_trans(skb, dev);
+		} else {
+			skb->protocol = eth_type_trans(skb, dev);
+			if (airoha_is(ppe->eth, 7523) &&
+			    hash != EN7523_AIROHA_RXD4_FOE_ENTRY_INVALID &&
+			    (reason == AIROHA_PPE_CPU_REASON_FOE_UNHIT ||
+			     reason == AIROHA_PPE_CPU_REASON_HIT_UNBIND ||
+			     reason == AIROHA_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED))
+				airoha_ppe_check_skb(&ppe->dev, skb, hash, true);
+		}
 		atomic_inc(&returned);
 		/* Below the mt76 hook: this frame is never offered again. */
 		napi_gro_receive(napi, skb);

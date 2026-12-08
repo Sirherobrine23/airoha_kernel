@@ -857,6 +857,11 @@ static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 
 	if (hash != ERX_PPE_ENTRY_MASK)
 		skb_set_hash(skb, jhash_1word(hash, 0), PKT_HASH_TYPE_L4);
+
+	if (unlikely(batch || reason == CRSN_22) &&
+	    airoha_whnat_rx(skb, &q->napi, qdma_id, sport, reason, hash, batch))
+		return;
+
 	airoha_ppe_dev_check_skb_reason(eth->ppe_dev, skb, hash, reason,
 					ingress_gem);
 
@@ -867,10 +872,6 @@ static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 	    airoha_xpon_receive_data(port, skb,
 				     FIELD_GET(ERX_XPON_CHANNEL_MASK, msg0),
 				     FIELD_GET(ERX_XPON_GEM_MASK, msg0)))
-		return;
-
-	if (unlikely(batch || reason == CRSN_22) &&
-	    airoha_whnat_rx(skb, &q->napi, qdma_id, sport, reason, hash, batch))
 		return;
 
 	if (unlikely(IS_ERR(port))) {
@@ -3197,7 +3198,7 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 			    test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) &&
 			    airoha_xpon_mode_is_itu(READ_ONCE(dev->xpon_mode)))
 				ingress_gem = FIELD_GET(EN7523_QDMA_ETH_RXMSG_GEM_MASK, msg0);
-			airoha_ppe_check_xpon_skb(&eth->ppe->common.dev, q->skb, hash,
+			airoha_ppe_check_xpon_skb(&eth->ppe->dev, q->skb, hash,
 						  ingress_gem);
 		}
 
@@ -8335,7 +8336,7 @@ static int airoha_dev_setup_tc_block_cb(enum tc_setup_type type,
 
 	switch (type) {
 	case TC_SETUP_CLSFLOWER:
-		return airoha_ppe_setup_tc_block_cb(&eth->ppe->common.dev, type_data);
+		return airoha_ppe_setup_tc_block_cb(&eth->ppe->dev, type_data);
 	case TC_SETUP_CLSMATCHALL:
 		return airoha_dev_tc_matchall(netdev, type_data);
 	default:
