@@ -790,9 +790,14 @@ __mtk_wed_detach(struct mtk_wed_device *dev)
 static void
 mtk_wed_detach(struct mtk_wed_device *dev)
 {
+	struct airoha_eth *eth = dev->hw ? dev->hw->airoha : NULL;
+
 	mutex_lock(&hw_lock);
 	__mtk_wed_detach(dev);
 	mutex_unlock(&hw_lock);
+
+	if (eth)
+		airoha_whnat_wed_detach(eth);
 }
 
 /* -------------------------------------------------------------------------
@@ -1334,6 +1339,8 @@ out:
 	if (ret) {
 		dev_err(dev->hw->dev, "failed to attach wed device\n");
 		__mtk_wed_detach(dev);
+	} else {
+		airoha_whnat_wed_attach(hw->airoha);
 	}
 unlock:
 	mutex_unlock(&hw_lock);

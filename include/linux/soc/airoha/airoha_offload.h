@@ -398,17 +398,8 @@ static inline void airoha_npu_wlan_disable_irq(struct airoha_npu *npu, int q)
 #endif
 
 #if (IS_BUILTIN(CONFIG_NET_AIROHA) || IS_MODULE(CONFIG_NET_AIROHA))
-int airoha_whnat_register_vif(struct net_device *dev);
-void airoha_whnat_unregister_vif(struct net_device *dev);
 bool airoha_whnat_upstream_early(struct sk_buff *skb);
 #else
-static inline int airoha_whnat_register_vif(struct net_device *dev)
-{
-	return -1;
-};
-static inline void airoha_whnat_unregister_vif(struct net_device *dev)
-{
-};
 static inline bool airoha_whnat_upstream_early(struct sk_buff *skb)
 {
 	return false;

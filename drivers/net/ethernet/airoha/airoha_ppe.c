@@ -4,6 +4,8 @@
  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
  */
 
+#include <linux/etherdevice.h>
+#include <linux/if_arp.h>
 #include <linux/ip.h>
 #include <linux/if_vlan.h>
 #include <linux/ipv6.h>
@@ -12,7 +14,9 @@
 #include <linux/rhashtable.h>
 #include <linux/rtnetlink.h>
 #include <linux/slab.h>
+#include <linux/unaligned.h>
 #include <net/addrconf.h>
+#include <net/cfg80211.h>
 #include <net/dsfield.h>
 #include <net/flow_offload.h>
 #include <net/inet_hashtables.h>
@@ -21,17 +25,23 @@
 #include <net/netlink.h>
 #include <net/pkt_cls.h>
 #include <net/route.h>
+#include <net/sch_generic.h>
 #include <uapi/linux/ppp_defs.h>
 
 #include "airoha_regs.h"
 #include "airoha_eth.h"
-#include "airoha_whnat.h"
+
+static void airoha_whnat_set_ppe(struct airoha_ppe *ppe);
+static void airoha_whnat_clear_ppe(struct airoha_ppe *ppe);
+static int airoha_whnat_vif_index(struct airoha_ppe *ppe,
+				  struct net_device *dev);
 
 /* Serialize airoha_gdm_dev flags, QDMA pointer and PPE CPU port
  * configuration.
  */
 DEFINE_MUTEX(flow_offload_mutex);
 static DEFINE_SPINLOCK(ppe_lock);
+static struct airoha_ppe __rcu *whnat_ppe;
 
 static const struct rhashtable_params airoha_flow_table_params = {
 	.head_offset = offsetof(struct airoha_flow_table_entry, node),
@@ -1580,7 +1590,8 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 			u8 pse_port, channel, priority;
 
 			if (airoha_whnat_active())
-				wifi_idx = airoha_whnat_vif_index(netdev);
+				wifi_idx = airoha_whnat_vif_index(eth->ppe,
+								  netdev);
 			if (wifi_idx >= 0) {
 				/* CPU-assisted WiFi egress retains the vif in a VLAN tag. */
 				if (airoha_is(eth, 7523) ||
@@ -4444,7 +4455,7 @@ static int airoha_ppe_v1_netdev_event(struct notifier_block *nb,
  * again. They stay listed, so that the flow table's DESTROY, the flush of
  * their flow block or a full flush still frees them.
  */
-void airoha_whnat_invalidate_vif(struct airoha_ppe *ppe, int idx)
+static void airoha_whnat_invalidate_vif(struct airoha_ppe *ppe, int idx)
 {
 	struct airoha_flow_table_entry *flow, *tmp;
 
@@ -4484,6 +4495,505 @@ void airoha_whnat_invalidate_vif(struct airoha_ppe *ppe, int idx)
 	}
 	airoha_ppe_v1_cache_clean(ppe);
 	spin_unlock_bh(&ppe->v1.lock);
+}
+
+bool airoha_whnat_active(void)
+{
+	struct airoha_ppe *ppe;
+	bool active;
+
+	rcu_read_lock();
+	ppe = rcu_dereference(whnat_ppe);
+	active = ppe && !atomic_read(&ppe->whnat.wed_users);
+	rcu_read_unlock();
+
+	return active;
+}
+
+void airoha_whnat_wed_attach(struct airoha_eth *eth)
+{
+	if (eth && eth->ppe)
+		atomic_inc(&eth->ppe->whnat.wed_users);
+}
+
+void airoha_whnat_wed_detach(struct airoha_eth *eth)
+{
+	if (eth && eth->ppe)
+		atomic_dec_if_positive(&eth->ppe->whnat.wed_users);
+}
+
+void airoha_whnat_complete(void)
+{
+	struct airoha_ppe *ppe;
+
+	rcu_read_lock_bh();
+	ppe = rcu_dereference_bh(whnat_ppe);
+	if (ppe)
+		atomic_inc(&ppe->whnat.completed);
+	rcu_read_unlock_bh();
+}
+
+void airoha_whnat_set_qdma(struct airoha_qdma *qdma)
+{
+	struct airoha_ppe *ppe;
+
+	if (!qdma || !qdma->eth)
+		return;
+
+	ppe = qdma->eth->ppe;
+	if (!ppe)
+		return;
+
+	rcu_assign_pointer(ppe->whnat.qdma, qdma);
+}
+
+void airoha_whnat_clear_qdma(struct airoha_qdma *qdma)
+{
+	struct airoha_ppe *ppe;
+
+	if (!qdma || !qdma->eth)
+		return;
+
+	ppe = qdma->eth->ppe;
+	if (!ppe || rcu_access_pointer(ppe->whnat.qdma) != qdma)
+		return;
+
+	RCU_INIT_POINTER(ppe->whnat.qdma, NULL);
+	synchronize_net();
+}
+
+/* Free a slot. The caller holds ppe->whnat.vif_lock. */
+static void airoha_whnat_release_slot(struct airoha_ppe *ppe, int idx,
+				      bool invalidate)
+{
+	struct net_device *dev;
+
+	dev = rcu_dereference_protected(ppe->whnat.vifs[idx],
+					lockdep_is_held(&ppe->whnat.vif_lock));
+	if (!dev)
+		return;
+
+	RCU_INIT_POINTER(ppe->whnat.vifs[idx], NULL);
+	synchronize_net();
+
+	if (invalidate)
+		airoha_whnat_invalidate_vif(ppe, idx);
+
+	dev_put(dev);
+}
+
+/* Give a WiFi netdev a slot; the slot index tags its frames in the PPE. */
+static int airoha_whnat_register_vif(struct airoha_ppe *ppe,
+				     struct net_device *dev)
+{
+	int i, idx = -ENOSPC;
+
+	if (!dev || !ppe)
+		return -ENODEV;
+
+	mutex_lock(&ppe->whnat.vif_lock);
+	for (i = 0; i < AIROHA_WHNAT_VIFS; i++) {
+		struct net_device *cur;
+
+		cur = rcu_dereference_protected(ppe->whnat.vifs[i],
+						lockdep_is_held(&ppe->whnat.vif_lock));
+		if (cur == dev) {
+			idx = i;
+			goto out;
+		}
+		if (!cur && idx < 0)
+			idx = i;
+	}
+
+	if (idx >= 0) {
+		dev_hold(dev);
+		rcu_assign_pointer(ppe->whnat.vifs[idx], dev);
+	}
+out:
+	mutex_unlock(&ppe->whnat.vif_lock);
+
+	return idx;
+}
+
+static void airoha_whnat_unregister_vif(struct airoha_ppe *ppe,
+					struct net_device *dev)
+{
+	int i;
+
+	if (!dev || !ppe)
+		return;
+
+	mutex_lock(&ppe->whnat.vif_lock);
+	for (i = 0; i < AIROHA_WHNAT_VIFS; i++) {
+		if (rcu_access_pointer(ppe->whnat.vifs[i]) == dev)
+			airoha_whnat_release_slot(ppe, i, true);
+	}
+	mutex_unlock(&ppe->whnat.vif_lock);
+}
+
+static bool airoha_whnat_eligible(struct net_device *dev)
+{
+	struct wireless_dev *wdev = dev->ieee80211_ptr;
+
+	/* Native airoha netdevs have no wireless_dev. */
+	if (!wdev || dev->type != ARPHRD_ETHER ||
+	    netdev_uses_dsa(dev) || dsa_user_dev_check(dev))
+		return false;
+
+	return wdev->iftype == NL80211_IFTYPE_AP ||
+	       wdev->iftype == NL80211_IFTYPE_AP_VLAN ||
+	       wdev->iftype == NL80211_IFTYPE_STATION;
+}
+
+static int airoha_whnat_netdev_event(struct notifier_block *nb,
+				     unsigned long event, void *ptr)
+{
+	struct airoha_ppe *ppe = container_of(nb, struct airoha_ppe,
+					      whnat.netdev_nb);
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+	int idx;
+
+	switch (event) {
+	case NETDEV_UP:
+		if (!airoha_whnat_eligible(dev))
+			break;
+		idx = airoha_whnat_register_vif(ppe, dev);
+		if (idx < 0)
+			netdev_warn(dev, "WHNAT slot unavailable: %d\n", idx);
+		break;
+	case NETDEV_GOING_DOWN:
+	case NETDEV_UNREGISTER:
+		airoha_whnat_unregister_vif(ppe, dev);
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static void airoha_whnat_set_ppe(struct airoha_ppe *ppe)
+{
+	int err;
+
+	if (!airoha_whnat_supported(ppe->eth))
+		return;
+
+	mutex_init(&ppe->whnat.vif_lock);
+	ppe->whnat.netdev_nb.notifier_call = airoha_whnat_netdev_event;
+	rcu_assign_pointer(whnat_ppe, ppe);
+
+	err = register_netdevice_notifier(&ppe->whnat.netdev_nb);
+	if (err)
+		pr_warn("airoha: WHNAT netdevice notifier failed: %d\n", err);
+	else
+		ppe->whnat.notifier_registered = true;
+}
+
+static void airoha_whnat_clear_ppe(struct airoha_ppe *ppe)
+{
+	int i;
+
+	if (rcu_access_pointer(whnat_ppe) != ppe)
+		return;
+
+	RCU_INIT_POINTER(whnat_ppe, NULL);
+	RCU_INIT_POINTER(ppe->whnat.qdma, NULL);
+	synchronize_net();
+	if (ppe->whnat.notifier_registered) {
+		unregister_netdevice_notifier(&ppe->whnat.netdev_nb);
+		ppe->whnat.notifier_registered = false;
+	}
+
+	/* The PPE flushes its flows itself; only drop the netdev references. */
+	mutex_lock(&ppe->whnat.vif_lock);
+	for (i = 0; i < AIROHA_WHNAT_VIFS; i++)
+		airoha_whnat_release_slot(ppe, i, false);
+	mutex_unlock(&ppe->whnat.vif_lock);
+}
+
+static int airoha_whnat_vif_index(struct airoha_ppe *ppe,
+				  struct net_device *dev)
+{
+	int i, idx = -1;
+
+	if (!ppe || !dev)
+		return -1;
+
+	rcu_read_lock();
+	for (i = 0; i < AIROHA_WHNAT_VIFS; i++) {
+		if (rcu_dereference(ppe->whnat.vifs[i]) == dev) {
+			idx = i;
+			break;
+		}
+	}
+	rcu_read_unlock();
+
+	return idx;
+}
+
+bool airoha_whnat_upstream_early(struct sk_buff *skb)
+{
+	struct net_device *vif_dev;
+	struct airoha_qdma *qdma;
+	struct airoha_ppe *ppe;
+	bool taken = false;
+	int idx;
+
+	if (!skb || !skb->dev ||
+	    skb->protocol != htons(ETH_P_IP) || skb_is_gso(skb) ||
+	    skb_vlan_tag_present(skb))
+		return false;
+
+	if (!skb_mac_header_was_set(skb) ||
+	    skb->data - skb_mac_header(skb) != ETH_HLEN)
+		return false;
+
+	/* Broadcast and multicast control traffic stays on the host. */
+	if (is_multicast_ether_addr(eth_hdr(skb)->h_dest))
+		return false;
+
+	rcu_read_lock_bh();
+	ppe = rcu_dereference_bh(whnat_ppe);
+	if (!ppe || atomic_read(&ppe->whnat.wed_users)) {
+		rcu_read_unlock_bh();
+		return false;
+	}
+	qdma = rcu_dereference_bh(ppe->whnat.qdma);
+	if (!qdma) {
+		rcu_read_unlock_bh();
+		return false;
+	}
+
+	idx = airoha_whnat_vif_index(ppe, skb->dev);
+	if (idx < 0) {
+		rcu_read_unlock_bh();
+		return false;
+	}
+
+	if (ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1 ?
+	    !READ_ONCE(ppe->v1.armed) : !READ_ONCE(ppe->offload_setup_done))
+		goto out;
+
+	if ((skb_is_nonlinear(skb) && skb_linearize(skb)) ||
+	    skb_cow_head(skb, ETH_HLEN + VLAN_HLEN))
+		goto out;
+
+	/* Put the Ethernet header back and tag the frame with its vif. */
+	vif_dev = skb->dev;
+	skb_push(skb, ETH_HLEN + VLAN_HLEN);
+	memmove(skb->data, skb->data + VLAN_HLEN, 2 * ETH_ALEN);
+	put_unaligned_be16(ETH_P_8021Q, skb->data + 12);
+	put_unaligned_be16(idx, skb->data + 14);
+
+	/* The frame no longer belongs to a netdev queue (no BQL accounting). */
+	skb->dev = NULL;
+	if (airoha_whnat_qdma_xmit(qdma, skb) >= 0) {
+		atomic_inc(&ppe->whnat.handed);
+		taken = true;
+	} else {
+		memmove(skb->data + VLAN_HLEN, skb->data, 2 * ETH_ALEN);
+		skb_pull(skb, VLAN_HLEN + ETH_HLEN);
+		skb->dev = vif_dev;
+	}
+out:
+	if (!taken)
+		atomic_inc(&ppe->whnat.fallback);
+	rcu_read_unlock_bh();
+
+	return taken;
+}
+EXPORT_SYMBOL_GPL(airoha_whnat_upstream_early);
+
+void airoha_npu_rx_skb(struct sk_buff *skb, struct napi_struct *napi,
+		       u8 vif, u8 reason, u16 hash)
+{
+	struct airoha_ppe *ppe;
+	struct net_device *dev;
+
+	if (vif >= AIROHA_WHNAT_VIFS || skb_headlen(skb) < ETH_HLEN)
+		goto drop;
+	rcu_read_lock_bh();
+	ppe = rcu_dereference_bh(whnat_ppe);
+	if (!ppe || !airoha_is(ppe->eth, 7523)) {
+		rcu_read_unlock_bh();
+		goto drop;
+	}
+	dev = rcu_dereference_bh(ppe->whnat.vifs[vif]);
+	if (!dev || !netif_running(dev)) {
+		rcu_read_unlock_bh();
+		goto drop;
+	}
+	skb->dev = dev;
+	skb->ip_summed = CHECKSUM_NONE;
+	skb->protocol = eth_type_trans(skb, dev);
+	if (hash != EN7523_AIROHA_RXD4_FOE_ENTRY_INVALID &&
+	    (reason == AIROHA_PPE_CPU_REASON_FOE_UNHIT ||
+	     reason == AIROHA_PPE_CPU_REASON_HIT_UNBIND ||
+	     reason == AIROHA_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED))
+		airoha_ppe_check_skb(&ppe->dev, skb, hash, true);
+	/* This packet has already visited the PPE; bypass the mt76 ingress hook. */
+	napi_gro_receive(napi, skb);
+	rcu_read_unlock_bh();
+	return;
+drop:
+	dev_kfree_skb_any(skb);
+}
+EXPORT_SYMBOL_GPL(airoha_npu_rx_skb);
+
+void airoha_whnat_batch_init(struct airoha_whnat_batch *batch)
+{
+	int i;
+
+	for (i = 0; i < AIROHA_WHNAT_VIFS; i++) {
+		__skb_queue_head_init(&batch->queue[i]);
+		batch->dev[i] = NULL;
+	}
+}
+
+/*
+ * dev_queue_xmit() hands a list of frames to the driver as is only when the
+ * TX queue has no qdisc that queues; a qdisc enqueues the first frame alone
+ * and the rest of the list is lost. IFF_NO_QUEUE only selects the default
+ * qdisc: a vif keeps it when one is attached (SQM, fq_codel), so look at the
+ * qdiscs themselves.
+ */
+static bool airoha_whnat_dev_queueless(struct net_device *dev)
+{
+	unsigned int i;
+
+	for (i = 0; i < dev->real_num_tx_queues; i++) {
+		struct netdev_queue *txq = netdev_get_tx_queue(dev, i);
+
+		if (rcu_dereference_bh(txq->qdisc)->enqueue)
+			return false;
+	}
+
+	return true;
+}
+
+void airoha_whnat_batch_flush(struct airoha_whnat_batch *batch)
+{
+	int i;
+
+	for (i = 0; i < AIROHA_WHNAT_VIFS; i++) {
+		struct sk_buff *skb, *head = NULL, *tail = NULL;
+		struct net_device *dev = batch->dev[i];
+		struct sk_buff_head *q = &batch->queue[i];
+
+		if (!dev)
+			continue;
+
+		/* A queueless vif with no taps takes the whole batch as one
+		 * list; anything else goes through the qdisc frame by frame.
+		 */
+		if (q->qlen > 1 && airoha_whnat_dev_queueless(dev) &&
+		    !dev_nit_active(dev)) {
+			while ((skb = __skb_dequeue(q))) {
+				if (!head)
+					head = skb;
+				else
+					tail->next = skb;
+				tail = skb;
+			}
+			tail->next = NULL;
+			dev_queue_xmit(head);
+		} else {
+			while ((skb = __skb_dequeue(q)))
+				dev_queue_xmit(skb);
+		}
+
+		dev_put(dev);
+		batch->dev[i] = NULL;
+	}
+}
+
+bool airoha_whnat_rx(struct sk_buff *skb, struct napi_struct *napi,
+		     u8 qdma_id, u8 sport, u8 reason, u16 hash,
+		     struct airoha_whnat_batch *batch)
+{
+	bool bound = reason == CRSN_22;
+	struct airoha_ppe *ppe;
+	struct net_device *dev;
+	u16 proto, idx;
+
+	if (!rcu_access_pointer(whnat_ppe) ||
+	    skb_headlen(skb) < ETH_HLEN + VLAN_HLEN)
+		return false;
+
+	proto = get_unaligned_be16(skb->data + 12);
+	if (bound) {
+		if (proto != ETH_P_8021Q && proto != AIROHA_WHNAT_ETYPE)
+			return false;
+	} else if (qdma_id != 0 || sport != 0 || proto != ETH_P_8021Q) {
+		return false;
+	}
+
+	idx = get_unaligned_be16(skb->data + 14) & VLAN_VID_MASK;
+	if (idx >= AIROHA_WHNAT_VIFS)
+		return false;
+
+	rcu_read_lock_bh();
+	ppe = rcu_dereference_bh(whnat_ppe);
+	if (!ppe || (airoha_is(ppe->eth, 7523) && qdma_id)) {
+		rcu_read_unlock_bh();
+		return false;
+	}
+	dev = batch && batch->dev[idx] ? batch->dev[idx] :
+					 rcu_dereference_bh(ppe->whnat.vifs[idx]);
+	if (!dev || !netif_running(dev)) {
+		rcu_read_unlock_bh();
+		return false;
+	}
+	if (bound && skb_cow_head(skb, AIROHA_WHNAT_RX_HEADROOM)) {
+		rcu_read_unlock_bh();
+		dev_kfree_skb_any(skb);
+		return true;
+	}
+
+	/* Drop the tag. */
+	memmove(skb->data + VLAN_HLEN, skb->data, 2 * ETH_ALEN);
+	skb_pull(skb, VLAN_HLEN);
+	skb->dev = dev;
+	skb_dst_drop(skb);
+
+	if (bound) {
+		skb_reset_mac_header(skb);
+		skb_set_network_header(skb, ETH_HLEN);
+		skb->protocol = eth_hdr(skb)->h_proto;
+		atomic_inc(&ppe->whnat.downstream);
+		if (batch) {
+			if (!batch->dev[idx]) {
+				dev_hold(dev);
+				batch->dev[idx] = dev;
+			}
+			__skb_queue_tail(&batch->queue[idx], skb);
+		} else {
+			dev_queue_xmit(skb);
+		}
+	} else {
+		/* Learn against the original vif, after removing its private tag. */
+		if (ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1) {
+			airoha_ppe_dev_check_skb_reason(ppe->eth->ppe_dev,
+							skb, hash, reason,
+							AIROHA_PPE_RX_GEM_NONE);
+			skb->protocol = eth_type_trans(skb, dev);
+		} else {
+			skb->protocol = eth_type_trans(skb, dev);
+			if (airoha_is(ppe->eth, 7523) &&
+			    hash != EN7523_AIROHA_RXD4_FOE_ENTRY_INVALID &&
+			    (reason == AIROHA_PPE_CPU_REASON_FOE_UNHIT ||
+			     reason == AIROHA_PPE_CPU_REASON_HIT_UNBIND ||
+			     reason == AIROHA_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED))
+				airoha_ppe_check_skb(&ppe->dev, skb, hash, true);
+		}
+		atomic_inc(&ppe->whnat.returned);
+		/* Below the mt76 hook: this frame is never offered again. */
+		napi_gro_receive(napi, skb);
+	}
+	rcu_read_unlock_bh();
+
+	return true;
 }
 
 static u16 airoha_ppe_v1_find_bind_way(struct airoha_ppe *ppe,
@@ -5413,7 +5923,7 @@ static int airoha_ppe_v1_flow_set_output(struct airoha_ppe *ppe,
 		return 0;
 	}
 
-	wifi_idx = airoha_whnat_active() ? airoha_whnat_vif_index(odev) : -1;
+	wifi_idx = airoha_whnat_active() ? airoha_whnat_vif_index(ppe, odev) : -1;
 	if (wifi_idx >= 0) {
 		/*
 		 * Vendor WHNAT recipe: the CPU as PSE port, without QoS, and

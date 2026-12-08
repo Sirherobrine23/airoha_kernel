@@ -1377,6 +1377,20 @@ struct airoha_ppe_lro_entry {
 	bool valid;
 };
 
+#define AIROHA_WHNAT_VIFS		16
+/* Marker the PPE writes in the L2 tag of flows bound to a WiFi vif. */
+#define AIROHA_WHNAT_ETYPE		0x5678
+/* LAN QDMA RX headroom, so mt76 can push its TX descriptor in place. */
+#define AIROHA_WHNAT_RX_HEADROOM	64
+/* TX descriptors a handed-off frame may never take from the LAN netdevs. */
+#define AIROHA_WHNAT_TX_RESERVE		32
+
+/* Bound frames collected in one NAPI poll, flushed per vif at its end. */
+struct airoha_whnat_batch {
+	struct sk_buff_head queue[AIROHA_WHNAT_VIFS];
+	struct net_device *dev[AIROHA_WHNAT_VIFS];
+};
+
 struct airoha_ppe {
 	struct airoha_ppe_dev dev;
 	struct airoha_eth *eth;
@@ -1409,6 +1423,21 @@ struct airoha_ppe {
 		lro[AIROHA_MAX_NUM_QDMA][EN7523_AIROHA_MAX_NUM_LRO_QUEUES];
 
 	struct airoha_ppe_v1 v1;
+
+	struct {
+		struct airoha_qdma __rcu *qdma;
+		struct net_device __rcu *vifs[AIROHA_WHNAT_VIFS];
+		struct mutex vif_lock;
+		struct notifier_block netdev_nb;
+		bool notifier_registered;
+		atomic_t wed_users;
+		atomic_t handed;
+		atomic_t completed;
+		atomic_t returned;
+		atomic_t downstream;
+		atomic_t fallback;
+	} whnat;
+
 	struct dentry *debugfs_dir;
 };
 
@@ -1778,6 +1807,24 @@ void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
 				    struct airoha_foe_stats64 *stats);
 void airoha_ppe_v1_read_entry(struct airoha_ppe *ppe, u16 hash,
 			      struct airoha_foe_entry *entry);
+
+bool airoha_whnat_active(void);
+void airoha_whnat_wed_attach(struct airoha_eth *eth);
+void airoha_whnat_wed_detach(struct airoha_eth *eth);
+void airoha_whnat_set_qdma(struct airoha_qdma *qdma);
+void airoha_whnat_clear_qdma(struct airoha_qdma *qdma);
+void airoha_whnat_batch_init(struct airoha_whnat_batch *batch);
+void airoha_whnat_batch_flush(struct airoha_whnat_batch *batch);
+bool airoha_whnat_rx(struct sk_buff *skb, struct napi_struct *napi,
+		     u8 qdma_id, u8 sport, u8 reason, u16 hash,
+		     struct airoha_whnat_batch *batch);
+void airoha_whnat_complete(void);
+int airoha_whnat_qdma_xmit(struct airoha_qdma *qdma, struct sk_buff *skb);
+
+static inline bool airoha_whnat_supported(struct airoha_eth *eth)
+{
+	return airoha_is(eth, 751221, 751627, 7528, 7523);
+}
 
 #if IS_ENABLED(CONFIG_NET_AIROHA_PPE_DEBUGFS)
 struct airoha_ppe_flow_snapshot {

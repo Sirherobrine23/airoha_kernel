@@ -449,7 +449,7 @@ static void airoha_ppe_v1_debugfs_print_ipv6(struct seq_file *m,
 static int airoha_ppe_v1_debugfs_foe_show(struct seq_file *m, bool bind_only)
 {
 	struct airoha_ppe *ppe = m->private;
-	u32 entries = ppe->common.eth->soc->ppe_dram_entries;
+	u32 entries = ppe->eth->soc->ppe_dram_entries;
 	u32 i;
 
 	for (i = 0; i < entries; i++) {
@@ -499,7 +499,7 @@ DEFINE_SHOW_ATTRIBUTE(airoha_ppe_v1_debugfs_foe_bind);
 static int airoha_ppe_debugfs_foe_raw_show(struct seq_file *m, void *private)
 {
 	struct airoha_ppe *ppe = m->private;
-	struct airoha_eth *eth = ppe->common.eth;
+	struct airoha_eth *eth = ppe->eth;
 	u32 entries = eth->soc->foe_format == AIROHA_FOE_FORMAT_V1 ?
 		      eth->soc->ppe_dram_entries :
 		      airoha_ppe_get_total_num_entries(ppe);
@@ -639,13 +639,13 @@ static int airoha_ppe_debugfs_regs_show(struct seq_file *m, void *private)
 		{ "RAM_CTRL", REG_PPE_RAM_CTRL(0) },
 	};
 	struct airoha_ppe *ppe = m->private;
-	struct airoha_eth *eth = ppe->common.eth;
+	struct airoha_eth *eth = ppe->eth;
 	unsigned int i, j;
 
 	seq_printf(m, "flows=%d\n", atomic_read(&eth->flow_table.nelems));
 	seq_printf(m, "offload_setup_done=%u\n", READ_ONCE(ppe->offload_setup_done));
-	seq_printf(m, "foe_cpu=%p\n", ppe->common.foe);
-	seq_printf(m, "foe_dma=%pad\n", &ppe->common.foe_dma);
+	seq_printf(m, "foe_cpu=%p\n", ppe->foe);
+	seq_printf(m, "foe_dma=%pad\n", &ppe->foe_dma);
 	seq_printf(m, "foe_entries=%u\n", airoha_ppe_get_total_num_entries(ppe));
 	seq_printf(m, "ppe_count=%u\n", eth->soc->num_ppe);
 	seq_printf(m, "sram_entries_per_ppe=%u\n", eth->soc->ppe_sram_entries);
@@ -740,7 +740,7 @@ DEFINE_SHOW_ATTRIBUTE(airoha_ppe_v1_debugfs_flows);
 static int airoha_ppe_v1_debugfs_regs_show(struct seq_file *m, void *private)
 {
 	struct airoha_ppe *ppe = m->private;
-	struct airoha_eth *eth = ppe->common.eth;
+	struct airoha_eth *eth = ppe->eth;
 	struct airoha_flow_table_entry *flow;
 	u32 flows = 0;
 	int dir, i;
@@ -778,8 +778,8 @@ static int airoha_ppe_v1_debugfs_regs_show(struct seq_file *m, void *private)
 	seq_printf(m, "pop_no_service=%u\n", (u32)atomic_read(&ppe->v1.pop_no_service));
 	seq_printf(m, "pop_treatment=%u\n", (u32)atomic_read(&ppe->v1.pop_treatment));
 	seq_printf(m, "flows=%u\n", flows);
-	seq_printf(m, "foe_cpu=%px\n", ppe->common.foe);
-	seq_printf(m, "foe_dma=%pad\n", &ppe->common.foe_dma);
+	seq_printf(m, "foe_cpu=%px\n", ppe->foe);
+	seq_printf(m, "foe_dma=%pad\n", &ppe->foe_dma);
 	seq_printf(m, "foe_entries=%u\n", eth->soc->ppe_dram_entries);
 	seq_printf(m, "GLO_CFG=%08x\n", airoha_fe_rr(eth, REG_PPE_GLO_CFG(0)));
 	seq_printf(m, "FLOW_CFG=%08x\n", airoha_fe_rr(eth, REG_PPE_PPE_FLOW_CFG(0)));
@@ -809,7 +809,7 @@ DEFINE_SHOW_ATTRIBUTE(airoha_ppe_v1_debugfs_regs);
 static int airoha_ppe_v1_debugfs_foe_json_show(struct seq_file *m, void *private)
 {
 	struct airoha_ppe *ppe = m->private;
-	u32 entries = ppe->common.eth->soc->ppe_dram_entries;
+	u32 entries = ppe->eth->soc->ppe_dram_entries;
 	bool first = true;
 	u32 i;
 
@@ -878,6 +878,34 @@ static int airoha_ppe_v1_debugfs_foe_json_show(struct seq_file *m, void *private
 }
 DEFINE_SHOW_ATTRIBUTE(airoha_ppe_v1_debugfs_foe_json);
 
+static int airoha_ppe_debugfs_whnat_show(struct seq_file *m, void *private)
+{
+	struct airoha_ppe *ppe = m->private;
+	int i;
+
+	seq_printf(m, "supported=%u\n", airoha_whnat_supported(ppe->eth));
+	seq_printf(m, "active=%u\n", airoha_whnat_active());
+	seq_printf(m, "wed_users=%d\n", atomic_read(&ppe->whnat.wed_users));
+	seq_printf(m, "handed=%u\n", (u32)atomic_read(&ppe->whnat.handed));
+	seq_printf(m, "completed=%u\n", (u32)atomic_read(&ppe->whnat.completed));
+	seq_printf(m, "returned=%u\n", (u32)atomic_read(&ppe->whnat.returned));
+	seq_printf(m, "downstream=%u\n",
+		   (u32)atomic_read(&ppe->whnat.downstream));
+	seq_printf(m, "fallback=%u\n", (u32)atomic_read(&ppe->whnat.fallback));
+
+	rcu_read_lock();
+	for (i = 0; i < AIROHA_WHNAT_VIFS; i++) {
+		struct net_device *dev = rcu_dereference(ppe->whnat.vifs[i]);
+
+		if (dev)
+			seq_printf(m, "vif[%d]=%s\n", i, netdev_name(dev));
+	}
+	rcu_read_unlock();
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_whnat);
+
 static int
 airoha_ppe_debugfs_create_common(struct airoha_ppe *ppe,
 				 const struct file_operations *entries_fops,
@@ -911,12 +939,9 @@ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
 	if (err)
 		return err;
 
-	if (v1) {
-		struct airoha_ppe *ppe = ppe->dev.priv;
-
+	if (v1)
 		debugfs_create_bool("diag", 0600, ppe->debugfs_dir,
 				    &ppe->v1.diag_enabled);
-	}
 
 	debugfs_create_file("raw", 0444, ppe->debugfs_dir,
 			    ppe->dev.priv, &airoha_ppe_debugfs_foe_raw_fops);
@@ -926,6 +951,8 @@ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
 	debugfs_create_file("regs", 0444, ppe->debugfs_dir,
 			    ppe->dev.priv, v1 ? &airoha_ppe_v1_debugfs_regs_fops :
 			    &airoha_ppe_debugfs_regs_fops);
+	debugfs_create_file("whnat", 0444, ppe->debugfs_dir,
+			    ppe->dev.priv, &airoha_ppe_debugfs_whnat_fops);
 
 	return 0;
 }

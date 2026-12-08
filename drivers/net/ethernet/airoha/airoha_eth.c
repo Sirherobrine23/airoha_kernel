@@ -61,7 +61,6 @@
 #include "airoha_regs.h"
 #include "airoha_tso.h"
 #include "airoha_wed.h"
-#include "airoha_whnat.h"
 
 static struct airoha_gdm_dev *airoha_qdma_get_gdm_dev(struct airoha_eth *eth,
 						      u32 sport);
