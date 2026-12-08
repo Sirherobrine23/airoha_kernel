@@ -1240,6 +1240,17 @@ struct airoha_qdma_desc {
 	__le32 msg3;
 };
 
+struct econet_qdma_desc {
+	u32 rsv;
+	u32 ctrl;
+	u32 addr;
+	u32 next_idx;
+	u32 msg0;
+	u32 msg1;
+	u32 msg2;
+	u32 msg3;
+};
+
 /* CTRL0 */
 #define QDMA_FWD_DESC_CTX_MASK		BIT(31)
 #define QDMA_FWD_DESC_RING_MASK		GENMASK(30, 28)
@@ -1260,5 +1271,70 @@ struct airoha_qdma_fwd_desc {
 	__le32 rsv0;
 	__le32 rsv1;
 };
+
+struct econet_qdma_fwd_desc {
+	u32 addr;
+	u32 ctrl;
+	u32 msg0;
+	u32 msg1;
+};
+
+/* EcoNet MIPS QDMA descriptors (native host-endian via HW byte-swap) */
+/* CTRL */
+#define ECONET_DESC_DONE_MASK		BIT(31)
+#define ECONET_DESC_DROPPED_MASK	BIT(30)
+#define ECONET_DESC_NLS_MASK		BIT(29)
+#define ECONET_DESC_PKT_LEN_MASK	GENMASK(15, 0)
+
+/* TX MSG0 */
+#define ETX_SP_TAG_MASK			GENMASK(27, 12)
+/* EN751221 xPON TX message word 0 overlays the Ethernet special-tag field. */
+#define ETX_XPON_TSID_MASK		GENMASK(30, 26)
+#define ETX_XPON_TSE			BIT(25)
+#define ETX_XPON_DEI			BIT(24)
+#define ETX_XPON_GEM_MASK		GENMASK(23, 12)
+#define ETX_OAM				BIT(11)
+#define ETX_CHANNEL_MASK		GENMASK(10, 3)
+#define ETX_QUEUE_MASK			GENMASK(2, 0)
+
+/* TX MSG1 */
+#define ETX_ICO				BIT(31)
+#define ETX_UCO				BIT(30)
+#define ETX_TCO				BIT(29)
+#define ETX_SCO				BIT(28)
+/* EN7528 reuses bit 28 for TSO v1. */
+#define EN7528_ETX_TSO			BIT(28)
+#define ETX_UDF_PMAP_MASK		GENMASK(27, 22)
+#define ETX_FPORT_MASK			GENMASK(21, 19)
+#define ETX_VLAN_EN			BIT(18)
+#define ETX_VLAN_TYPE_MASK		GENMASK(17, 16)
+#define ETX_VLAN_TAG_MASK		GENMASK(15, 0)
+
+/* RX MSG0 (EN751221 xPON RX metadata) */
+#define ERX_XPON_GEM_MASK		GENMASK(23, 12)
+#define ERX_XPON_OAM			BIT(11)
+#define ERX_XPON_CHANNEL_MASK		GENMASK(10, 3)
+#define ERX_XPON_LONG			BIT(2)
+#define ERX_XPON_RUNT			BIT(1)
+#define ERX_XPON_CRC_ERROR		BIT(0)
+
+/* RX MSG1 */
+#define ERX_IP6				BIT(28)
+#define ERX_IP4				BIT(27)
+#define ERX_IP4F			BIT(26)
+#define ERX_TACK			BIT(25)
+#define ERX_L2VLD			BIT(24)
+#define ERX_L4F				BIT(23)
+#define ERX_SPORT_MASK			GENMASK(22, 19)
+#define EN7528_ERX_SPORT_MASK		GENMASK(23, 19)
+#define ERX_CRSN_MASK			GENMASK(18, 14)
+#define ERX_PPE_ENTRY_MASK		GENMASK(13, 0)
+
+/* RX MSG2 */
+#define ERX_UNTAG			BIT(0)
+
+/* RX MSG3 */
+#define ERX_SP_TAG_MASK			GENMASK(31, 16)
+#define ERX_TCI_MASK			GENMASK(15, 0)
 
 #endif /* AIROHA_REGS_H */

@@ -729,7 +729,7 @@ static void econet_fill_rx_queue(struct airoha_queue *q, u32 end_i)
 
 	while (cpu_i != end_i) {
 		struct airoha_queue_entry *e = &q->entry[cpu_i];
-		struct desc *pdesc = &q->legacy_desc[cpu_i];
+		struct econet_qdma_desc *pdesc = &q->legacy_desc[cpu_i];
 		struct page *page;
 		int offset;
 
@@ -743,11 +743,10 @@ static void econet_fill_rx_queue(struct airoha_queue *q, u32 end_i)
 		e->dma_addr = page_pool_get_dma_addr(page) + offset + headroom;
 		e->dma_len = pkt_len;
 
-		WRITE_ONCE(pdesc->info, ((struct desc_info) {
-			.word = FIELD_PREP(DESC_INFO_PKT_LEN_MASK, pkt_len)
-		}));
-		WRITE_ONCE(pdesc->pkt_addr, e->dma_addr);
-		WRITE_ONCE(pdesc->msg.raw[0], 0);
+		WRITE_ONCE(pdesc->ctrl,
+			   FIELD_PREP(ECONET_DESC_PKT_LEN_MASK, pkt_len));
+		WRITE_ONCE(pdesc->addr, e->dma_addr);
+		WRITE_ONCE(pdesc->msg0, 0);
 
 		filled++;
 		if (++cpu_i == ndesc)
@@ -770,7 +769,7 @@ static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 				       struct airoha_whnat_batch *batch)
 {
 	struct airoha_queue_entry *e = &q->entry[cpu_i];
-	struct desc *rdesc = &q->legacy_desc[cpu_i];
+	struct econet_qdma_desc *rdesc = &q->legacy_desc[cpu_i];
 	struct airoha_qdma *qdma = q->qdma;
 	struct airoha_eth *eth = qdma->eth;
 	u8 qdma_id = qdma->id;
@@ -779,8 +778,7 @@ static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 	struct sk_buff *skb;
 	struct page *page;
 	dma_addr_t dma_addr;
-	struct desc_info info;
-	union desc_msg msg;
+	u32 ctrl, msg0, msg1;
 	u16 ingress_gem = AIROHA_PPE_RX_GEM_NONE;
 	bool xpon_managed = false;
 	u32 hash;
@@ -788,20 +786,20 @@ static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 	int len;
 
 	/* Read only the active descriptor words from uncached KSEG1 memory. */
-	info = READ_ONCE(rdesc->info);
-	msg.raw[0] = READ_ONCE(rdesc->msg.raw[0]);
-	msg.raw[1] = READ_ONCE(rdesc->msg.raw[1]);
+	ctrl = READ_ONCE(rdesc->ctrl);
+	msg0 = READ_ONCE(rdesc->msg0);
+	msg1 = READ_ONCE(rdesc->msg1);
 
 	/* Not needed but a couple of WARN_ON_ONCE() check this later */
 	dma_addr = e->dma_addr;
 	e->dma_addr = 0;
 
-	len = get_desc_info_pkt_len(&info);
+	len = FIELD_GET(ECONET_DESC_PKT_LEN_MASK, ctrl);
 	if (unlikely(!len ||
 		     len > SKB_WITH_OVERHEAD(q->buf_size) - headroom - rx_offset))
 		goto return_page;
 
-	if (unlikely(WARN_ON_ONCE(is_desc_info_nls(&info))))
+	if (unlikely(WARN_ON_ONCE(ctrl & ECONET_DESC_NLS_MASK)))
 		goto return_page;
 
 	dma_sync_single_for_cpu(eth->dev, dma_addr + rx_offset, len, dir);
@@ -820,16 +818,16 @@ static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 	 * FE RX layout.  Divert management frames before interpreting them as
 	 * Ethernet/PPE traffic.
 	 */
-	if (unlikely(qdma_id == 1 && (msg.raw[0] & ERX_XPON_OAM)) &&
-	    econet_rx_xpon_oam(eth, qdma_id, skb, &msg))
+	if (unlikely(qdma_id == 1 && (msg0 & ERX_XPON_OAM)) &&
+	    econet_rx_xpon_oam(eth, qdma_id, skb, msg0))
 		return;
 
-	hash = get_erx_ppe_entry(&msg.erx);
-	reason = get_erx_crsn(&msg.erx);
+	hash = FIELD_GET(ERX_PPE_ENTRY_MASK, msg1);
+	reason = FIELD_GET(ERX_CRSN_MASK, msg1);
 	if (airoha_is(eth, econet_en751627, econet_en7528))
-		sport = FIELD_GET(EN7528_ERX_SPORT_MASK, msg.erx.bitfield_0);
+		sport = FIELD_GET(EN7528_ERX_SPORT_MASK, msg1);
 	else
-		sport = get_erx_sport(&msg.erx);
+		sport = FIELD_GET(ERX_SPORT_MASK, msg1);
 
 	port = airoha_qdma_get_gdm_dev(eth, sport);
 	if (qdma_id == 1 && !IS_ERR(port) &&
@@ -842,7 +840,7 @@ static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 			 * device before any xPON rewrite/delivery.
 			 */
 			skb->dev = netdev_from_priv(port);
-			ingress_gem = FIELD_GET(ERX_XPON_GEM_MASK, msg.raw[0]);
+			ingress_gem = FIELD_GET(ERX_XPON_GEM_MASK, msg0);
 		}
 	}
 
@@ -868,8 +866,8 @@ static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 	 */
 	if (unlikely(xpon_managed && port->xpon_netlink) &&
 	    airoha_xpon_receive_data(port, skb,
-				     FIELD_GET(ERX_XPON_CHANNEL_MASK, msg.raw[0]),
-				     FIELD_GET(ERX_XPON_GEM_MASK, msg.raw[0])))
+				     FIELD_GET(ERX_XPON_CHANNEL_MASK, msg0),
+				     FIELD_GET(ERX_XPON_GEM_MASK, msg0)))
 		return;
 
 	if (unlikely(batch || reason == CRSN_22) &&
@@ -888,9 +886,8 @@ static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 	if ((netdev->features & NETIF_F_RXCSUM) &&
 	    sport != ETX_FPORT_QDMA0_CPU &&
 	    sport != ETX_FPORT_QDMA1_CPU &&
-	    (is_erx_ip4(&msg.erx) || is_erx_ip6(&msg.erx)) &&
-	    !is_erx_ip4f(&msg.erx) &&
-	    !is_erx_l4f(&msg.erx))
+	    (msg1 & (ERX_IP4 | ERX_IP6)) &&
+	    !(msg1 & (ERX_IP4F | ERX_L4F)))
 		skb->ip_summed = CHECKSUM_UNNECESSARY;
 
 	napi_gro_receive(&q->napi, skb);
@@ -1267,10 +1264,9 @@ static int econet_poll_tx_complete(struct napi_struct *napi, int budget)
 	dma_rmb();
 
 	while (irq_queued > 0 && done < budget) {
-		u32 index, qid, val = done_q->q[head];
+		u32 index, qid, ctrl, val = done_q->q[head];
 		struct airoha_queue_entry *e;
 		struct airoha_queue *q;
-		struct desc desc;
 
 		if (val == 0xffffffffU)
 			break;
@@ -1297,9 +1293,8 @@ static int econet_poll_tx_complete(struct napi_struct *napi, int budget)
 		e = &q->entry[index];
 		if (WARN_ON_ONCE(!e->dma_len))
 			goto consume;
-		desc.info = READ_ONCE(q->legacy_desc[index].info);
-		if (!is_desc_info_done(&desc.info) &&
-		    !is_desc_info_dropped(&desc.info)) {
+		ctrl = READ_ONCE(q->legacy_desc[index].ctrl);
+		if (!(ctrl & (ECONET_DESC_DONE_MASK | ECONET_DESC_DROPPED_MASK))) {
 			/* Keep this completion queued until writeback is visible. */
 			break;
 		}
@@ -1390,7 +1385,7 @@ consume:
 }
 
 static int econet_qdma_xmit_mips(struct airoha_qdma *qdma, struct sk_buff *skb,
-				 union desc_msg *msg, int qid)
+				 u32 msg0, u32 msg1, int qid)
 {
 	struct airoha_queue *q = &qdma->q_tx[qid];
 	unsigned int n = 1 + skb_shinfo(skb)->nr_frags, i;
@@ -1423,8 +1418,8 @@ static int econet_qdma_xmit_mips(struct airoha_qdma *qdma, struct sk_buff *skb,
 	 * splice the mapped entries back before it without publishing TX_CPUI.
 	 */
 	for (i = 0; i < n; i++) {
-		struct desc *desc;
-		u32 info;
+		struct econet_qdma_desc *desc;
+		u32 ctrl;
 
 		e = list_first_entry(&q->tx_list, struct airoha_queue_entry,
 				     list);
@@ -1436,14 +1431,14 @@ static int econet_qdma_xmit_mips(struct airoha_qdma *qdma, struct sk_buff *skb,
 		next = list_first_entry(&q->tx_list, struct airoha_queue_entry,
 					list);
 		index = next - q->entry;
-		info = FIELD_PREP(DESC_INFO_PKT_LEN_MASK, e->dma_len);
+		ctrl = FIELD_PREP(ECONET_DESC_PKT_LEN_MASK, e->dma_len);
 		if (i + 1 < n)
-			info |= DESC_INFO_NLS;
-		WRITE_ONCE(desc->pkt_addr, lower_32_bits(e->dma_addr));
-		WRITE_ONCE(desc->info, ((struct desc_info) { .word = info }));
+			ctrl |= ECONET_DESC_NLS_MASK;
+		WRITE_ONCE(desc->addr, lower_32_bits(e->dma_addr));
+		WRITE_ONCE(desc->ctrl, ctrl);
 		WRITE_ONCE(desc->next_idx, index);
-		WRITE_ONCE(desc->msg.raw[0], msg->raw[0]);
-		WRITE_ONCE(desc->msg.raw[1], msg->raw[1]);
+		WRITE_ONCE(desc->msg0, msg0);
+		WRITE_ONCE(desc->msg1, msg1);
 		e->skb = i + 1 == n ? skb : NULL;
 	}
 	while (!list_empty(&tx_list))
@@ -1808,7 +1803,7 @@ static int econet_qdma_init_hfwd(struct airoha_qdma *qdma)
 
 	airoha_qdma_wr(qdma, REG_ECONET_FWD_BUF_BASE, hwf_data_addr);
 
-	size = num_desc * sizeof(struct fwdesc);
+	size = num_desc * sizeof(struct econet_qdma_fwd_desc);
 	if (!dmam_alloc_coherent(qdma->eth->dev, size, &dma_addr, GFP_KERNEL))
 		return -ENOMEM;
 
@@ -2350,12 +2345,13 @@ static int econet_qdma_destroy(struct airoha_qdma *qdma)
 }
 
 static int airoha_qdma_mips_xmit(struct airoha_qdma *qdma,
-				 struct sk_buff *skb, union desc_msg *msg, int qid)
+				 struct sk_buff *skb, u32 msg0, u32 msg1,
+				 int qid)
 {
 	if (!airoha_has_legacy_qdma(qdma->eth))
 		return -ENODEV;
 
-	return econet_qdma_xmit_mips(qdma, skb, msg, qid);
+	return econet_qdma_xmit_mips(qdma, skb, msg0, msg1, qid);
 }
 
 static int airoha_whnat_modern_xmit(struct airoha_qdma *qdma,
@@ -2421,7 +2417,7 @@ static int airoha_whnat_modern_xmit(struct airoha_qdma *qdma,
  */
 int airoha_whnat_qdma_xmit(struct airoha_qdma *qdma, struct sk_buff *skb)
 {
-	union desc_msg msg = {};
+	u32 msg0, msg1;
 	int ret;
 
 	if (qdma->id || !READ_ONCE(qdma->users))
@@ -2429,11 +2425,10 @@ int airoha_whnat_qdma_xmit(struct airoha_qdma *qdma, struct sk_buff *skb)
 	if (!airoha_has_legacy_qdma(qdma->eth))
 		return airoha_whnat_modern_xmit(qdma, skb);
 
-	set_etx_channel(&msg.etx, 7);
-	set_etx_queue(&msg.etx, 0);
-	set_etx_fport(&msg.etx, ETX_FPORT_PPE);
+	msg0 = FIELD_PREP(ETX_CHANNEL_MASK, 7) | FIELD_PREP(ETX_QUEUE_MASK, 0);
+	msg1 = FIELD_PREP(ETX_FPORT_MASK, ETX_FPORT_PPE);
 
-	ret = econet_qdma_xmit_mips(qdma, skb, &msg, 0);
+	ret = econet_qdma_xmit_mips(qdma, skb, msg0, msg1, 0);
 	/* Only zero and EBUSY denote an skb consumed by the descriptor ring. */
 	return ret == 0 || ret == EBUSY ? ret : ret < 0 ? ret : -EIO;
 }
@@ -4497,7 +4492,7 @@ static netdev_tx_t __econet_qdma_xmit(struct sk_buff *skb, struct net_device *de
 	struct airoha_qdma_skb_meta skb_meta;
 	int qid, ret = 0;
 	struct airoha_xpon_tx_info xpon_info;
-	union desc_msg msg = {0};
+	u32 msg0 = 0, msg1 = 0;
 	bool xpon = false;
 	u8 channel;
 
@@ -4541,8 +4536,8 @@ static netdev_tx_t __econet_qdma_xmit(struct sk_buff *skb, struct net_device *de
 		 * for the managed PON datapath.
 		 */
 		channel = xpon_info.tcont;
-		set_etx_queue(&msg.etx, xpon_info.queue);
-		set_etx_xpon_gem(&msg.etx, xpon_info.gem_port_id);
+		msg0 = FIELD_PREP(ETX_QUEUE_MASK, xpon_info.queue) |
+		       FIELD_PREP(ETX_XPON_GEM_MASK, xpon_info.gem_port_id);
 	} else if (airoha_is(port->eth, econet_en751221)) {
 		/*
 		 * The EN751221 vendor LAN path does not map Linux flow/hash
@@ -4553,7 +4548,7 @@ static netdev_tx_t __econet_qdma_xmit(struct sk_buff *skb, struct net_device *de
 		 * accounting and queue stop/wake.
 		 */
 		channel = 0;
-		set_etx_queue(&msg.etx, 0);
+		msg0 = FIELD_PREP(ETX_QUEUE_MASK, 0);
 	} else if (airoha_is(port->eth, econet_en7528) &&
 		   port->fport == ETX_FPORT_GDM1) {
 		/*
@@ -4565,12 +4560,12 @@ static netdev_tx_t __econet_qdma_xmit(struct sk_buff *skb, struct net_device *de
 		 * are never diverted into WDMA while WED is active.
 		 */
 		channel = 1 + (qid / ECONET_NUM_QUEUES) % 4;
-		set_etx_queue(&msg.etx, qid % ECONET_NUM_QUEUES);
+		msg0 = FIELD_PREP(ETX_QUEUE_MASK, qid % ECONET_NUM_QUEUES);
 	} else {
 		channel = qid / ECONET_NUM_QUEUES;
-		set_etx_queue(&msg.etx, qid % ECONET_NUM_QUEUES);
+		msg0 = FIELD_PREP(ETX_QUEUE_MASK, qid % ECONET_NUM_QUEUES);
 	}
-	set_etx_fport(&msg.etx, port->fport);
+	msg1 = FIELD_PREP(ETX_FPORT_MASK, port->fport);
 
 	/* Only non-TSO-v1 engines and xPON OAM frames require linear TX. */
 	if ((airoha_tso_version(port->eth) != AIROHA_TSO_V1 ||
@@ -4582,7 +4577,7 @@ static netdev_tx_t __econet_qdma_xmit(struct sk_buff *skb, struct net_device *de
 		    (xpon && xpon_info.oam) || airoha_tso_prepare(skb))
 			goto drop;
 		/* EN7528: TSO is word 1 bit 28, not word 0 bit 10. */
-		msg.etx.bitfield_1 |= EN7528_ETX_TSO | ETX_TCO | ETX_ICO;
+		msg1 |= EN7528_ETX_TSO | ETX_TCO | ETX_ICO;
 	}
 
 	/*
@@ -4615,7 +4610,7 @@ static netdev_tx_t __econet_qdma_xmit(struct sk_buff *skb, struct net_device *de
 			channel = skb_meta.channel;
 	}
 
-	set_etx_channel(&msg.etx, channel);
+	msg0 |= FIELD_PREP(ETX_CHANNEL_MASK, channel);
 
 	/*
 	 * EN751221 QDMA can generate IPv4/IPv6 TCP and UDP checksums.
@@ -4623,13 +4618,10 @@ static netdev_tx_t __econet_qdma_xmit(struct sk_buff *skb, struct net_device *de
 	 * CHECKSUM_PARTIAL skb and lets the hardware select the applicable
 	 * protocol.
 	 */
-	if (!skb_is_gso(skb) && skb->ip_summed == CHECKSUM_PARTIAL) {
-		set_etx_ico(&msg.etx, true);
-		set_etx_uco(&msg.etx, true);
-		set_etx_tco(&msg.etx, true);
-	}
+	if (!skb_is_gso(skb) && skb->ip_summed == CHECKSUM_PARTIAL)
+		msg1 |= ETX_ICO | ETX_UCO | ETX_TCO;
 
-	ret = airoha_qdma_mips_xmit(port->qdma, skb, &msg, 0);
+	ret = airoha_qdma_mips_xmit(port->qdma, skb, msg0, msg1, 0);
 	if (ret == -EBUSY)
 		return NETDEV_TX_BUSY;
 	if (ret < 0)
@@ -5001,7 +4993,7 @@ int econet_qdma_xmit_xpon_oam(struct net_device *netdev, struct sk_buff *skb,
 				u8 channel, u16 gem_port_id)
 {
 	struct airoha_gdm_dev *port;
-	union desc_msg msg = {};
+	u32 msg0, msg1;
 	int ret;
 
 	ret = econet_validate_xpon_gdm2(netdev, &port);
@@ -5015,26 +5007,26 @@ int econet_qdma_xmit_xpon_oam(struct net_device *netdev, struct sk_buff *skb,
 	if (skb_linearize(skb))
 		return -ENOMEM;
 
-	set_etx_queue(&msg.etx, 7);
-	set_etx_channel(&msg.etx, channel);
-	set_etx_oam(&msg.etx, true);
-	set_etx_xpon_gem(&msg.etx, gem_port_id);
-	set_etx_fport(&msg.etx, ETX_FPORT_GDM2);
+	msg0 = FIELD_PREP(ETX_QUEUE_MASK, 7) |
+	       FIELD_PREP(ETX_CHANNEL_MASK, channel) |
+	       ETX_OAM |
+	       FIELD_PREP(ETX_XPON_GEM_MASK, gem_port_id);
+	msg1 = FIELD_PREP(ETX_FPORT_MASK, ETX_FPORT_GDM2);
 
 	skb->dev = netdev;
 	skb_set_queue_mapping(skb, 7);
 
-	ret = airoha_qdma_mips_xmit(port->qdma, skb, &msg, 0);
+	ret = airoha_qdma_mips_xmit(port->qdma, skb, msg0, msg1, 0);
 
 	return ret < 0 ? ret : 0;
 }
 
 bool econet_rx_xpon_oam(struct airoha_eth *eth, u8 qdma_id,
-				 struct sk_buff *skb, union desc_msg *msg)
+			struct sk_buff *skb, u32 msg0)
 {
 	struct airoha_xpon_oam_handler *handler;
 	struct airoha_gdm_dev *port;
-	u32 raw0, flags = 0;
+	u32 flags = 0;
 	u16 gem_port_id;
 	u8 channel;
 	u32 skb_len;
@@ -5048,16 +5040,15 @@ bool econet_rx_xpon_oam(struct airoha_eth *eth, u8 qdma_id,
 	if (!port)
 		return false;
 
-	raw0 = READ_ONCE(msg->raw[0]);
-	if (!(raw0 & ERX_XPON_OAM))
+	if (!(msg0 & ERX_XPON_OAM))
 		return false;
 
 	if (!test_bit(AIROHA_DEV_F_XPON_MANAGED, &port->flags))
 		return false;
 
-	gem_port_id = FIELD_GET(ERX_XPON_GEM_MASK, raw0);
-	channel = FIELD_GET(ERX_XPON_CHANNEL_MASK, raw0);
-	if (raw0 & ERX_XPON_CRC_ERROR)
+	gem_port_id = FIELD_GET(ERX_XPON_GEM_MASK, msg0);
+	channel = FIELD_GET(ERX_XPON_CHANNEL_MASK, msg0);
+	if (msg0 & ERX_XPON_CRC_ERROR)
 		flags |= AIROHA_XPON_OAM_RX_F_CRC_ERROR;
 
 	skb->dev = netdev_from_priv(port);
@@ -5095,9 +5086,9 @@ bool econet_rx_xpon_oam(struct airoha_eth *eth, u8 qdma_id,
 
 	dev_dbg_ratelimited(eth->dev,
 			    "EcoNet xPON OAM RX: len=%u msg0=%#010x channel=%u gem=%u crc=%u runt=%u long=%u consumed=%u\n",
-			    skb_len, raw0,
-			    channel, gem_port_id, !!(raw0 & ERX_XPON_CRC_ERROR),
-			    !!(raw0 & ERX_XPON_RUNT), !!(raw0 & ERX_XPON_LONG),
+			    skb_len, msg0,
+			    channel, gem_port_id, !!(msg0 & ERX_XPON_CRC_ERROR),
+			    !!(msg0 & ERX_XPON_RUNT), !!(msg0 & ERX_XPON_LONG),
 			    consumed);
 
 	return true;
