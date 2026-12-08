@@ -7,6 +7,7 @@
 
 #include <linux/netdevice.h>
 #include <linux/skbuff.h>
+#include <linux/skbuff.h>
 
 struct airoha_ppe;
 struct airoha_qdma;
@@ -43,10 +44,5 @@ void airoha_whnat_complete(void);
 /* Provided by the QDMA and PPE code. */
 int airoha_whnat_qdma_xmit(struct airoha_qdma *qdma, struct sk_buff *skb);
 void airoha_whnat_invalidate_vif(struct airoha_ppe *ppe, int idx);
-
-/* Called by mt76 through symbol_get(). */
-int en75_whnat_register_vif(struct net_device *dev);
-void en75_whnat_unregister_vif(struct net_device *dev);
-bool en75_whnat_upstream_early(struct sk_buff *skb);
 
 #endif /* AIROHA_WHNAT_H */

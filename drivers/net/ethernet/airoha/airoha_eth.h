@@ -8,6 +8,7 @@
 #define AIROHA_ETH_H
 
 #include <linux/atomic.h>
+#include <linux/args.h>
 #include <linux/bitfield.h>
 #include <linux/debugfs.h>
 #include <linux/etherdevice.h>
@@ -1416,17 +1417,6 @@ struct airoha_ppe {
 	struct airoha_ppe_v1 v1;
 };
 
-enum airoha_ids {
-	econet_en751221 = 0x751221,
-	econet_en751627 = 0x751627,
-	econet_en7528 = 0x7528,
-	econet_en7580 = 0x7580,
-	airoha_en7523 = 0x7523,
-	airoha_en7581 = 0x7581,
-	airoha_an7583 = 0x7583,
-	airoha_an7552 = 0x7552,
-};
-
 struct platform_device;
 
 struct airoha_eth;
@@ -1437,7 +1427,7 @@ enum airoha_mac_addr_mode {
 };
 
 struct airoha_eth_soc_data {
-	enum airoha_ids version;
+	u32 version;
 	enum airoha_mac_addr_mode mac_addr_mode;
 	const char *const *xsi_rsts_names;
 	int num_xsi_rsts;
@@ -1538,6 +1528,55 @@ struct airoha_eth {
 #define airoha_qdma_get(qdma, offset, mask) \
 	FIELD_GET((mask), airoha_qdma_rr((qdma), (offset)))
 
+static inline bool airoha_is_751221(struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x751221;
+}
+
+static inline bool airoha_is_751627(struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x751627;
+}
+
+static inline bool airoha_is_7528(struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x7528;
+}
+
+static inline bool airoha_is_7580(struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x7580;
+}
+
+static inline bool airoha_is_7523(struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x7523;
+}
+
+static inline bool airoha_is_7581(struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x7581;
+}
+
+static inline bool airoha_is_7552(struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x7552;
+}
+
+static inline bool airoha_is_7583(struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x7583;
+}
+
+#define __AIROHA_EXPAND(...)		__AIROHA_EXPAND2(__AIROHA_EXPAND2(__AIROHA_EXPAND2(__VA_ARGS__)))
+#define __AIROHA_EXPAND2(...)		__AIROHA_EXPAND1(__AIROHA_EXPAND1(__AIROHA_EXPAND1(__VA_ARGS__)))
+#define __AIROHA_EXPAND1(...)		__VA_ARGS__
+#define __AIROHA_IS_STEP(_eth, _a, ...)	airoha_is_##_a(_eth) __VA_OPT__(|| __AIROHA_IS_NEXT __AIROHA_PARENS (_eth, __VA_ARGS__))
+#define __AIROHA_IS_NEXT() 		__AIROHA_IS_STEP
+
+#define airoha_is(_eth, ...)		(__AIROHA_EXPAND(__AIROHA_IS_STEP((_eth), __VA_ARGS__)))
+#define get_airoha_target(_eth)		(_eth)->soc->version
+
 void airoha_qdma_setup(struct airoha_qdma *qdma, struct airoha_eth *eth,
 		       void __iomem *regs, u8 id, u8 num_channels);
 int airoha_qdma_init(struct platform_device *pdev, struct airoha_eth *eth,
@@ -1552,7 +1591,7 @@ void airoha_qdma_stop_napi(struct airoha_qdma *qdma);
 static inline u16 airoha_qdma_get_txq(struct airoha_qdma *qdma, u16 qid)
 {
 	qid %= qdma->eth->soc->tx_ring;
-	if (qid == 6 && qdma->eth->soc->version == airoha_en7523 &&
+	if (qid == 6 && qdma->eth->soc->version == 0x7523 &&
 	    qdma == &qdma->eth->qdma[0])
 		qid++;
 	return qid;
@@ -1563,24 +1602,11 @@ static inline bool airoha_is_lan_gdm_dev(struct airoha_gdm_dev *dev)
 	return !test_bit(AIROHA_DEV_F_WAN, &dev->flags);
 }
 
-#define get_airoha_target(_eth)		(_eth)->soc->version
-#define airoha_is(_eth, ...)                                        \
-	({                                                         \
-		const enum airoha_ids _ids[] = { __VA_ARGS__, 0 }; \
-		bool _found = false;                               \
-		for (int _i = 0; _ids[_i] != 0; _i++) {            \
-			if (_ids[_i] == get_airoha_target(_eth)) {     \
-				_found = true;                     \
-				break;                             \
-			}                                          \
-		}                                                  \
-		_found;                                            \
-	})
+#define __AIROHA_PARENS ()
 
 static inline bool airoha_is_econet(struct airoha_eth *eth)
 {
-	return airoha_is(eth, econet_en751221, econet_en751627,
-			 econet_en7528, econet_en7580);
+	return airoha_is(eth, 751221, 751627, 7528, 7580);
 }
 
 static inline bool airoha_has_legacy_qdma(struct airoha_eth *eth)
@@ -1591,7 +1617,7 @@ static inline bool airoha_has_legacy_qdma(struct airoha_eth *eth)
 static inline bool airoha_has_wed(struct airoha_eth *eth)
 {
 	return IS_ENABLED(CONFIG_NET_AIROHA_SOC_WED) &&
-	       airoha_is(eth, econet_en7528, econet_en7580, airoha_en7523);
+	       airoha_is(eth, 7528, 7580, 7523);
 }
 
 static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
@@ -1600,15 +1626,15 @@ static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
 	int qid = q - &qdma->q_rx[0];
 
 	switch (qdma->eth->soc->version) {
-	case airoha_en7523:
-	case airoha_an7552:
+	case 0x7523:
+	case 0x7552:
 		/* EN7523 and AN7552 support four LRO RX queues (11-14). */
 		BUILD_BUG_ON(hweight32(EN7523_AIROHA_RXQ_LRO_EN_MASK) >
 			     EN7523_AIROHA_MAX_NUM_LRO_QUEUES);
 
 		return !!(EN7523_AIROHA_RXQ_LRO_EN_MASK & BIT(qid));
-	case airoha_en7581:
-	case airoha_an7583:
+	case 0x7581:
+	case 0x7583:
 		/* EN7581 SoC supports at most 8 LRO rx queues (24-31) */
 		BUILD_BUG_ON(hweight32(AIROHA_RXQ_LRO_EN_MASK) >
 			     AIROHA_MAX_NUM_LRO_QUEUES);
@@ -1620,7 +1646,7 @@ static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
 }
 
 #define airoha_is_en7580_xsi(dev)              \
-	(airoha_is(dev->eth, econet_en7580) && \
+	(airoha_is(dev->eth, 7580) && \
 	 dev->port->id == AIROHA_GDM3_IDX &&   \
 	 !netdev_uses_dsa(netdev_from_priv(dev)))
 

@@ -6,7 +6,7 @@
  * can use the PPE through a CPU-assisted path:
  *
  * - Upstream, mt76 offers each received Ethernet frame to
- *   en75_whnat_upstream_early() before GRO. The frame gets an 802.1Q tag
+ *   airoha_whnat_upstream_early() before GRO. The frame gets an 802.1Q tag
  *   carrying the index of its vif and goes to the PPE through the LAN QDMA.
  *   A bound flow leaves through its GDM port. An unbound one comes back to
  *   the CPU still tagged, which lets the PPE bind it, and is handed to GRO
@@ -19,7 +19,7 @@
  * netdevice events hand them out: a cfg80211 AP, AP VLAN or station netdev
  * gets one when it comes up and loses it when it goes down, so mt76 only
  * has to offer received frames. With the whnat_auto_vifs module parameter
- * cleared, mt76 registers the vifs with en75_whnat_register_vif() instead.
+ * cleared, mt76 registers the vifs with airoha_whnat_register_vif() instead.
  * The offload is on whenever it is built and a PPE is active; clearing the
  * whnat_enable module parameter hands nothing more to the PPE.
  */
@@ -88,16 +88,7 @@ module_param_cb(whnat_fallback, &counter_ops, &fallback, 0444);
 
 bool airoha_whnat_supported(struct airoha_eth *eth)
 {
-	switch(get_airoha_target(eth)) {
-	case econet_en751221:
-	case econet_en751627:
-	case econet_en7528:
-	case airoha_en7523:
-		return true;
-	default:
-		break;
-	}
-	return false;
+	return airoha_is(eth, 751221, 751627, 7528, 7523);
 }
 
 bool airoha_whnat_active(void)
@@ -191,7 +182,7 @@ void airoha_whnat_clear_qdma(struct airoha_qdma *qdma)
 }
 
 /* Give a WiFi netdev a slot; the slot index tags its frames in the PPE. */
-static int airoha_whnat_register_vif(struct net_device *dev)
+static int _airoha_whnat_register_vif(struct net_device *dev)
 {
 	int i, idx = -ENOSPC;
 
@@ -222,17 +213,17 @@ out:
 	return idx;
 }
 
-int en75_whnat_register_vif(struct net_device *dev)
+int airoha_whnat_register_vif(struct net_device *dev)
 {
 	/* In automatic mode only NETDEV_UP may publish a slot. */
 	if (whnat_auto_vifs)
 		return airoha_whnat_vif_index(dev);
 
-	return airoha_whnat_register_vif(dev);
+	return _airoha_whnat_register_vif(dev);
 }
-EXPORT_SYMBOL_GPL(en75_whnat_register_vif);
+EXPORT_SYMBOL_GPL(airoha_whnat_register_vif);
 
-static void airoha_whnat_unregister_vif(struct net_device *dev)
+static void _airoha_whnat_unregister_vif(struct net_device *dev)
 {
 	int i;
 
@@ -247,12 +238,12 @@ static void airoha_whnat_unregister_vif(struct net_device *dev)
 	mutex_unlock(&vif_lock);
 }
 
-void en75_whnat_unregister_vif(struct net_device *dev)
+void airoha_whnat_unregister_vif(struct net_device *dev)
 {
 	if (!whnat_auto_vifs)
-		airoha_whnat_unregister_vif(dev);
+		_airoha_whnat_unregister_vif(dev);
 }
-EXPORT_SYMBOL_GPL(en75_whnat_unregister_vif);
+EXPORT_SYMBOL_GPL(airoha_whnat_unregister_vif);
 
 static bool airoha_whnat_eligible(struct net_device *dev)
 {
@@ -278,13 +269,13 @@ static int airoha_whnat_netdev_event(struct notifier_block *nb,
 	case NETDEV_UP:
 		if (!airoha_whnat_eligible(dev))
 			break;
-		idx = airoha_whnat_register_vif(dev);
+		idx = _airoha_whnat_register_vif(dev);
 		if (idx < 0)
 			netdev_warn(dev, "WHNAT slot unavailable: %d\n", idx);
 		break;
 	case NETDEV_GOING_DOWN:
 	case NETDEV_UNREGISTER:
-		airoha_whnat_unregister_vif(dev);
+		_airoha_whnat_unregister_vif(dev);
 		break;
 	default:
 		break;
@@ -312,7 +303,7 @@ int airoha_whnat_vif_index(struct net_device *dev)
 	return idx;
 }
 
-bool en75_whnat_upstream_early(struct sk_buff *skb)
+bool airoha_whnat_upstream_early(struct sk_buff *skb)
 {
 	struct net_device *vif_dev;
 	struct airoha_qdma *qdma;
@@ -371,7 +362,7 @@ out:
 
 	return taken;
 }
-EXPORT_SYMBOL_GPL(en75_whnat_upstream_early);
+EXPORT_SYMBOL_GPL(airoha_whnat_upstream_early);
 
 void airoha_npu_rx_skb(struct sk_buff *skb, struct napi_struct *napi,
 		       u8 vif, u8 reason, u16 hash)
@@ -384,7 +375,7 @@ void airoha_npu_rx_skb(struct sk_buff *skb, struct napi_struct *napi,
 	rcu_read_lock_bh();
 	ppe = rcu_dereference_bh(active_ppe);
 	dev = rcu_dereference_bh(vifs[vif]);
-	if (!ppe || !airoha_is(ppe->common.eth, airoha_en7523) ||
+	if (!ppe || !airoha_is(ppe->common.eth, 7523) ||
 	    !dev || !netif_running(dev)) {
 		rcu_read_unlock_bh();
 		goto drop;
@@ -500,7 +491,7 @@ bool airoha_whnat_rx(struct sk_buff *skb, struct napi_struct *napi,
 
 	rcu_read_lock_bh();
 	ppe = rcu_dereference_bh(active_ppe);
-	if (!ppe || (airoha_is(ppe->common.eth, airoha_en7523) && qdma_id)) {
+	if (!ppe || (airoha_is(ppe->common.eth, 7523) && qdma_id)) {
 		rcu_read_unlock_bh();
 		return false;
 	}
@@ -539,7 +530,7 @@ bool airoha_whnat_rx(struct sk_buff *skb, struct napi_struct *napi,
 	} else {
 		skb->protocol = eth_type_trans(skb, dev);
 		/* Learn against the original vif, after removing its private tag. */
-		if (airoha_is(ppe->common.eth, airoha_en7523) &&
+		if (airoha_is(ppe->common.eth, 7523) &&
 		    hash != EN7523_AIROHA_RXD4_FOE_ENTRY_INVALID &&
 		    (reason == AIROHA_PPE_CPU_REASON_FOE_UNHIT ||
 		     reason == AIROHA_PPE_CPU_REASON_HIT_UNBIND ||

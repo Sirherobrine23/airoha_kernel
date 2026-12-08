@@ -117,14 +117,14 @@ enum airoha_tso_version airoha_tso_version(struct airoha_eth *eth)
 		return AIROHA_TSO_NONE;
 
 	switch (get_airoha_target(eth)) {
-	case econet_en751627:
-	case econet_en7528:
-	case econet_en7580:
+	case 0x751627:
+	case 0x7528:
+	case 0x7580:
 		return AIROHA_TSO_V1;
-	case airoha_en7523:
-	case airoha_en7581:
-	case airoha_an7583:
-	case airoha_an7552:
+	case 0x7523:
+	case 0x7581:
+	case 0x7583:
+	case 0x7552:
 		return AIROHA_TSO_V2;
 	default:
 		break;

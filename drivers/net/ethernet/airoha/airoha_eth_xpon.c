@@ -104,7 +104,7 @@ static int airoha_validate_xpon_link_gdm2(struct net_device *netdev,
 	 * protocol-specific FE and descriptor operations remain separate.
 	 */
 	if (airoha_is_econet(dev->eth)) {
-		if (!airoha_is(dev->eth, econet_en751627, econet_en7528, econet_en7580))
+		if (!airoha_is(dev->eth, 751627, 7528, 7580))
 			return -EOPNOTSUPP;
 	} else if (!dev->eth->soc->gpon_metadata) {
 		return -EOPNOTSUPP;
@@ -165,8 +165,7 @@ static void airoha_eth_update_gpon_pse_buf(struct airoha_gdm_dev *dev,
 
 bool airoha_xpon_has_10g_mac(struct airoha_eth *eth)
 {
-	return airoha_is(eth, econet_en7580, airoha_en7581,
-			 airoha_an7583);
+	return airoha_is(eth, 7580, 7581, 7583);
 }
 
 static int airoha_xpon_fe_mode(struct airoha_eth *eth, enum xpon_mode mode,
@@ -293,7 +292,7 @@ static int airoha_xpon_set_mode(struct net_device *netdev,
 	 * for the EN7523 1G GPON MAC only.  Other values of the SDK's
 	 * FE_MISC_CONFIG enum are not literal GDM2 register bitfields.
 	 */
-	if (airoha_is(eth, airoha_en7523, airoha_an7552))
+	if (airoha_is(eth, 7523, 7552))
 		airoha_fe_rmw(eth, REG_GDM_MISC_CFG, GDM2_RLS_MODE_MASK,
 			      gpon_1g ? GDM2_RLS_MODE_MASK : 0);
 
@@ -316,7 +315,7 @@ static int airoha_xpon_set_mode(struct net_device *netdev,
 	 * Do not reuse those thresholds for the xpon_10g QDMA backend: the
 	 * vendor 10G stack uses channel-close status and T-CONT setup instead.
 	 */
-	if (gpon_1g && airoha_is(eth, airoha_en7523)) {
+	if (gpon_1g && airoha_is(eth, 7523)) {
 		airoha_eth_update_gpon_pse_buf(dev, 1);
 		airoha_qdma_set(qdma, REG_PSE_BUF_USAGE_CFG,
 				PSE_BUF_ESTIMATE_EN_MASK);
@@ -325,10 +324,10 @@ static int airoha_xpon_set_mode(struct net_device *netdev,
 				  PSE_BUF_ESTIMATE_EN_MASK);
 
 	if (fe_mode == AIROHA_XPON_FE_IEEE_1G && qdma->regs) {
-		if (airoha_is(eth, airoha_en7523, airoha_an7552)) {
+		if (airoha_is(eth, 7523, 7552)) {
 			airoha_qdma_wr(qdma, 0x1130, 0);
 			airoha_qdma_wr(qdma, 0x1134, 0x010c);
-		} else if (airoha_is(eth, econet_en7528)) {
+		} else if (airoha_is(eth, 7528)) {
 			airoha_qdma_wr(qdma, 0x630, 0);
 			airoha_qdma_wr(qdma, 0x634, 0xcf506);
 		}
@@ -442,7 +441,7 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 		return -EOPNOTSUPP;
 
 	setup_dba = gpon_1g && !dev->eth->soc->legacy_qdma &&
-		    !airoha_is(dev->eth, airoha_an7552);
+		    !airoha_is(dev->eth, 7552);
 
 	if (setup_dba && enable) {
 		ret = airoha_qdma_set_gpon_dba_report(netdev, channel, true);
@@ -534,7 +533,7 @@ static int airoha_xpon_register_link(struct net_device *netdev,
 	 * stack still delivers GPON/EPON MAC events through QDMA_WAN external
 	 * interrupt bits 16/17.
 	 */
-	if (airoha_is(dev->eth, econet_en751627, econet_en7528)) {
+	if (airoha_is(dev->eth, 751627, 7528)) {
 		ret = airoha_qdma_mips_set_xpon_irq(dev->qdma, mode, true);
 		if (ret) {
 			clear_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags);
@@ -572,7 +571,7 @@ static void airoha_xpon_unregister_link(struct net_device *netdev,
 	if (READ_ONCE(dev->xpon_ops) != ops || READ_ONCE(dev->xpon_priv) != priv)
 		return;
 
-	if (airoha_is(dev->eth, econet_en751627, econet_en7528))
+	if (airoha_is(dev->eth, 751627, 7528))
 		airoha_qdma_mips_set_xpon_irq(dev->qdma, dev->xpon_mode, false);
 
 	airoha_gdm_xpon_stop(dev);
@@ -923,7 +922,7 @@ int econet_validate_xpon_gdm2(struct net_device *netdev,
 
 	port = netdev_priv(netdev);
 	if (!port->eth ||
-	    !airoha_is(port->eth, econet_en751221, econet_en751627, econet_en7528) ||
+	    !airoha_is(port->eth, 751221, 751627, 7528) ||
 	    port->fport != ETX_FPORT_GDM2)
 		return -EOPNOTSUPP;
 
@@ -1496,7 +1495,7 @@ static int airoha_retire_channel(struct net_device *netdev,
 		return -EINVAL;
 
 	eth = dev->eth;
-	if (airoha_is(eth, econet_en751221) && airoha_pse_iq_abnormal(eth)) {
+	if (airoha_is(eth, 751221) && airoha_pse_iq_abnormal(eth)) {
 		netdev_info(netdev,
 			    "PSE input queues abnormal, GDM2 channel %u not retired\n",
 			    channel);
@@ -1538,7 +1537,7 @@ static void airoha_retire_drop(struct airoha_eth *eth,
 	u8 drop;
 	int ret;
 
-	en7512 = airoha_is(eth, econet_en751221, econet_en751627, econet_en7528);
+	en7512 = airoha_is(eth, 751221, 751627, 7528);
 	drop = en7512 ? ETX_FPORT_DROP : FE_PSE_PORT_DROP;
 
 	txchn = airoha_fe_rr(eth, REG_GDM_TXCHN_EN(AIROHA_GDM2_IDX));
@@ -1606,7 +1605,7 @@ static void airoha_retire_all(struct net_device *netdev)
 
 	eth = dev->eth;
 
-	if (airoha_is(eth, econet_en751221) && airoha_pse_iq_abnormal(eth)) {
+	if (airoha_is(eth, 751221) && airoha_pse_iq_abnormal(eth)) {
 		netdev_info(netdev,
 			    "PSE input queues abnormal, GDM2 channels not retired\n");
 		return;
@@ -1910,16 +1909,16 @@ static const struct airoha_eth_xpon_ops *airoha_eth_get_xpon_ops(struct net_devi
 		return NULL;
 
 	switch (dev->eth->soc->version) {
-	case econet_en751221:
+	case 0x751221:
 		return &econet_xpon_ops;
-	case econet_en751627:
-	case econet_en7528:
+	case 0x751627:
+	case 0x7528:
 		return &en7528_xpon_ops;
-	case econet_en7580:
-	case airoha_en7523:
-	case airoha_en7581:
-	case airoha_an7583:
-	case airoha_an7552:
+	case 0x7580:
+	case 0x7523:
+	case 0x7581:
+	case 0x7583:
+	case 0x7552:
 		return &airoha_xpon_ops;
 	default:
 		return NULL;

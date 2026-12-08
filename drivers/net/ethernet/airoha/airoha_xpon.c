@@ -41,7 +41,7 @@
 #include "airoha_xpon.h"
 
 struct airoha_xpon_match_data {
-	enum airoha_ids version;
+	u32 version;
 	u32 gpon_irq_mask;
 	u8 gpon_fine_delay;
 	u16 gpon_rsp_time_activation;
@@ -1492,12 +1492,12 @@ static int epon_hw_prepare(struct airoha_xpon *p)
 		epon_wr(p, EPON_TRX_ADJUST_TIME2, EPON_TRX_ADJUST_TIME2_DEF);
 		epon_wr(p, EPON_TXFETCH_CFG, EPON_TXFETCH_DEFAULT);
 		epon_wr(p, EPON_LASER_ONOFF_TIME, EPON_LASER_ONOFF_DEFAULT);
-		if (p->data->version == econet_en7528)
+		if (p->data->version == 7528)
 			cal_cnst = 0x2612010c;
 		cal_cnst = (cal_cnst & ~EPON_TX_CAL_CNST_IPG_MASK) | EPON_IPG_DEFAULT;
 		epon_wr(p, EPON_TX_CAL_CNST, cal_cnst);
-		if (p->data->version == airoha_en7523 ||
-		    p->data->version == airoha_an7552)
+		if (p->data->version == 7523 ||
+		    p->data->version == 7552)
 			epon_wr(p, EPON_SNF_MPCP_OAM_CTL, 0x382b0000);
 	}
 
@@ -2987,7 +2987,7 @@ static const struct xpon_mac_desc en7580_desc = {
 };
 
 static const struct airoha_xpon_match_data en751221_xpon_data = {
-	.version = econet_en751221,
+	.version = 0x751221,
 	.gpon_fine_delay = 0x1c,
 	.gpon_rsp_time_activation = GPON_RSP_TIME_ACT_EN751221,
 	.gpon_idle_gem_threshold = GPON_IDLE_GEM_THLD_DEFAULT,
@@ -2999,7 +2999,7 @@ static const struct airoha_xpon_match_data en751221_xpon_data = {
 };
 
 static const struct airoha_xpon_match_data en7528_xpon_data = {
-	.version = econet_en7528,
+	.version = 0x7528,
 	.gpon_fine_delay = 0x1c,
 	.gpon_rsp_time_activation = GPON_RSP_TIME_ACT_EN7528,
 	.gpon_idle_gem_threshold = GPON_IDLE_GEM_THLD_DEFAULT,
@@ -3012,7 +3012,7 @@ static const struct airoha_xpon_match_data en7528_xpon_data = {
 };
 
 static const struct airoha_xpon_match_data en7580_xpon_data = {
-	.version = econet_en7580,
+	.version = 0x7580,
 	.has_10g = true,
 	.gpon_fine_delay = DBG_DLY_FINE_INT_DEFAULT,
 	.gpon_rsp_time_activation = GPON_RSP_TIME_ACT_EN7523,
@@ -3022,7 +3022,7 @@ static const struct airoha_xpon_match_data en7580_xpon_data = {
 };
 
 static const struct airoha_xpon_match_data en7523_xpon_data = {
-	.version = airoha_en7523,
+	.version = 0x7523,
 	.gpon_fine_delay = DBG_DLY_FINE_INT_DEFAULT,
 	.gpon_rsp_time_activation = GPON_RSP_TIME_ACT_EN7523,
 	.gpon_idle_gem_threshold = GPON_IDLE_GEM_THLD_EN7523,
@@ -3033,7 +3033,7 @@ static const struct airoha_xpon_match_data en7523_xpon_data = {
 };
 
 static const struct airoha_xpon_match_data an7552_xpon_data = {
-	.version = airoha_an7552,
+	.version = 0x7552,
 	.gpon_fine_delay = DBG_DLY_FINE_INT_DEFAULT,
 	.gpon_rsp_time_activation = GPON_RSP_TIME_ACT_EN7523,
 	.gpon_idle_gem_threshold = GPON_IDLE_GEM_THLD_AN7552,
@@ -3045,7 +3045,7 @@ static const struct airoha_xpon_match_data an7552_xpon_data = {
 
 static const struct airoha_xpon_match_data an7581_xpon_data = {
 	.ieee_v2 = true,
-	.version = airoha_en7581,
+	.version = 0x7581,
 	.has_10g = true,
 	.gpon_fine_delay = DBG_DLY_FINE_INT_DEFAULT,
 	.gpon_rsp_time_activation = GPON_RSP_TIME_ACT_EN7523,
@@ -3059,7 +3059,7 @@ static const struct airoha_xpon_match_data an7581_xpon_data = {
 
 static const struct airoha_xpon_match_data an7583_xpon_data = {
 	.ieee_v2 = true,
-	.version = airoha_an7583,
+	.version = 0x7583,
 	.has_10g = true,
 	.gpon_fine_delay = DBG_DLY_FINE_INT_DEFAULT,
 	.gpon_rsp_time_activation = GPON_RSP_TIME_ACT_EN7523,
@@ -3085,23 +3085,23 @@ static const struct of_device_id airoha_xpon_of_match[] = {
 };
 
 static const struct airoha_xpon_match_data *
-airoha_xpon_match_soc(enum airoha_ids version)
+airoha_xpon_match_soc(u32 version)
 {
 	switch (version) {
-	case econet_en751221:
+	case 0x751221:
 		return &en751221_xpon_data;
-	case econet_en751627:
-	case econet_en7528:
+	case 0x751627:
+	case 0x7528:
 		return &en7528_xpon_data;
-	case econet_en7580:
+	case 0x7580:
 		return &en7580_xpon_data;
-	case airoha_en7523:
+	case 0x7523:
 		return &en7523_xpon_data;
-	case airoha_an7552:
+	case 0x7552:
 		return &an7552_xpon_data;
-	case airoha_en7581:
+	case 0x7581:
 		return &an7581_xpon_data;
-	case airoha_an7583:
+	case 0x7583:
 		return &an7583_xpon_data;
 	default:
 		return NULL;
@@ -3191,7 +3191,7 @@ int airoha_xpon_add_hw(struct airoha_eth *eth, struct device_node *np,
 
 	tod_init(pdev, p);
 
-	desc = p->data->version == econet_en7580 ? &en7580_desc :
+	desc = p->data->version == 7580 ? &en7580_desc :
 		(p->data->has_10g ? &airoha_10g_desc : &airoha_1g_desc);
 	p->xpon = xpon_device_alloc(dev, desc, &airoha_mac_ops, p);
 	if (IS_ERR(p->xpon)) {

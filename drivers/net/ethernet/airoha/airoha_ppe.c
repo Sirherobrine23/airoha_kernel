@@ -66,7 +66,7 @@ static int airoha_ppe_get_num_stats_entries(struct airoha_ppe *ppe)
 	if (!IS_ENABLED(CONFIG_NET_AIROHA_FLOW_STATS))
 		return -EOPNOTSUPP;
 
-	if (airoha_is(ppe->common.eth, airoha_an7583))
+	if (airoha_is(ppe->common.eth, 7583))
 		return -EOPNOTSUPP;
 
 	return ppe->common.eth->soc->ppe_stats_entries;
@@ -111,7 +111,7 @@ static int airoha_ppe_hw_to_sw_idx(struct airoha_ppe *ppe, u32 hw_idx,
 	u32 dram_num_entries = ppe->common.eth->soc->ppe_dram_entries;
 	u32 ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
 
-	if (!airoha_is(ppe->common.eth, airoha_en7523)) {
+	if (!airoha_is(ppe->common.eth, 7523)) {
 		if (hw_idx >= ppe_num_entries)
 			return -ERANGE;
 
@@ -137,7 +137,7 @@ static u32 airoha_ppe_sw_to_hw_idx(struct airoha_ppe *ppe, u32 sw_idx)
 {
 	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
 
-	if (airoha_is(ppe->common.eth, airoha_en7523) && sw_idx >= sram_num_entries)
+	if (airoha_is(ppe->common.eth, 7523) && sw_idx >= sram_num_entries)
 		return ppe->common.eth->soc->ppe_dram_entries + sw_idx - sram_num_entries;
 
 	return sw_idx;
@@ -153,7 +153,7 @@ u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe)
 	 * foe_dma + hw_idx * AIROHA_FOE_ENTRY_SIZE, so the allocation must
 	 * cover AN7552_FOE_DRAM_HASH_BASE + ppe_dram_entries.
 	 */
-	if (airoha_is(ppe->common.eth, airoha_an7552))
+	if (airoha_is(ppe->common.eth, 7552))
 		return AN7552_FOE_DRAM_HASH_BASE +
 		       ppe->common.eth->soc->ppe_dram_entries;
 
@@ -165,7 +165,7 @@ static void airoha_ppe_foe_decode_entry(struct airoha_eth *eth,
 {
 	struct an7552_foe_bridge br;
 
-	if (!airoha_is(eth, airoha_an7552) ||
+	if (!airoha_is(eth, 7552) ||
 	    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1) !=
 	    PPE_PKT_TYPE_BRIDGE)
 		return;
@@ -200,7 +200,7 @@ static void airoha_ppe_foe_encode_entry(struct airoha_eth *eth,
 	struct an7552_foe_bridge *hw = &dst->an7552_bridge;
 
 	*dst = *entry;
-	if (!airoha_is(eth, airoha_an7552) ||
+	if (!airoha_is(eth, 7552) ||
 	    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1) !=
 	    PPE_PKT_TYPE_BRIDGE)
 		return;
@@ -294,7 +294,7 @@ void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
 	 * this port index, and hw_init already programs a generous MTU for all
 	 * FPs; don't undercut it with the (smaller) per-port L2 size here.
 	 */
-	if (airoha_is(eth, airoha_en7523))
+	if (airoha_is(eth, 7523))
 		len = max_t(u32, len, 2000);
 
 	ppe_id = !airoha_is_lan_gdm_dev(dev) && airoha_ppe_is_enabled(eth, 1);
@@ -313,7 +313,7 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 	struct airoha_eth *eth = ppe->common.eth;
 	int i, sram_num_stats_entries;
 
-	if (airoha_is(eth, airoha_an7552) &&
+	if (airoha_is(eth, 7552) &&
 	    WARN_ON_ONCE(sram_ppe_num_data_entries != AN7552_PPE_DRAM_IDX_BASE))
 		return;
 
@@ -357,7 +357,7 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 
 		if (eth->soc->foe_format == AIROHA_FOE_FORMAT_V2) {
 			/**
-			 * the airoha_en7523 support for 64 and 80 bytes, current use 80 bytes for ppe
+			 * the 7523 support for 64 and 80 bytes, current use 80 bytes for ppe
 			 * 0 = 64 Bytes
 			 * 1 = 80 Bytes
 			 */
@@ -496,10 +496,10 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 		/* The AN7552 SDK explicitly disables FIN_FAST_RP. Clear it
 		 * even when firmware left the PPE configured before probing.
 		 */
-		if (airoha_is(eth, airoha_an7552))
+		if (airoha_is(eth, 7552))
 			airoha_fe_clear(eth, REG_PPE_TB_CFG(i),
 					PPE_TB_CFG_FIN_FAST_RP_MASK);
-		if (airoha_is(eth, airoha_an7552))
+		if (airoha_is(eth, 7552))
 			airoha_fe_set(eth, REG_PPE_TB_CFG(i),
 				      PPE_TB_CFG_AGE_TCP_FIN_MASK |
 				      PPE_TB_CFG_AGE_UDP_MASK |
@@ -510,7 +510,7 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 		/* The bind limits reset to zero, which keeps the AN7552 PPE
 		 * from learning any entry. Use the AN7552 SDK values.
 		 */
-		if (airoha_is(eth, airoha_an7552)) {
+		if (airoha_is(eth, 7552)) {
 			airoha_fe_wr(eth, REG_PPE_BIND_LIMIT0(i),
 				     FIELD_PREP(PPE_BIND_LIMIT0_HALF_MASK, 4000) |
 				     FIELD_PREP(PPE_BIND_LIMIT0_QUARTER_MASK, 4000));
@@ -892,7 +892,7 @@ static int airoha_ppe_vlan_path(struct airoha_eth *eth, struct flow_rule *rule,
 		return 0;
 
 	if (eth->soc->foe_format != AIROHA_FOE_FORMAT_V1 &&
-	    !airoha_is(eth, airoha_en7523, airoha_an7552))
+	    !airoha_is(eth, 7523, 7552))
 		return -EOPNOTSUPP;
 
 	if (path->ingress_xpon && path->egress_xpon)
@@ -1491,12 +1491,12 @@ static int airoha_foe_entry_set_wdma(struct airoha_eth *eth,
 	    info->wcid > 0xff || info->bss > 0x3f)
 		return -EOPNOTSUPP;
 
-	if (airoha_is(eth, airoha_en7523)) {
+	if (airoha_is(eth, 7523)) {
 		*ib2 |= FIELD_PREP(AIROHA_FOE_IB2_NBQ, ring) |
 			FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT, FE_PSE_PORT_GDM3) |
 			AIROHA_FOE_IB2_PSE_QOS;
 		*qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL, 6 + ring);
-	} else if (airoha_is(eth, econet_en7580)) {
+	} else if (airoha_is(eth, 7580)) {
 		/* The SDK routes the four WDMA RX rings through GDM3/NBQ. */
 		*ib2 = FIELD_PREP(AIROHA_FOE_IB2_NBQ, ring) |
 			FIELD_PREP(EN7580_FOE_IB2_PSE_PORT, FE_PSE_PORT_GDM3) |
@@ -1549,13 +1549,13 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 	 * yields ib2=0x3e240 vs the vendor's 0x240 for the same flow.
 	 */
 	val = FIELD_PREP(AIROHA_FOE_IB2_PORT_AG,
-			 airoha_is(eth, airoha_en7523) ? 0x0 : 0x1f);
+			 airoha_is(eth, 7523) ? 0x0 : 0x1f);
 	if (netdev) {
 		struct airoha_wdma_info info = {};
 
 		if (!airoha_ppe_get_wdma_info(netdev, data->eth.h_dest,
 					      &info)) {
-			if (airoha_is(eth, airoha_en7523, econet_en7580)) {
+			if (airoha_is(eth, 7523, 7580)) {
 				wlan_etype = airoha_foe_entry_set_wdma(eth, &info,
 								       &val, &qdata);
 				if (wlan_etype < 0)
@@ -1564,10 +1564,10 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 			}
 			val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ, info.idx) |
 			       FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT,
-					  airoha_is(eth, airoha_en7523) ?
+					  airoha_is(eth, 7523) ?
 					  FE_PSE_PORT_GDM3 :
 					  FE_PSE_PORT_CDM4);
-			if (airoha_is(eth, airoha_en7523))
+			if (airoha_is(eth, 7523))
 				val |= AIROHA_FOE_IB2_PSE_QOS;
 			qdata |= FIELD_PREP(AIROHA_FOE_ACTDP, info.bss);
 			wlan_etype = FIELD_PREP(AIROHA_FOE_MAC_WDMA_BAND,
@@ -1583,7 +1583,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 				wifi_idx = airoha_whnat_vif_index(netdev);
 			if (wifi_idx >= 0) {
 				/* CPU-assisted WiFi egress retains the vif in a VLAN tag. */
-				if (airoha_is(eth, airoha_en7523) ||
+				if (airoha_is(eth, 7523) ||
 				    data->vlan.num || data->pppoe.num ||
 				    type != PPE_PKT_TYPE_IPV4_HNAPT)
 					return -EOPNOTSUPP;
@@ -1604,7 +1604,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 				return -EINVAL;
 			}
 
-			if (airoha_is(eth, airoha_en7523, airoha_an7552) &&
+			if (airoha_is(eth, 7523, 7552) &&
 			    test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) &&
 			    dev->xpon_mode == XPON_MODE_GPON) {
 				int ret;
@@ -1651,7 +1651,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 			 * entry consume an unsupported descriptor path and drops
 			 * the flow as soon as it transitions to BIND.
 			 */
-			if (!airoha_is(eth, airoha_en7523, airoha_an7552) &&
+			if (!airoha_is(eth, 7523, 7552) &&
 			    airoha_is_lan_gdm_dev(dev))
 				val |= AIROHA_FOE_IB2_FAST_PATH;
 			if (xpon_flow)
@@ -1659,7 +1659,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 			else if (dsa_port >= 0)
 				val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ,
 						  dsa_port);
-			else if (airoha_is(eth, airoha_en7523) &&
+			else if (airoha_is(eth, 7523) &&
 				 port->id == AIROHA_GDM3_IDX &&
 				 dev->nbq != 0)
 				val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ, dev->nbq);
@@ -1675,7 +1675,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 
 wlan_done:
 	if (is_multicast_ether_addr(data->eth.h_dest))
-		val |= airoha_is(eth, econet_en7580) ?
+		val |= airoha_is(eth, 7580) ?
 			EN7580_FOE_IB2_MULTICAST : AIROHA_FOE_IB2_MULTICAST;
 
 	ports_pad = 0xa5a5a500 | (l4proto & 0xff);
@@ -1854,7 +1854,7 @@ static u32 airoha_ppe_foe_get_entry_hash(struct airoha_ppe *ppe,
 	hash ^= hv1 ^ hv2 ^ hv3;
 	hash ^= hash >> 16;
 
-	if (airoha_is(ppe->common.eth, airoha_en7523, airoha_an7552)) {
+	if (airoha_is(ppe->common.eth, 7523, 7552)) {
 		u32 dram_entries = ppe->common.eth->soc->ppe_dram_entries;
 		u32 sram_entries = airoha_ppe_get_total_sram_num_entries(ppe);
 
@@ -1989,7 +1989,7 @@ static void airoha_ppe_foe_flow_stats_update(struct airoha_ppe *ppe,
 
 	pse_port = FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, *ib2);
 	if (pse_port == FE_PSE_PORT_CDM4 ||
-	    (airoha_is(ppe->common.eth, airoha_en7523) &&
+	    (airoha_is(ppe->common.eth, 7523) &&
 	     pse_port == FE_PSE_PORT_GDM3))
 		return;
 
@@ -2771,7 +2771,7 @@ void airoha_ppe_lro_flush(struct airoha_eth *eth, unsigned int qdma_id)
 	struct airoha_ppe *ppe = eth->ppe;
 	unsigned int i;
 
-	if (!ppe || !airoha_is(eth, airoha_an7552) ||
+	if (!ppe || !airoha_is(eth, 7552) ||
 	    qdma_id >= AIROHA_MAX_NUM_QDMA)
 		return;
 
@@ -2807,7 +2807,7 @@ void airoha_ppe_check_lro(struct airoha_qdma *qdma, struct sk_buff *skb,
 	u8 dsfield;
 	int i, free_slot = -1;
 
-	if (!ppe || !airoha_is(eth, airoha_an7552) || skb->len <= 256 ||
+	if (!ppe || !airoha_is(eth, 7552) || skb->len <= 256 ||
 	    !(skb->dev->features & NETIF_F_LRO) ||
 	    !airoha_fe_get(eth, REG_CDM_LRO_EN(qdma_id + 1),
 			   AN7552_LRO_RXQ_EN_MASK) ||
@@ -2971,7 +2971,7 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
 	if (state == AIROHA_FOE_STATE_BIND)
 		goto unlock;
 
-	if (airoha_is(ppe->common.eth, airoha_en7523, airoha_an7552)) {
+	if (airoha_is(ppe->common.eth, 7523, 7552)) {
 		/* Match EN7523/AN7552 flows by tuple, using the hardware-learned
 		 * slot instead of assuming the software and hardware hash modes
 		 * agree. The HW may present
@@ -2995,7 +2995,7 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
 			}
 		}
 
-		if (e || !airoha_is(ppe->common.eth, airoha_an7552))
+		if (e || !airoha_is(ppe->common.eth, 7552))
 			goto unlock;
 	}
 
@@ -3074,7 +3074,7 @@ static int airoha_ppe_foe_flow_commit_entry(struct airoha_ppe *ppe,
 	e->hash = 0xffff;
 
 	spin_lock_bh(&ppe_lock);
-	if (airoha_is(ppe->common.eth, airoha_en7523, airoha_an7552))
+	if (airoha_is(ppe->common.eth, 7523, 7552))
 		hlist_add_head(&e->list, &ppe->pending_flows);
 	else
 		hlist_add_head(&e->list, &ppe->foe_flow[hash]);
@@ -3156,7 +3156,7 @@ static void airoha_ppe_foe_flow_entry_update(struct airoha_ppe *ppe,
 	if (airoha_ppe_foe_read_entry_locked(ppe, e->hash, &hwe))
 		goto unlock;
 
-	if (airoha_is(ppe->common.eth, airoha_an7552) &&
+	if (airoha_is(ppe->common.eth, 7552) &&
 	    (!airoha_ppe_foe_compare_entry(e, &hwe) ||
 	     FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe.ib1) == AIROHA_FOE_STATE_INVALID ||
 	     FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe.ib1) == AIROHA_FOE_STATE_UNBIND)) {
@@ -3896,7 +3896,7 @@ static int airoha_ppe_datapath_init(struct airoha_eth *eth)
 
 	eth->ppe = ppe;
 	/* AN7552 also learns CPU-local LRO flows without a TC flowtable. */
-	if (airoha_is(eth, airoha_an7552)) {
+	if (airoha_is(eth, 7552)) {
 		airoha_ppe_hw_init(ppe);
 		ppe->offload_setup_done = true;
 	}
@@ -5393,7 +5393,7 @@ static int airoha_ppe_v1_flow_set_output(struct airoha_ppe *ppe,
 
 	put_unaligned_be32(l2[1], dmac);
 	put_unaligned_be16(FIELD_GET(AIROHA_FOE_L2_DMAC_LO, l2[2]), dmac + 4);
-	if (airoha_is(ppe->common.eth, econet_en7528) &&
+	if (airoha_is(ppe->common.eth, 7528) &&
 	    !airoha_ppe_get_wdma_info(odev, dmac, &info)) {
 		u8 ring = info.idx * 2 + info.queue;
 		u32 *data = airoha_foe_v1_data(entry);
@@ -5483,7 +5483,7 @@ static int airoha_ppe_v1_flow_set_output(struct airoha_ppe *ppe,
 		airoha_foe_v1_entry_set_pse_port(entry, AIROHA_FOE_V1_FP_QDMA_LAN);
 		airoha_foe_v1_entry_set_queue(entry, 0);
 		*data &= ~(AIROHA_FOE_V1_SHAPER_ID | AIROHA_FOE_V1_CHANNEL);
-		if (airoha_is(ppe->common.eth, econet_en7528))
+		if (airoha_is(ppe->common.eth, 7528))
 			*data |= FIELD_PREP(AIROHA_FOE_V1_CHANNEL, 1);
 		return 0;
 	}
@@ -5493,7 +5493,7 @@ static int airoha_ppe_v1_flow_set_output(struct airoha_ppe *ppe,
 	 * intercepts channel 0 (WDMA1 RX1) even for direct GDM1 PPE entries.
 	 * Use channel 1 (wired GDM1/GSW) for all non-WDMA GDM1 egress flows.
 	 */
-	if (airoha_is(ppe->common.eth, econet_en7528) &&
+	if (airoha_is(ppe->common.eth, 7528) &&
 	    gdm->port->id == FE_PSE_PORT_GDM1) {
 		u32 *data = airoha_foe_v1_data(entry);
 
@@ -6203,7 +6203,7 @@ void airoha_ppe_xpon_vlan_update(struct airoha_eth *eth, bool begin)
 			flow->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
 			flow->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
 						     AIROHA_FOE_STATE_BIND);
-			if (airoha_is(eth, airoha_en7523, airoha_an7552))
+			if (airoha_is(eth, 7523, 7552))
 				hlist_add_head(&flow->list, &ppe->pending_flows);
 			else
 				hlist_add_head(&flow->list, &ppe->foe_flow[hash]);
