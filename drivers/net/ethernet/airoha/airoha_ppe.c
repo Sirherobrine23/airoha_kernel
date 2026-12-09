@@ -501,8 +501,8 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 			airoha_fe_wr(eth, REG_PPE_GLO_CFG(i), 0x00038743);
 			airoha_fe_wr(eth, REG_PPE_PPE_FLOW_CFG(i), 0x06bbf7c0);
 			airoha_fe_wr(eth, REG_PPE_IP_PROTO_CHK(i), 0x000f000f);
-			airoha_fe_wr(eth, REG_PPE_IP_PROTO_CHK(i) + 0x4, 0x04291106);
-			airoha_fe_wr(eth, REG_PPE_IP_PROTO_CHK(i) + 0x8, 0x00003a01);
+			airoha_fe_wr(eth, REG_PPE_IP_PROT(i, 0), 0x04291106);
+			airoha_fe_wr(eth, REG_PPE_IP_PROT(i, 1), 0x00003a01);
 			airoha_fe_wr(eth, REG_PPE_TB_CFG(i), 0xef403fb4);
 			airoha_fe_set(eth, REG_PPE_TB_CFG(i), PPE_TB_ENTRY_SIZE_MASK);
 			airoha_fe_wr(eth, REG_PPE_TB_HASH_CFG(i), 0x31003001);
@@ -516,9 +516,24 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 				     FIELD_PREP(PPE_KEEPALIVE_UDP_MASK, 1) |
 				     FIELD_PREP(PPE_KEEPALIVE_TCP_MASK, 1) |
 				     FIELD_PREP(PPE_KEEPALIVE_NTU_MASK, 1));
-			airoha_fe_wr(eth, REG_PPE_GLO_CFG(i) + 0x54, 0x00000021);
-			airoha_fe_wr(eth, REG_PPE_GLO_CFG(i) + 0x88, 0x001d077f);
-			airoha_fe_wr(eth, REG_PPE_GLO_CFG(i) + 0x8c, 0x0000001b);
+			airoha_fe_wr(eth, REG_PPE_MIRROR(i),
+				     FIELD_PREP(PPE_MIRROR_SPTAG_MASK, 0x21));
+			airoha_fe_wr(eth, REG_PPE_L2B(i),
+				     PPE_L2B_DMAC_EN |
+				     PPE_L2B_SMAC_EN |
+				     PPE_L2B_VID_EN |
+				     PPE_L2B_PBITS_EN |
+				     PPE_L2B_SPORT_EN |
+				     PPE_L2B_ETYPE_EN |
+				     PPE_L2B_DSCP_EN |
+				     PPE_L2B_TLS_DIS_DMAC |
+				     PPE_L2B_TLS_DIS_PBITS |
+				     PPE_L2B_TLS_DIS_OTHER |
+				     PPE_L2B_ETYPE_BLIST |
+				     PPE_L2B_NO_IP_EN |
+				     PPE_L2B_BC_EN |
+				     PPE_L2B_SECOND_VLAN_EN);
+			airoha_fe_wr(eth, PPE_L2B_ETYPE(i), PPE_L2B_ETYPE_DEFAULT_MASK);
 			/* Give every egress forwarding port a generous MTU so a
 			 * full-size offloaded frame is never bounced to the CPU
 			 * with HIT_BIND_EXCEED_MTU. The hardware-forwarded path may
@@ -526,10 +541,14 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 			 * airoha_ppe_set_mtu programs, so set all of FP0..FP9 here.
 			 * REG_PPE_MTU = PPE base + 0x304; +0x00..+0x10 cover FP0..FP9.
 			 */
-			airoha_fe_wr(eth, REG_PPE_MTU_BASE(i) + 0x00, 0x07d407d0);
-			airoha_fe_wr(eth, REG_PPE_MTU_BASE(i) + 0x04, 0x07dc07d8);
-			airoha_fe_wr(eth, REG_PPE_MTU_BASE(i) + 0x08, 0x07e407e0);
-			airoha_fe_wr(eth, REG_PPE_MTU_BASE(i) + 0x0c, 0x07f007e8);
+			FP_SET_MTU_PPE(eth, i, 0, 2000);
+			FP_SET_MTU_PPE(eth, i, 1, 2004);
+			FP_SET_MTU_PPE(eth, i, 2, 2008);
+			FP_SET_MTU_PPE(eth, i, 3, 2012);
+			FP_SET_MTU_PPE(eth, i, 4, 2016);
+			FP_SET_MTU_PPE(eth, i, 5, 2020);
+			FP_SET_MTU_PPE(eth, i, 6, 2024);
+			FP_SET_MTU_PPE(eth, i, 7, 2032);
 			break;
 		case AIROHA_FOE_FORMAT_V2_TUNNEL:
 			airoha_fe_rmw(eth, REG_PPE_TB_HASH_CFG(i),
@@ -1573,11 +1592,6 @@ airoha_ppe_xpon_get_tx_info(struct airoha_eth *eth,
 	return eth->ppe_host_ops->xpon_get_tx_info(netdev, false, 0, false, 0, info);
 }
 
-/* EN7580 has a three-bit force port, followed immediately by FQOS. */
-#define EN7580_FOE_IB2_PSE_PORT	GENMASK(7, 5)
-#define EN7580_FOE_IB2_PSE_QOS	BIT(8)
-#define EN7580_FOE_IB2_MULTICAST	BIT(10)
-
 static int airoha_foe_entry_set_wdma(struct airoha_eth *eth,
 				     const struct airoha_wdma_info *info,
 				     u32 *ib2, u32 *qdata)
@@ -1593,11 +1607,11 @@ static int airoha_foe_entry_set_wdma(struct airoha_eth *eth,
 			FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT, FE_PSE_PORT_GDM3) |
 			AIROHA_FOE_IB2_PSE_QOS;
 		*qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL, 6 + ring);
-	} else if (airoha_is(eth, 7580)) {
+	} else if (airoha_is(eth, 7528, 7580)) {
 		/* The SDK routes the four WDMA RX rings through GDM3/NBQ. */
 		*ib2 = FIELD_PREP(AIROHA_FOE_IB2_NBQ, ring) |
-			FIELD_PREP(EN7580_FOE_IB2_PSE_PORT, FE_PSE_PORT_GDM3) |
-			EN7580_FOE_IB2_PSE_QOS;
+			FIELD_PREP(EN7580_AIROHA_FOE_IB2_PSE_PORT, FE_PSE_PORT_GDM3) |
+			EN7580_AIROHA_FOE_IB2_PSE_QOS;
 	} else {
 		return -EOPNOTSUPP;
 	}
@@ -2067,7 +2081,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 wlan_done:
 	if (is_multicast_ether_addr(data->eth.h_dest))
 		val |= airoha_is(eth, 7580) ?
-			EN7580_FOE_IB2_MULTICAST : AIROHA_FOE_IB2_MULTICAST;
+			EN7580_AIROHA_FOE_IB2_MULTICAST : AIROHA_FOE_IB2_MULTICAST;
 
 	ports_pad = 0xa5a5a500 | (l4proto & 0xff);
 	if (type == PPE_PKT_TYPE_IPV4_ROUTE)
@@ -2647,9 +2661,6 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
 
 	return err;
 }
-
-#define AIROHA_PPE_V1_L2_MAX_SUBFLOWS	256
-#define AIROHA_PPE_V1_L2_SUBFLOW_IDLE	(30 * HZ)
 
 static u32 *airoha_ppe_v1_slot(struct airoha_ppe *ppe, u16 hash)
 {

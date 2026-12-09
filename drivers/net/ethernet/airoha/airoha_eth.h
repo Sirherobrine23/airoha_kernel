@@ -555,10 +555,16 @@ struct airoha_foe_mac_info {
 #define AIROHA_FOE_IB2_PORT_AG			GENMASK(23, 13)
 #define AIROHA_FOE_IB2_PCP			BIT(12)
 #define AIROHA_FOE_IB2_MULTICAST		BIT(11)
+#define EN7580_AIROHA_FOE_IB2_MULTICAST		BIT(10)
 #define AIROHA_FOE_IB2_FAST_PATH		BIT(10)
 #define AIROHA_FOE_IB2_PSE_QOS			BIT(9)
+#define EN7580_AIROHA_FOE_IB2_PSE_QOS		BIT(8)
 #define AIROHA_FOE_IB2_PSE_PORT			GENMASK(8, 5)
+#define EN7580_AIROHA_FOE_IB2_PSE_PORT		GENMASK(7, 5)
 #define AIROHA_FOE_IB2_NBQ			GENMASK(4, 0)
+
+#define AIROHA_PPE_V1_L2_MAX_SUBFLOWS		256
+#define AIROHA_PPE_V1_L2_SUBFLOW_IDLE		(30 * HZ)
 
 #define AIROHA_FOE_ACTDP			GENMASK(31, 24)
 #define AIROHA_FOE_SHAPER_ID			GENMASK(23, 16)
@@ -1627,6 +1633,7 @@ static inline bool airoha_is_7583(struct airoha_eth *eth)
 	return eth->soc->version == 0x7583;
 }
 
+#define __AIROHA_PARENS ()
 #define __AIROHA_EXPAND(...)		__AIROHA_EXPAND2(__AIROHA_EXPAND2(__AIROHA_EXPAND2(__VA_ARGS__)))
 #define __AIROHA_EXPAND2(...)		__AIROHA_EXPAND1(__AIROHA_EXPAND1(__AIROHA_EXPAND1(__VA_ARGS__)))
 #define __AIROHA_EXPAND1(...)		__VA_ARGS__
@@ -1660,8 +1667,6 @@ static inline bool airoha_is_lan_gdm_dev(struct airoha_gdm_dev *dev)
 {
 	return !test_bit(AIROHA_DEV_F_WAN, &dev->flags);
 }
-
-#define __AIROHA_PARENS ()
 
 static inline bool airoha_is_econet(struct airoha_eth *eth)
 {

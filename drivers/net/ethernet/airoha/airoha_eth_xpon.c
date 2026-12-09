@@ -1369,13 +1369,13 @@ static void airoha_retire_txbuf_limit(struct airoha_eth *eth,
 	if (airoha_has_legacy_qdma(eth)) {
 		u32 val;
 
-		saved->cfg = airoha_qdma_rr(qdma, REG_ECONET_PSE_BUF_USAGE_CFG);
-		val = saved->cfg & ~(EN751221_PSE_BUF_CH_THR_MASK |
+		saved->cfg = airoha_qdma_rr(qdma, REG_EN751221_PSE_BUF_USAGE_CFG);
+		val = saved->cfg & ~(EN751221_PSE_BUF_CHAN_THR_MASK |
 				     EN751221_PSE_BUF_TOTAL_THR_MASK);
 		val |= EN751221_PSE_BUF_CTRL_EN |
-		       FIELD_PREP(EN751221_PSE_BUF_CH_THR_MASK, 1) |
+		       FIELD_PREP(EN751221_PSE_BUF_CHAN_THR_MASK, 1) |
 		       FIELD_PREP(EN751221_PSE_BUF_TOTAL_THR_MASK, 0x40);
-		airoha_qdma_wr(qdma, REG_ECONET_PSE_BUF_USAGE_CFG, val);
+		airoha_qdma_wr(qdma, REG_EN751221_PSE_BUF_USAGE_CFG, val);
 		return;
 	}
 
@@ -1394,7 +1394,7 @@ static void airoha_retire_txbuf_restore(struct airoha_eth *eth,
 	struct airoha_qdma *qdma = &eth->qdma[1];
 
 	if (airoha_has_legacy_qdma(eth)) {
-		airoha_qdma_wr(qdma, REG_ECONET_PSE_BUF_USAGE_CFG, saved->cfg);
+		airoha_qdma_wr(qdma, REG_EN751221_PSE_BUF_USAGE_CFG, saved->cfg);
 		return;
 	}
 
