@@ -48,7 +48,7 @@
 #define EN751221_GDM1_LONG_LEN		1700
 
 /* EN751221 PPE/FoE register and entry layout. */
-#define EN751221_PSE_BUF_CTRL_EN		BIT(31)
+#define EN751221_PSE_BUF_CTRL_EN	BIT(31)
 #define EN751221_PSE_BUF_PREFETCH_EN	BIT(30)
 #define EN751221_PSE_BUF_ESTIMATE_EN	BIT(29)
 #define EN751221_PSE_BUF_CH_THR_MASK	GENMASK(23, 16)
@@ -177,17 +177,6 @@
 #define EN751221_GDM_FPORT_QDMA0_CPU	0
 #define EN751221_GDM_FPORT_PPE		4
 #define EN751221_GDM_FPORT_QDMA1_CPU	5
-
-/* Legacy PPE cache control retained by the generation-1 engine. */
-#define REG_EN751221_PPE_CACHE_CTL	(PPE1_BASE + 0x320)
-#define EN751221_PPE_CACHE_CTL_REQ	BIT(8)
-#define EN751221_PPE_CACHE_CTL_CMD	GENMASK(14, 12)
-
-#define REG_EN751221_PPE_CAH_GATE	(PPE1_BASE + 0x334)
-#define EN751221_PPE_CAH_GATE_EN	BIT(0)
-#define EN751221_PPE_CAH_GATE_DEFAULT	0x33
-
-#define EN751221_PPE_CPU_REASON_NO_FLOW	0x07
 
 #define REG_FE_INT_STATUS		0x0008
 #define FE_INT_PSE_EXCEPTION		BIT(28)
@@ -602,6 +591,8 @@
 #define EN7523_PPE_SRAM_TABLE_EN_MASK		BIT(31)
 #define EN7581_PPE_SRAM_TABLE_EN_MASK		BIT(0)
 
+
+
 #define REG_PPE_MTU_BASE(_n)			(((_n) ? PPE2_BASE : PPE1_BASE) + 0x304)
 #define REG_PPE_MTU(_m, _n)			(REG_PPE_MTU_BASE(_m) + (((_n) / 2) << 2))
 #define FP_EGRESS_MTU_MASK(_n)			GENMASK(13 + (((_n) % 2) << 4), ((_n) % 2) << 4)
@@ -618,6 +609,13 @@
 
 #define REG_PPE_RAM_BASE(_n)			(((_n) ? PPE2_BASE : PPE1_BASE) + 0x320)
 #define REG_PPE_RAM_ENTRY(_m, _n)		(REG_PPE_RAM_BASE(_m) + ((_n) << 2))
+
+/* Legacy PPE cache control retained by the generation-1 engine. */
+#define REG_PPE_CACHE_GATE			(PPE1_BASE + 0x334)
+#define PPE_CACHE_CTRL_CMD			GENMASK(14, 12)
+#define PPE_CACHE_CTRL_REQ			BIT(8)
+#define PPE_CACHE_GATE_EN			BIT(0)
+#define PPE_CACHE_GATE_DEFAULT			0x33
 
 #define REG_UPDMEM_CTRL(_n)			(((_n) ? PPE2_BASE : PPE1_BASE) + 0x370)
 #define PPE_UPDMEM_ACK_MASK			BIT(31)

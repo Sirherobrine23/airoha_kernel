@@ -669,11 +669,19 @@ struct airoha_foe_ipv6 {
 		u32 ports;
 	};
 
-	u32 data;
-
-	u32 ib2;
-
-	struct airoha_foe_mac_info_common l2;
+	union {
+		struct {
+			u32 data;
+			u32 ib2;
+			struct airoha_foe_mac_info_common l2;
+		};
+		struct {
+			u32 rsv[3];
+			u32 data;
+			u32 ib2;
+			u32 l2[5];
+		} v1;
+	};
 };
 
 struct airoha_foe_entry {
@@ -720,6 +728,31 @@ airoha_foe_v1_l2_word(const struct airoha_foe_entry *entry)
 {
 	return airoha_foe_v1_is_ipv6_5t(entry) ? AIROHA_FOE_V1_IPV6_L2_WORD :
 						 AIROHA_FOE_V1_IPV4_L2_WORD;
+}
+
+static inline u32 *airoha_foe_v1_ib2(struct airoha_foe_entry *entry)
+{
+	return &entry->words[airoha_foe_v1_ib2_word(entry)];
+}
+
+static inline u32 *airoha_foe_v1_data(struct airoha_foe_entry *entry)
+{
+	return &entry->words[airoha_foe_v1_data_word(entry)];
+}
+
+static inline u32 *airoha_foe_v1_l2(struct airoha_foe_entry *entry)
+{
+	return &entry->words[airoha_foe_v1_l2_word(entry)];
+}
+
+static __always_inline void
+airoha_foe_v1_l2_set(struct airoha_foe_entry *entry,
+		     unsigned int word, u32 mask, u32 val)
+{
+	u32 *l2 = airoha_foe_v1_l2(entry);
+
+	l2[word] &= ~mask;
+	l2[word] |= FIELD_PREP(mask, val);
 }
 
 struct airoha_foe_stats {
@@ -827,7 +860,7 @@ struct airoha_flow_table_entry {
 	 * RX. The same flow object is kept in the global cookie table; this
 	 * list and tuple are only used by the v1 bind-on-RX backend.
 	 */
-	struct list_head v1_list;
+	struct hlist_node v1_list;
 	struct airoha_ppe_v1_flow_diag v1_diag;
 	/* v1: last real activity (RX bind or hardware BIND timestamp). */
 	unsigned long v1_lastused;
@@ -1320,6 +1353,7 @@ struct airoha_gdm_port {
 #define AN7581_AIROHA_RXD4_FOE_ENTRY_INVALID		0xffff
 #define EN7523_AIROHA_RXD4_FOE_ENTRY_INVALID		0x7fff
 
+#define AIROHA_PPE_CPU_REASON_NO_FLOW			0x07
 #define AIROHA_PPE_CPU_REASON_FOE_UNHIT			0x0d
 #define AIROHA_PPE_CPU_REASON_HIT_UNBIND		0x0e
 #define AIROHA_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED	0x0f
@@ -1346,18 +1380,13 @@ struct airoha_ppe_host_ops {
 };
 
 struct airoha_ppe_v1 {
-	/* Protects flow ownership in the hardware-created V1 hash buckets. */
-	spinlock_t lock;
-	struct list_head flows;
-	/* L2 bridge flows; their subflows live in @flows. */
-	struct list_head l2_flows;
+	/* L2 bridge flows; their subflows live in parent->l2_flows and ppe->pending_flows. */
+	struct hlist_head l2_flows;
 	u32 l2_subflows;
 	u32 l2_subflow_full;
 	u32 l2_lookups;
 	u32 l2_misses;
 	struct notifier_block netdev_nb;
-	struct airoha_flow_table_entry **foe_owner;
-	bool armed;
 	u32 rx_multicast_skip;
 	u32 rx_keepalive;
 	u32 rx_gem_changed;
@@ -1542,6 +1571,9 @@ struct airoha_eth {
 	airoha_rmw((eth)->fe_regs, (offset), (val), 0)
 #define airoha_fe_get(eth, offset, mask) \
 	FIELD_GET((mask), airoha_fe_rr((eth), (offset)))
+#define airoha_fe_rr_timeout(eth, offset, val, mask) \
+	readl_poll_timeout_atomic((eth)->fe_regs + offset, val, \
+  				  !(val & mask), 10, 10000)
 
 #define airoha_qdma_rr(qdma, offset) airoha_rr((qdma)->regs, (offset))
 #define airoha_qdma_wr(qdma, offset, val) \
@@ -1802,14 +1834,14 @@ void airoha_ppe_xpon_vlan_update(struct airoha_eth *eth, bool begin);
 int airoha_ppe_setup_tc_wed(struct airoha_eth *eth, struct net_device *dev,
 			    enum tc_setup_type type, void *type_data);
 int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data);
+extern spinlock_t ppe_lock;
+
 int airoha_ppe_init(struct airoha_eth *eth);
 void airoha_ppe_deinit(struct airoha_eth *eth);
 void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
 u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe);
 void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
 				    struct airoha_foe_stats64 *stats);
-void airoha_ppe_v1_read_entry(struct airoha_ppe *ppe, u16 hash,
-			      struct airoha_foe_entry *entry);
 
 bool airoha_whnat_active(void);
 void airoha_whnat_wed_attach(struct airoha_eth *eth);
