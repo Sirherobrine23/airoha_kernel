@@ -1294,17 +1294,6 @@ struct airoha_qdma_desc {
 	__le32 msg3;
 };
 
-struct econet_qdma_desc {
-	u32 rsv;
-	u32 ctrl;
-	u32 addr;
-	u32 next_idx;
-	u32 msg0;
-	u32 msg1;
-	u32 msg2;
-	u32 msg3;
-};
-
 /* CTRL0 */
 #define QDMA_FWD_DESC_CTX_MASK		BIT(31)
 #define QDMA_FWD_DESC_DROPPED_MASK	BIT(30)

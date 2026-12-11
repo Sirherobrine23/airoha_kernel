@@ -348,10 +348,7 @@ struct airoha_queue {
 	/* Protect concurrent queue accesses. RX is owned by NAPI. */
 	spinlock_t lock;
 	struct airoha_queue_entry *entry;
-	union {
-		struct airoha_qdma_desc *desc;
-		struct econet_qdma_desc *legacy_desc;
-	};
+	struct airoha_qdma_desc *desc;
 	int ndesc;
 	int buf_size;
 	int queued;
@@ -360,24 +357,23 @@ struct airoha_queue {
 	struct napi_struct napi;
 	struct page_pool *page_pool;
 
+	int free_thr;
+	bool txq_stopped;
+	bool flushing;
+	struct net_device *stopped_dev;
+
 	union {
 		struct {
 			u16 head;
 			u16 tail;
-			int free_thr;
-			bool txq_stopped;
-			bool flushing;
 			struct sk_buff *skb;
 			__le32 rx_ctrl;
 			__le32 rx_msg[4];
 		};
 		struct {
-			u8 ring;
-			bool txq_stopped;
 			/* Last RX descriptor returned to DMA, and next to consume. */
 			u16 cpu_i;
 			u16 next_i;
-			struct net_device *stopped_dev;
 		} legacy;
 	};
 };
@@ -1673,7 +1669,7 @@ static inline bool airoha_is_econet(struct airoha_eth *eth)
 	return airoha_is(eth, 751221, 751627, 7528, 7580);
 }
 
-static inline bool airoha_has_legacy_qdma(struct airoha_eth *eth)
+static inline bool airoha_has_legacy_qdma(const struct airoha_eth *eth)
 {
 	return eth->soc->legacy_qdma;
 }
@@ -1681,7 +1677,7 @@ static inline bool airoha_has_legacy_qdma(struct airoha_eth *eth)
 static inline bool airoha_has_wed(struct airoha_eth *eth)
 {
 	return IS_ENABLED(CONFIG_NET_AIROHA_SOC_WED) &&
-	       airoha_is(eth, 7528, 7580, 7523);
+	       airoha_is(eth, 7528, 7580, 7523, 7581, 7552, 7583);
 }
 
 static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
@@ -1785,8 +1781,6 @@ void airoha_qdma_start(struct airoha_qdma *qdma);
 void airoha_qdma_stop(struct airoha_qdma *qdma);
 void airoha_set_gdm_port_fwd_cfg(struct airoha_eth *eth, u32 addr, u32 val);
 int airoha_set_vip_for_gdm_port(struct airoha_gdm_dev *dev, bool enable);
-int econet_qdma_xmit_xpon_oam(struct net_device *netdev, struct sk_buff *skb,
-			     u8 channel, u16 gem_port_id);
 int airoha_qdma_xmit_xpon_oam(struct net_device *netdev, struct sk_buff *skb,
 			     u8 channel, u16 gem_port_id);
 int econet_xpon_lookup_service(struct airoha_gdm_dev *dev, bool vlan_valid,
@@ -1923,12 +1917,6 @@ enum etx_fport {
 #define ECONET_MAX_QDMA_IRQS	4
 #define ECONET_QDMA_IRQ_REGS	3
 
-/* Called in softirq context */
-int econet_rx_before_recv(struct airoha_eth *eth, struct sk_buff *skb,
-			  u8 sport);
-
-bool econet_rx_xpon_oam(struct airoha_eth *eth, u8 qdma_id, struct sk_buff *skb,
-			u32 msg0);
 void econet_xpon_irq(struct airoha_eth *eth, u8 qdma_id,
 		     enum xpon_mode mode);
 
