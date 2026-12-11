@@ -1018,7 +1018,7 @@
 		};
 
 		switch: switch@1fb58000 {
-			compatible = "airoha,en7580-switch", "econet,en7580-switch";
+			compatible = "econet,en7528-switch";
 			reg = <0x1fb58000 0x8000>;
 			resets = <&scuclk EN7580_GSW_RST>;
 
