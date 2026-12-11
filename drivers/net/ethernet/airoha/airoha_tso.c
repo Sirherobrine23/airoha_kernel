@@ -15,21 +15,6 @@
 #include "airoha_tso.h"
 #include "airoha_regs.h"
 
-#define TSO_RINGS		2
-#define TSO_DESCS		1024
-#define TSO_RING_BASE(n)	(0x800 + (n) * 0x10)
-#define TSO_RING_SIZE(n)	(0x804 + (n) * 0x10)
-#define TSO_RING_CPU(n)		(0x808 + (n) * 0x10)
-#define TSO_RING_DMA(n)		(0x80c + (n) * 0x10)
-#define TSO_GLO_CFG		0xa04
-#define TSO_TX_ENABLE		BIT(0)
-#define TSO_DELAY_INT		0xa0c
-#define TSO_INT_STATUS		0xa20
-#define TSO_INT_MASK		0xa28
-#define TSO_TX_DONE		GENMASK(1, 0)
-#define TSO_POLL_NS		(100 * NSEC_PER_USEC)
-#define TSO_IRQ_GUARD_NS		NSEC_PER_MSEC
-
 enum airoha_tso_stat {
 	TSO_STAT_IRQ_MODE,
 	TSO_STAT_IRQ_EVENTS,
@@ -43,7 +28,7 @@ enum airoha_tso_stat {
 	TSO_STAT_COUNT,
 };
 
-static const char airoha_tso_stat_names[TSO_STAT_COUNT][ETH_GSTRING_LEN] = {
+static const char airoha_tso_stat_names[TSO_STAT_COUNT][19] = {
 	"pdma_irq_mode",
 	"pdma_irq_events",
 	"pdma_irq_tx0",
@@ -74,7 +59,7 @@ struct airoha_tso_ring {
 struct airoha_tso {
 	struct airoha_eth *eth;
 	struct reset_control *rst;
-	struct airoha_tso_ring ring[TSO_RINGS];
+	struct airoha_tso_ring ring[AIROHA_TSO_RINGS];
 	struct napi_struct napi;
 	struct hrtimer timer;
 	/* Serialize flush and reset of the shared PDMA engine. */
@@ -231,10 +216,10 @@ static void airoha_tso_unmap(struct airoha_tso *tso,
 static int airoha_tso_reap(struct airoha_tso *tso, int id, int budget)
 {
 	struct airoha_tso_ring *q = &tso->ring[id];
-	u32 dma = airoha_fe_rr(tso->eth, TSO_RING_DMA(id));
+	u32 dma = airoha_fe_rr(tso->eth, AIROHA_TSO_RING_DMA(id));
 	int done = 0;
 
-	if (unlikely(dma >= TSO_DESCS))
+	if (unlikely(dma >= AIROHA_TSO_DESCS))
 		return 0;
 	spin_lock_bh(&q->lock);
 	while (q->queued && q->tail != dma && done < budget) {
@@ -244,7 +229,7 @@ static int airoha_tso_reap(struct airoha_tso *tso, int id, int budget)
 			break;
 		dma_rmb();
 		airoha_tso_unmap(tso, &q->entry[q->tail]);
-		q->tail = (q->tail + 1) % TSO_DESCS;
+		q->tail = (q->tail + 1) % AIROHA_TSO_DESCS;
 		q->queued--;
 		done++;
 	}
@@ -285,14 +270,14 @@ static void airoha_tso_wake(struct airoha_tso *tso,
 
 static void airoha_tso_mask_irq(struct airoha_tso *tso)
 {
-	airoha_fe_wr(tso->eth, TSO_INT_MASK, 0);
-	airoha_fe_rr(tso->eth, TSO_INT_MASK);
+	airoha_fe_wr(tso->eth, AIROHA_TSO_INT_MASK, 0);
+	airoha_fe_rr(tso->eth, AIROHA_TSO_INT_MASK);
 }
 
 static void airoha_tso_ack_irq(struct airoha_tso *tso, u32 status)
 {
-	airoha_fe_wr(tso->eth, TSO_INT_STATUS, status);
-	airoha_fe_rr(tso->eth, TSO_INT_STATUS);
+	airoha_fe_wr(tso->eth, AIROHA_TSO_INT_STATUS, status);
+	airoha_fe_rr(tso->eth, AIROHA_TSO_INT_STATUS);
 }
 
 /* Called with irq_lock held and local IRQs disabled. */
@@ -312,7 +297,7 @@ static void airoha_tso_arm_timer(struct airoha_tso *tso)
 {
 	if (!hrtimer_active(&tso->timer))
 		hrtimer_start(&tso->timer,
-			      ns_to_ktime(tso->irq ? TSO_IRQ_GUARD_NS : TSO_POLL_NS),
+			      ns_to_ktime(tso->irq ? AIROHA_TSO_IRQ_GUARD_NS : AIROHA_TSO_POLL_NS),
 			      HRTIMER_MODE_REL);
 }
 
@@ -323,8 +308,8 @@ static irqreturn_t airoha_tso_irq(int irq, void *data)
 	u32 status;
 
 	spin_lock_irqsave(&tso->irq_lock, flags);
-	status = airoha_fe_rr(tso->eth, TSO_INT_STATUS) & TSO_TX_DONE;
-	status &= airoha_fe_rr(tso->eth, TSO_INT_MASK);
+	status = airoha_fe_rr(tso->eth, AIROHA_TSO_INT_STATUS) & AIROHA_TSO_TX_DONE;
+	status &= airoha_fe_rr(tso->eth, AIROHA_TSO_INT_MASK);
 	if (!status) {
 		spin_unlock_irqrestore(&tso->irq_lock, flags);
 		return IRQ_NONE;
@@ -353,7 +338,7 @@ static enum hrtimer_restart airoha_tso_timer(struct hrtimer *timer)
 			u32 status;
 
 			airoha_tso_mask_irq(tso);
-			status = airoha_fe_rr(tso->eth, TSO_INT_STATUS) & TSO_TX_DONE;
+			status = airoha_fe_rr(tso->eth, AIROHA_TSO_INT_STATUS) & AIROHA_TSO_TX_DONE;
 			airoha_tso_ack_irq(tso, status);
 		}
 		airoha_tso_schedule(tso, false);
@@ -371,8 +356,8 @@ static int airoha_tso_poll(struct napi_struct *napi, int budget)
 
 	if (!budget)
 		return 0;
-	for (i = 0; i < TSO_RINGS && done < budget; i++)
-		done += airoha_tso_reap(tso, (tso->next_ring + i) % TSO_RINGS,
+	for (i = 0; i < AIROHA_TSO_RINGS && done < budget; i++)
+		done += airoha_tso_reap(tso, (tso->next_ring + i) % AIROHA_TSO_RINGS,
 				       budget - done);
 	tso->next_ring ^= 1;
 	if (done) {
@@ -385,10 +370,10 @@ static int airoha_tso_poll(struct napi_struct *napi, int budget)
 		if (tso->irq) {
 			u32 status;
 
-			airoha_fe_wr(tso->eth, TSO_INT_MASK, TSO_TX_DONE);
-			airoha_fe_rr(tso->eth, TSO_INT_MASK);
+			airoha_fe_wr(tso->eth, AIROHA_TSO_INT_MASK, AIROHA_TSO_TX_DONE);
+			airoha_fe_rr(tso->eth, AIROHA_TSO_INT_MASK);
 			/* Catch events latched while NAPI owned the masked rings. */
-			status = airoha_fe_rr(tso->eth, TSO_INT_STATUS) & TSO_TX_DONE;
+			status = airoha_fe_rr(tso->eth, AIROHA_TSO_INT_STATUS) & AIROHA_TSO_TX_DONE;
 			if (status) {
 				airoha_tso_mask_irq(tso);
 				airoha_tso_ack_irq(tso, status);
@@ -413,12 +398,12 @@ netdev_tx_t airoha_tso_xmit(struct sk_buff *skb, struct net_device *dev,
 	unsigned long flags;
 	u16 index;
 
-	if (unlikely(!tso || ring >= TSO_RINGS || !skb_headlen(skb) ||
+	if (unlikely(!tso || ring >= AIROHA_TSO_RINGS || !skb_headlen(skb) ||
 		     skb_has_frag_list(skb) || skb->len > U16_MAX))
 		goto drop;
 	q = &tso->ring[ring];
 	spin_lock_bh(&q->lock);
-	if (!READ_ONCE(tso->running) || q->queued + n >= TSO_DESCS) {
+	if (!READ_ONCE(tso->running) || q->queued + n >= AIROHA_TSO_DESCS) {
 		netif_tx_stop_queue(txq);
 		spin_unlock_bh(&q->lock);
 		return NETDEV_TX_BUSY;
@@ -445,7 +430,7 @@ netdev_tx_t airoha_tso_xmit(struct sk_buff *skb, struct net_device *dev,
 			memset(e, 0, sizeof(*e));
 			goto unmap;
 		}
-		index = (index + 1) % TSO_DESCS;
+		index = (index + 1) % AIROHA_TSO_DESCS;
 		ctrl = e->len | (i + 1 < n ? QDMA_DESC_MORE_MASK : 0);
 		WRITE_ONCE(d->addr, cpu_to_le32(lower_32_bits(e->dma)));
 		WRITE_ONCE(d->data, cpu_to_le32(index));
@@ -458,7 +443,7 @@ netdev_tx_t airoha_tso_xmit(struct sk_buff *skb, struct net_device *dev,
 		WRITE_ONCE(d->msg3, 0);
 		WRITE_ONCE(d->ctrl, cpu_to_le32(ctrl));
 	}
-	q->entry[(index + TSO_DESCS - 1) % TSO_DESCS].skb = skb;
+	q->entry[(index + AIROHA_TSO_DESCS - 1) % AIROHA_TSO_DESCS].skb = skb;
 	dev_hold(dev);
 	q->head = index;
 	q->queued += n;
@@ -467,10 +452,10 @@ netdev_tx_t airoha_tso_xmit(struct sk_buff *skb, struct net_device *dev,
 		atomic64_inc(&tso->stats[TSO_STAT_GSO_PACKETS]);
 	skb_tx_timestamp(skb);
 	netdev_tx_sent_queue(txq, skb->len);
-	if (TSO_DESCS - q->queued <= MAX_SKB_FRAGS + 1)
+	if (AIROHA_TSO_DESCS - q->queued <= MAX_SKB_FRAGS + 1)
 		netif_tx_stop_queue(txq);
 	dma_wmb();
-	airoha_fe_wr(tso->eth, TSO_RING_CPU(ring), q->head);
+	airoha_fe_wr(tso->eth, AIROHA_TSO_RING_CPU(ring), q->head);
 	spin_unlock_bh(&q->lock);
 	spin_lock_irqsave(&tso->irq_lock, flags);
 	if (tso->running) {
@@ -487,7 +472,7 @@ unmap:
 	 * successful maps; ownership of the skb remains with this function.
 	 */
 	while (i--) {
-		index = (index + TSO_DESCS - 1) % TSO_DESCS;
+		index = (index + AIROHA_TSO_DESCS - 1) % AIROHA_TSO_DESCS;
 		airoha_tso_unmap(tso, &q->entry[index]);
 	}
 	spin_unlock_bh(&q->lock);
@@ -501,25 +486,25 @@ static void airoha_tso_program(struct airoha_tso *tso)
 {
 	int i, j;
 
-	airoha_fe_wr(tso->eth, TSO_INT_MASK, 0);
-	airoha_fe_wr(tso->eth, TSO_DELAY_INT, 0);
-	airoha_fe_wr(tso->eth, TSO_INT_STATUS, GENMASK(1, 0));
-	for (i = 0; i < TSO_RINGS; i++) {
+	airoha_fe_wr(tso->eth, AIROHA_TSO_INT_MASK, 0);
+	airoha_fe_wr(tso->eth, AIROHA_TSO_DELAY_INT, 0);
+	airoha_fe_wr(tso->eth, AIROHA_TSO_INT_STATUS, GENMASK(1, 0));
+	for (i = 0; i < AIROHA_TSO_RINGS; i++) {
 		struct airoha_tso_ring *q = &tso->ring[i];
 
 		q->head = 0;
 		q->tail = 0;
 		q->queued = 0;
-		memset(q->desc, 0, sizeof(*q->desc) * TSO_DESCS);
-		for (j = 0; j < TSO_DESCS; j++)
+		memset(q->desc, 0, sizeof(*q->desc) * AIROHA_TSO_DESCS);
+		for (j = 0; j < AIROHA_TSO_DESCS; j++)
 			q->desc[j].ctrl = cpu_to_le32(QDMA_DESC_DONE_MASK);
-		airoha_fe_wr(tso->eth, TSO_RING_BASE(i), lower_32_bits(q->dma));
-		airoha_fe_wr(tso->eth, TSO_RING_SIZE(i), TSO_DESCS);
-		airoha_fe_wr(tso->eth, TSO_RING_CPU(i), 0);
-		airoha_fe_wr(tso->eth, TSO_RING_DMA(i), 0);
+		airoha_fe_wr(tso->eth, AIROHA_TSO_RING_BASE(i), lower_32_bits(q->dma));
+		airoha_fe_wr(tso->eth, AIROHA_TSO_RING_SIZE(i), AIROHA_TSO_DESCS);
+		airoha_fe_wr(tso->eth, AIROHA_TSO_RING_CPU(i), 0);
+		airoha_fe_wr(tso->eth, AIROHA_TSO_RING_DMA(i), 0);
 	}
 	dma_wmb();
-	airoha_fe_set(tso->eth, TSO_GLO_CFG, TSO_TX_ENABLE);
+	airoha_fe_set(tso->eth, AIROHA_TSO_GLO_CFG, AIROHA_TSO_TX_ENABLE);
 	tso->programmed = true;
 }
 
@@ -555,8 +540,8 @@ static void airoha_tso_start(struct airoha_tso *tso)
 	spin_lock_irqsave(&tso->irq_lock, flags);
 	WRITE_ONCE(tso->running, true);
 	if (tso->irq) {
-		airoha_fe_wr(tso->eth, TSO_INT_MASK, TSO_TX_DONE);
-		airoha_fe_rr(tso->eth, TSO_INT_MASK);
+		airoha_fe_wr(tso->eth, AIROHA_TSO_INT_MASK, AIROHA_TSO_TX_DONE);
+		airoha_fe_rr(tso->eth, AIROHA_TSO_INT_MASK);
 	}
 	spin_unlock_irqrestore(&tso->irq_lock, flags);
 }
@@ -576,7 +561,7 @@ static int airoha_tso_quiesce(struct airoha_tso *tso)
 	spin_unlock_irqrestore(&tso->irq_lock, flags);
 	if (tso->irq)
 		synchronize_irq(tso->irq);
-	for (i = 0; i < TSO_RINGS; i++) {
+	for (i = 0; i < AIROHA_TSO_RINGS; i++) {
 		spin_lock_bh(&tso->ring[i].lock);
 		spin_unlock_bh(&tso->ring[i].lock);
 	}
@@ -587,14 +572,14 @@ static int airoha_tso_quiesce(struct airoha_tso *tso)
 	/* NAPI may have rearmed the timer while it was being disabled. */
 	hrtimer_cancel(&tso->timer);
 	do {
-		for (i = 0; i < TSO_RINGS; i++)
-			airoha_tso_reap(tso, i, TSO_DESCS);
+		for (i = 0; i < AIROHA_TSO_RINGS; i++)
+			airoha_tso_reap(tso, i, AIROHA_TSO_DESCS);
 		if (!airoha_tso_pending(tso))
 			break;
 		usleep_range(100, 200);
 	} while (time_before(jiffies, timeout));
-	airoha_fe_clear(tso->eth, TSO_GLO_CFG, TSO_TX_ENABLE);
-	airoha_fe_rr(tso->eth, TSO_GLO_CFG);
+	airoha_fe_clear(tso->eth, AIROHA_TSO_GLO_CFG, AIROHA_TSO_TX_ENABLE);
+	airoha_fe_rr(tso->eth, AIROHA_TSO_GLO_CFG);
 	/* The EN7523 reset named "pdma" is QDMA0/LAN, not this engine.
 	 * Only the dedicated TDMA reset can stop TSO without losing the
 	 * QDMA queue configuration while the Ethernet interfaces are live.
@@ -604,12 +589,12 @@ static int airoha_tso_quiesce(struct airoha_tso *tso)
 		return err;
 	usleep_range(1000, 2000);
 	tso->programmed = false;
-	for (i = 0; i < TSO_RINGS; i++) {
+	for (i = 0; i < AIROHA_TSO_RINGS; i++) {
 		struct airoha_tso_ring *q = &tso->ring[i];
 
 		while (q->queued) {
 			airoha_tso_unmap(tso, &q->entry[q->tail]);
-			q->tail = (q->tail + 1) % TSO_DESCS;
+			q->tail = (q->tail + 1) % AIROHA_TSO_DESCS;
 			q->queued--;
 		}
 	}
@@ -661,11 +646,11 @@ void airoha_tso_cleanup(struct airoha_eth *eth)
 		return;
 	}
 	netif_napi_del(&tso->napi);
-	for (i = 0; i < TSO_RINGS; i++) {
+	for (i = 0; i < AIROHA_TSO_RINGS; i++) {
 		struct airoha_tso_ring *q = &tso->ring[i];
 
 		if (q->desc)
-			dma_free_coherent(eth->dev, sizeof(*q->desc) * TSO_DESCS,
+			dma_free_coherent(eth->dev, sizeof(*q->desc) * AIROHA_TSO_DESCS,
 					  q->desc, q->dma);
 		kfree(q->entry);
 	}
@@ -698,13 +683,13 @@ int airoha_tso_init(struct airoha_eth *eth)
 	hrtimer_setup(&tso->timer, airoha_tso_timer, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL);
 	netif_napi_add_tx(eth->napi_dev, &tso->napi, airoha_tso_poll);
-	for (i = 0; i < TSO_RINGS; i++) {
+	for (i = 0; i < AIROHA_TSO_RINGS; i++) {
 		struct airoha_tso_ring *q = &tso->ring[i];
 
 		spin_lock_init(&q->lock);
-		q->entry = kcalloc(TSO_DESCS, sizeof(*q->entry), GFP_KERNEL);
+		q->entry = kcalloc(AIROHA_TSO_DESCS, sizeof(*q->entry), GFP_KERNEL);
 		q->desc = dma_alloc_coherent(eth->dev,
-					     sizeof(*q->desc) * TSO_DESCS,
+					     sizeof(*q->desc) * AIROHA_TSO_DESCS,
 					     &q->dma, GFP_KERNEL);
 		if (!q->entry || !q->desc)
 			goto error;

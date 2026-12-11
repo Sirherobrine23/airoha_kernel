@@ -6231,7 +6231,7 @@ static int airoha_ppe_setup_tc_block(struct airoha_ppe *ppe,
 		if (IS_ERR(block_cb)) {
 			kfree(priv);
 			if (list_empty(&ppe->block_cb_list) &&
-			    !ppe->eth->soc->ppe_datapath)
+			    !airoha_is(ppe->eth, 751627, 7528))
 				airoha_ppe_v1_engine_disarm(ppe);
 			return PTR_ERR(block_cb);
 		}
@@ -6252,7 +6252,7 @@ static int airoha_ppe_setup_tc_block(struct airoha_ppe *ppe,
 			list_del(&block_cb->driver_list);
 		}
 		if (list_empty(&ppe->block_cb_list) &&
-		    !ppe->eth->soc->ppe_datapath)
+		    !airoha_is(ppe->eth, 751627, 7528))
 			airoha_ppe_v1_engine_disarm(ppe);
 		return 0;
 	default:
@@ -6471,7 +6471,7 @@ int airoha_ppe_init(struct airoha_eth *eth)
 		if (err)
 			goto error_disable;
 
-		if (eth->soc->ppe_datapath) {
+		if (airoha_is(eth, 751627, 7528)) {
 			err = airoha_ppe_v1_engine_arm(ppe);
 			if (err)
 				goto error_notifier;

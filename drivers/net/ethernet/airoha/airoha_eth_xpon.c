@@ -440,7 +440,7 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 	if (!gpon_1g && !gpon_10g && !ieee_10g)
 		return -EOPNOTSUPP;
 
-	setup_dba = gpon_1g && !dev->eth->soc->legacy_qdma &&
+	setup_dba = gpon_1g && !airoha_has_legacy_qdma(dev->eth) &&
 		    !airoha_is(dev->eth, 7552);
 
 	if (setup_dba && enable) {

@@ -124,10 +124,9 @@ void airoha_eth_get_drvinfo(struct net_device *netdev,
 #define AIROHA_MAX_PACKET_SIZE			2048
 #define AIROHA_NUM_QOS_CHANNELS			4
 #define AIROHA_NUM_QOS_QUEUES			8
-#define AIROHA_NUM_NETDEV_TX_RINGS(_soc)	(_soc->tx_ring + AIROHA_NUM_QOS_CHANNELS)
+#define AIROHA_NUM_NETDEV_TX_RINGS(_soc)	((_soc)->tx_ring + AIROHA_NUM_QOS_CHANNELS)
 #define AIROHA_FE_MC_MAX_VLAN_TABLE		64
 #define AIROHA_FE_MC_MAX_VLAN_PORT		16
-#define AIROHA_NUM_TX_IRQ			2
 /* Scatter RX requires a word-aligned DMA payload without a two-byte offset. */
 #define AIROHA_RX_HEADROOM			NET_SKB_PAD
 #define AIROHA_RX_LEN(_n)			((_n) - AIROHA_RX_HEADROOM)
@@ -181,6 +180,22 @@ void airoha_eth_get_drvinfo(struct net_device *netdev,
 #define EN7523_AIROHA_RXQ_LRO_MAX_AGG_SIZE	44000
 #define AIROHA_RXQ_LRO_MAX_AGG_TIME		100
 #define AIROHA_RXQ_LRO_MAX_AGE_TIME		2000 /* 1ms */
+
+/* TSO v2 PDMA */
+#define AIROHA_TSO_RINGS			2
+#define AIROHA_TSO_DESCS			1024
+#define AIROHA_TSO_RING_BASE(n)			(0x800 + (n) * 0x10)
+#define AIROHA_TSO_RING_SIZE(n)			(0x804 + (n) * 0x10)
+#define AIROHA_TSO_RING_CPU(n)			(0x808 + (n) * 0x10)
+#define AIROHA_TSO_RING_DMA(n)			(0x80c + (n) * 0x10)
+#define AIROHA_TSO_GLO_CFG			0xa04
+#define AIROHA_TSO_TX_ENABLE			BIT(0)
+#define AIROHA_TSO_DELAY_INT			0xa0c
+#define AIROHA_TSO_INT_STATUS			0xa20
+#define AIROHA_TSO_INT_MASK			0xa28
+#define AIROHA_TSO_TX_DONE			GENMASK(1, 0)
+#define AIROHA_TSO_POLL_NS			(100 * NSEC_PER_USEC)
+#define AIROHA_TSO_IRQ_GUARD_NS			NSEC_PER_MSEC
 
 #define AIROHA_ETH_HW_FEATURES			(NETIF_F_IP_CSUM | NETIF_F_RXCSUM | NETIF_F_IPV6_CSUM)
 #define AIROHA_QDMA_TSO_HW_FEATURES		(NETIF_F_SG | NETIF_F_TSO | NETIF_F_TSO6)
@@ -999,7 +1014,7 @@ struct airoha_qdma {
 
 	struct airoha_irq_bank *irq_banks;
 
-	struct airoha_tx_irq_queue q_tx_irq[AIROHA_NUM_TX_IRQ];
+	struct airoha_tx_irq_queue q_tx_irq[2];
 
 	struct airoha_queue *q_tx;
 	struct airoha_queue *q_rx;
@@ -1479,27 +1494,18 @@ struct platform_device;
 
 struct airoha_eth;
 
-enum airoha_mac_addr_mode {
-	AIROHA_MAC_ADDR_FE_RANGE,
-	AIROHA_MAC_ADDR_GDM_MASK,
-};
-
 struct airoha_eth_soc_data {
 	u32 version;
-	enum airoha_mac_addr_mode mac_addr_mode;
 	const char *const *xsi_rsts_names;
 	int num_xsi_rsts;
 	int num_ppe;
 	int tx_ring, rx_ring;
-	u8 tx_irq_num;
+	u8 tx_irq;
 	int irq_banks;
 	int max_gdm_ports;
-	bool legacy_qdma;
 	/* GPON word 0 metadata; word 1 retains the SoC-specific RX layout. */
 	bool gpon_metadata;
-	bool ppe_datapath;
 	u32 fe_irq_mask;
-	u32 pse_fq_cfg;
 	u32 ppe_stats_entries;
 	u32 ppe_sram_entries;
 	u32 ppe_dram_entries;
@@ -1514,7 +1520,8 @@ struct airoha_eth_soc_data {
 	} ops;
 };
 
-struct airoha_tso;
+#define AIROHA_GET_SPORT(_eth, _port, _nbq)	((!(_eth)->soc->ops.get_sport) ? -EINVAL : \
+						 (_eth)->soc->ops.get_sport(_port, _nbq))
 
 enum airoha_tso_version {
 	AIROHA_TSO_NONE,
@@ -1522,6 +1529,7 @@ enum airoha_tso_version {
 	AIROHA_TSO_V2,
 };
 
+struct airoha_tso;
 struct airoha_xpon;
 struct airoha_xdsl;
 
@@ -1669,9 +1677,9 @@ static inline bool airoha_is_econet(struct airoha_eth *eth)
 	return airoha_is(eth, 751221, 751627, 7528, 7580);
 }
 
-static inline bool airoha_has_legacy_qdma(const struct airoha_eth *eth)
+static inline bool airoha_has_legacy_qdma(struct airoha_eth *eth)
 {
-	return eth->soc->legacy_qdma;
+	return airoha_is(eth, 751221, 751627, 7528);
 }
 
 static inline bool airoha_has_wed(struct airoha_eth *eth)
