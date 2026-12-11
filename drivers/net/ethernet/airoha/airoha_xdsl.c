@@ -64,13 +64,15 @@
 
 #define AIROHA_XDSL_NUM_DMT_IRQS	6
 
+#define VERSION_DECODE(_ver)		((_ver >> 24) & 0xFF), ((_ver >> 16) & 0xFF), \
+					((_ver >> 8) & 0xFF), (_ver & 0xFF)
+
 enum airoha_xdsl_afe {
 	AIROHA_XDSL_AFE_A60928,
 	AIROHA_XDSL_AFE_A10627,
 };
 
 struct airoha_xdsl_soc_data {
-	const char *name;
 	enum airoha_xdsl_afe afe;
 };
 
@@ -206,8 +208,8 @@ static int airoha_xdsl_hw_start(struct airoha_xdsl *priv)
 	airoha_xdsl_publish_link(priv, false, 0, 0);
 
 	dev_info(priv->dev,
-		 "%s DMT %#08x and PTM frontend started; waiting for a line engine\n",
-		 priv->soc->name, priv->dmt_version);
+		 "DMT Version %u.%u.%u.%u, PTM frontend started; waiting for a line engine\n",
+		 VERSION_DECODE(priv->dmt_version));
 	mutex_unlock(&priv->state_lock);
 	return 0;
 
@@ -277,12 +279,10 @@ static irqreturn_t airoha_xdsl_irq(int irq, void *data)
 }
 
 static const struct airoha_xdsl_soc_data en751221_xdsl_data = {
-	.name = "EN7512",
 	.afe = AIROHA_XDSL_AFE_A60928,
 };
 
 static const struct airoha_xdsl_soc_data en751627_xdsl_data = {
-	.name = "EN7516",
 	.afe = AIROHA_XDSL_AFE_A10627,
 };
 
@@ -424,9 +424,8 @@ int airoha_xdsl_add_hw(struct airoha_eth *eth, struct device_node *np,
 	devres_close_group(dev, group);
 
 	airoha_xdsl_publish_link(priv, false, 0, 0);
-	dev_info(dev, "%s xDSL/PTM frontend, AFE %s, IRQ %d\n",
-		 priv->soc->name,
-		 priv->soc->afe == AIROHA_XDSL_AFE_A60928 ? "A60928" : "A10627",
+	dev_info(dev, "xDSL/PTM frontend, AFE %s, IRQ %d\n",
+		priv->soc->afe == AIROHA_XDSL_AFE_A60928 ? "A60928" : "A10627",
 		 priv->dmt_irq);
 	return 0;
 

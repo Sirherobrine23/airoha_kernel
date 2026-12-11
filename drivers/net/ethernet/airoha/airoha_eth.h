@@ -1268,10 +1268,10 @@ static inline bool airoha_xpon_mode_is_ieee(enum xpon_mode mode)
 	return mode == XPON_MODE_EPON || mode == XPON_MODE_XEPON;
 }
 
-enum airoha_gdm_frontend {
-	AIROHA_GDM_FRONTEND_ETHERNET = 1,
-	AIROHA_GDM_FRONTEND_PON,
-	AIROHA_GDM_FRONTEND_XDSL,
+enum airoha_gdm_mode {
+	AIROHA_GDM_MODE_ETHERNET = 1,
+	AIROHA_GDM_MODE_XPON,
+	AIROHA_GDM_MODE_XDSL,
 };
 
 struct airoha_gdm_dev {
@@ -1297,7 +1297,7 @@ struct airoha_gdm_dev {
 
 	unsigned long flags;
 	int nbq;
-	enum airoha_gdm_frontend frontend;
+	enum airoha_gdm_mode mode;
 
 	struct airoha_hw_stats stats;
 

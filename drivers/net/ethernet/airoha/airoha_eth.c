@@ -4388,7 +4388,7 @@ int airoha_eth_register_xdsl(struct net_device *netdev,
 	ret = econet_validate_xpon_gdm2(netdev, &port);
 	if (ret)
 		return ret;
-	if (port->frontend != AIROHA_GDM_FRONTEND_XDSL)
+	if (port->mode != AIROHA_GDM_MODE_XDSL)
 		return -EOPNOTSUPP;
 
 	/* A GDM2 can be owned by one optical or copper WAN frontend. */
@@ -8283,10 +8283,11 @@ static int airoha_setup_phylink(struct net_device *netdev)
 static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 				   struct airoha_gdm_port *port,
 				   int nbq, struct device_node *np,
-				   enum airoha_gdm_frontend frontend)
+				   enum airoha_gdm_mode gdm_mode)
 {
 	struct net_device *netdev;
 	struct airoha_gdm_dev *dev;
+	char* netdev_name;
 	bool econet = airoha_is_econet(eth);
 	bool legacy_qdma = airoha_has_legacy_qdma(eth);
 	unsigned int txqs, rxqs;
@@ -8306,11 +8307,14 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 		rxqs = eth->soc->rx_ring;
 	}
 
+	netdev_name = gdm_mode == AIROHA_GDM_MODE_XPON ? "pon%d" :
+		      gdm_mode == AIROHA_GDM_MODE_XDSL ? "dsl%d" : "eth%d";
 	netdev = devm_alloc_etherdev_mqs(eth->dev, sizeof(*dev), txqs, rxqs);
 	if (!netdev) {
 		dev_err(eth->dev, "alloc_etherdev failed\n");
 		return -ENOMEM;
 	}
+	strscpy(netdev->name, netdev_name, sizeof(netdev->name));
 
 	netdev->netdev_ops = &airoha_netdev_ops;
 	netdev->ethtool_ops = &airoha_ethtool_ops;
@@ -8388,7 +8392,7 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 	u64_stats_init(&dev->stats.syncp);
 	dev->port = port;
 	dev->eth = eth;
-	dev->frontend = frontend;
+	dev->mode = gdm_mode;
 	spin_lock_init(&dev->tx_complete_lock);
 	dev->nbq = nbq;
 	/* EN7523 GDM2 stalls with SG chains submitted to the WAN QDMA.
@@ -8424,11 +8428,11 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 	 * segmentation. On EN7516/EN7528 PON, keep HW TX checksum enabled and
 	 * preserve QDMA TSO v1 + SG features when CONFIG_NET_AIROHA_TSO is on.
 	 */
-	if (frontend == AIROHA_GDM_FRONTEND_PON ||
-	    frontend == AIROHA_GDM_FRONTEND_XDSL) {
+	if (gdm_mode == AIROHA_GDM_MODE_XPON ||
+	    gdm_mode == AIROHA_GDM_MODE_XDSL) {
 		netdev_features_t strip = AIROHA_XPON_TX_OFFLOAD_FEATURES;
 
-		if (frontend == AIROHA_GDM_FRONTEND_PON &&
+		if (gdm_mode == AIROHA_GDM_MODE_XPON &&
 		    airoha_is(eth, 751627, 7528))
 			strip = airoha_tso_version(eth) == AIROHA_TSO_V1 ?
 				0 : AIROHA_QDMA_TSO_HW_FEATURES;
@@ -8447,7 +8451,7 @@ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
 {
 	struct airoha_gdm_port *port;
 	struct device_node *node;
-	enum airoha_gdm_frontend kind = AIROHA_GDM_FRONTEND_ETHERNET;
+	enum airoha_gdm_mode kind = AIROHA_GDM_MODE_ETHERNET;
 	bool econet = airoha_is_econet(eth);
 	int err, nbq, p, d = 0;
 	u32 id, max_ports = eth->soc->max_gdm_ports;
@@ -8509,16 +8513,16 @@ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
 			   (of_device_is_compatible(np, "airoha,eth-pon") ||
 			    airoha_xpon_node_match(np))) {
 			return airoha_alloc_gdm_device(eth, port, nbq, np,
-						       AIROHA_GDM_FRONTEND_PON);
+						       AIROHA_GDM_MODE_XPON);
 		} else if (enableds == 0 && of_device_is_available(np) &&
 			   (of_device_is_compatible(np, "airoha,eth-xdsl") ||
 			    airoha_xdsl_node_match(np))) {
 			return airoha_alloc_gdm_device(eth, port, nbq, np,
-						       AIROHA_GDM_FRONTEND_XDSL);
+						       AIROHA_GDM_MODE_XDSL);
 		} else if (enableds == 0 && of_device_is_available(np) &&
 			   of_device_is_compatible(np, "airoha,eth-port")) {
 			return airoha_alloc_gdm_device(eth, port, nbq, np,
-						       AIROHA_GDM_FRONTEND_ETHERNET);
+						       AIROHA_GDM_MODE_ETHERNET);
 		} else if (enableds == 0) {
 			return 0; /* return okay, because not connected in gdm2 */
 		}
@@ -8530,14 +8534,14 @@ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
 			if (of_device_is_compatible(node, "airoha,eth-pon") ||
 			    airoha_xpon_node_match(node))
 				return airoha_alloc_gdm_device(eth, port, nbq,
-							       node, AIROHA_GDM_FRONTEND_PON);
+							       node, AIROHA_GDM_MODE_XPON);
 			else if (of_device_is_compatible(node, "airoha,eth-xdsl") ||
 				 airoha_xdsl_node_match(node))
 				return airoha_alloc_gdm_device(eth, port, nbq,
-							       node, AIROHA_GDM_FRONTEND_XDSL);
+							       node, AIROHA_GDM_MODE_XDSL);
 			else if (of_device_is_compatible(node, "airoha,eth-port"))
 				return airoha_alloc_gdm_device(eth, port, nbq,
-							       node, AIROHA_GDM_FRONTEND_ETHERNET);
+							       node, AIROHA_GDM_MODE_ETHERNET);
 		}
 
 		return 0;
@@ -8628,18 +8632,18 @@ static int airoha_register_gdm_devices(struct airoha_eth *eth)
 	dev = port->devs[0];
 	netdev = netdev_from_priv(dev);
 
-	switch (dev->frontend) {
-	case AIROHA_GDM_FRONTEND_PON:
+	switch (dev->mode) {
+	case AIROHA_GDM_MODE_XPON:
 		return airoha_eth_attach_xpon(eth, dev, netdev);
 
-	case AIROHA_GDM_FRONTEND_XDSL:
+	case AIROHA_GDM_MODE_XDSL:
 		err = airoha_xdsl_add_hw(eth, netdev->dev.of_node, netdev);
 		if (err)
 			dev_warn(eth->dev, "GDM2: xDSL init failed (%d); Ethernet stays up\n",
 				 err);
 		return 0;
 
-	case AIROHA_GDM_FRONTEND_ETHERNET:
+	case AIROHA_GDM_MODE_ETHERNET:
 		return 0;
 
 	default:

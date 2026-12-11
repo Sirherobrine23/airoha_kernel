@@ -111,8 +111,8 @@ static int airoha_validate_xpon_link_gdm2(struct net_device *netdev,
 	}
 
 	if (!dev->port || dev->port->id != AIROHA_GDM2_IDX ||
-	    dev->frontend == AIROHA_GDM_FRONTEND_ETHERNET ||
-	    dev->frontend == AIROHA_GDM_FRONTEND_XDSL)
+	    dev->mode == AIROHA_GDM_MODE_ETHERNET ||
+	    dev->mode == AIROHA_GDM_MODE_XDSL)
 		return -EOPNOTSUPP;
 
 	*gdm = dev;
@@ -1053,8 +1053,8 @@ static int econet_register_xpon(struct net_device *netdev,
 	ret = econet_validate_xpon_gdm2(netdev, &port);
 	if (ret)
 		return ret;
-	if (port->frontend == AIROHA_GDM_FRONTEND_ETHERNET ||
-	    port->frontend == AIROHA_GDM_FRONTEND_XDSL)
+	if (port->mode == AIROHA_GDM_MODE_ETHERNET ||
+	    port->mode == AIROHA_GDM_MODE_XDSL)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&port->xpon_lock);
@@ -1904,8 +1904,8 @@ static const struct airoha_eth_xpon_ops *airoha_eth_get_xpon_ops(struct net_devi
 
 	if (!dev || !dev->port || !dev->eth || !dev->eth->soc ||
 	    dev->port->id != AIROHA_GDM2_IDX ||
-	    dev->frontend == AIROHA_GDM_FRONTEND_ETHERNET ||
-	    dev->frontend == AIROHA_GDM_FRONTEND_XDSL)
+	    dev->mode == AIROHA_GDM_MODE_ETHERNET ||
+	    dev->mode == AIROHA_GDM_MODE_XDSL)
 		return NULL;
 
 	switch (dev->eth->soc->version) {
