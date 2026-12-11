@@ -9167,6 +9167,7 @@ const struct airoha_eth_soc_data econet_en751221_soc_data = {
 
 const struct airoha_eth_soc_data econet_en751627_soc_data = {
 	.version = 0x751627,
+	.fe_irq_mask = FE_INT_ERROR_MASK,
 	.num_ppe = 1,
 	.rx_ring = 16,
 	.tx_ring = 2,
@@ -9181,6 +9182,7 @@ const struct airoha_eth_soc_data econet_en751627_soc_data = {
 };
 const struct airoha_eth_soc_data econet_en7528_soc_data = {
 	.version = 0x7528,
+	.fe_irq_mask = FE_INT_ERROR_MASK,
 	.num_ppe = 1,
 	.rx_ring = 16,
 	.tx_ring = 2,
