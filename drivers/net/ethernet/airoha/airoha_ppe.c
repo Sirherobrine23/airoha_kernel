@@ -235,7 +235,7 @@ static void airoha_ppe_foe_encode_entry(struct airoha_eth *eth,
 bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index)
 {
 	// ToDo @Sirherobrine23: Check in en751221
-	// if (eth->soc->foe_format == AIROHA_FOE_FORMAT_V1)
+	// if (eth->soc->foe_version == AIROHA_FOE_VERSION_V1)
 	// 	return !index && eth->ppe_dev && eth->ppe_dev->enabled;
 
 	if (index >= eth->soc->num_ppe)
@@ -319,7 +319,7 @@ void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
 static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 {
 	u32 sram_ppe_num_data_entries = ppe->eth->soc->ppe_sram_entries, sram_num_entries;
-	bool v1 = ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1;
+	bool v1 = ppe->eth->soc->foe_version == AIROHA_FOE_VERSION_V1;
 	u32 sram_tb_size, dram_num_entries;
 	struct airoha_eth *eth = ppe->eth;
 	int i, sram_num_stats_entries;
@@ -379,8 +379,8 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 				      FIELD_PREP(PPE_BIND_AGE1_DELTA_TCP, 60));
 		}
 
-		switch (eth->soc->foe_format) {
-		case AIROHA_FOE_FORMAT_V1:
+		switch (eth->soc->foe_version) {
+		case AIROHA_FOE_VERSION_V1:
 			airoha_fe_wr(eth, REG_PPE_TB_CFG(i),
 				     PPE_TB_CFG_AGE_TCP_FIN_MASK |
 				     PPE_TB_CFG_AGE_UDP_MASK |
@@ -432,7 +432,7 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 				     FIELD_PREP(PPE_BIND_LIMIT1_FULL_MASK, 400));
 			airoha_fe_wr(eth, REG_PPE_DFT_CPORT_BASE(i), 0);
 			break;
-		case AIROHA_FOE_FORMAT_V2:
+		case AIROHA_FOE_VERSION_V2:
 			/**
 			 * the 7523 support for 64 and 80 bytes, current use 80 bytes for ppe
 			 * 0 = 64 Bytes
@@ -550,7 +550,7 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 			FP_SET_MTU_PPE(eth, i, 6, 2024);
 			FP_SET_MTU_PPE(eth, i, 7, 2032);
 			break;
-		case AIROHA_FOE_FORMAT_V2_TUNNEL:
+		case AIROHA_FOE_VERSION_V2_TUNNEL:
 			airoha_fe_rmw(eth, REG_PPE_TB_HASH_CFG(i),
 				      EN7581_PPE_SRAM_TABLE_EN_MASK |
 				      EN7581_PPE_SRAM_HASH1_EN_MASK |
@@ -915,7 +915,7 @@ static int airoha_ppe_v1_vlan_ingress(struct airoha_eth *eth,
 				      struct net_device *dev,
 				      struct airoha_ppe_vlan_path *path)
 {
-	if (eth->soc->foe_format != AIROHA_FOE_FORMAT_V1 ||
+	if (eth->soc->foe_version != AIROHA_FOE_VERSION_V1 ||
 	    !path->ingress_xpon || !dev || !is_vlan_dev(dev))
 		return 0;
 
@@ -945,7 +945,7 @@ static int airoha_ppe_v1_vlan_egress(struct airoha_eth *eth,
 				     struct airoha_ppe_vlan_path *path,
 				     int depth)
 {
-	if (eth->soc->foe_format != AIROHA_FOE_FORMAT_V1 ||
+	if (eth->soc->foe_version != AIROHA_FOE_VERSION_V1 ||
 	    !path->egress_xpon || !dev || !is_vlan_dev(dev))
 		return 0;
 
@@ -1007,7 +1007,7 @@ static int airoha_ppe_vlan_path(struct airoha_eth *eth, struct flow_rule *rule,
 	if (!airoha_ppe_vlan_affected(path))
 		return 0;
 
-	if (eth->soc->foe_format != AIROHA_FOE_FORMAT_V1 &&
+	if (eth->soc->foe_version != AIROHA_FOE_VERSION_V1 &&
 	    !airoha_is(eth, 7523, 7552))
 		return -EOPNOTSUPP;
 
@@ -1099,7 +1099,7 @@ static int airoha_ppe_vlan_encode(struct airoha_eth *eth,
 				  u16 tci, bool keep_pcp,
 				  const struct airoha_xpon_tx_info *info)
 {
-	bool v1 = eth->soc->foe_format == AIROHA_FOE_FORMAT_V1;
+	bool v1 = eth->soc->foe_version == AIROHA_FOE_VERSION_V1;
 	struct airoha_foe_mac_info_common *l2;
 	u32 *ib2, *data;
 	int type;
@@ -1336,7 +1336,7 @@ static bool airoha_ppe_xpon_logical_pop_match(struct airoha_ppe *ppe,
 {
 	struct airoha_gdm_dev *port = airoha_ppe_xpon_port(ppe->eth);
 	struct xpon_vlan_config config;
-	bool diag = ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1 &&
+	bool diag = ppe->eth->soc->foe_version == AIROHA_FOE_VERSION_V1 &&
 		    READ_ONCE(ppe->v1.diag_enabled);
 	bool valid = false;
 	u16 vid = tci & VLAN_VID_MASK;
@@ -1523,7 +1523,7 @@ static int airoha_ppe_vlan_prepare(struct airoha_ppe *ppe,
 		if (!port || READ_ONCE(port->xpon_tx_stopped))
 			return -ENETDOWN;
 
-		if (eth->soc->foe_format == AIROHA_FOE_FORMAT_V1) {
+		if (eth->soc->foe_version == AIROHA_FOE_VERSION_V1) {
 			ib2 = *airoha_foe_v1_ib2(entry);
 			data = *airoha_foe_v1_data(entry);
 			info.gem_port_id = FIELD_GET(AIROHA_FOE_L2_ETYPE,
@@ -1737,7 +1737,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 	bool xpon_flow = false;
 	u8 smac_id = 0xf;
 
-	if (eth->soc->foe_format == AIROHA_FOE_FORMAT_V1) {
+	if (eth->soc->foe_version == AIROHA_FOE_VERSION_V1) {
 		u8 pkt_type = type == PPE_PKT_TYPE_BRIDGE ?
 			      PPE_PKT_TYPE_IPV4_HNAPT : type;
 		bool vlan_push = data->vlan.num > 0;
@@ -2476,7 +2476,7 @@ int airoha_ppe_debugfs_read_entry(struct airoha_ppe *ppe, u32 index,
 {
 	int err = 0;
 
-	if (ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1) {
+	if (ppe->eth->soc->foe_version == AIROHA_FOE_VERSION_V1) {
 		if (index >= ppe->eth->soc->ppe_dram_entries)
 			return -EINVAL;
 
@@ -2690,7 +2690,7 @@ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
 {
 	lockdep_assert_held(&ppe_lock);
 
-	if (ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1) {
+	if (ppe->eth->soc->foe_version == AIROHA_FOE_VERSION_V1) {
 		u16 hash = e->hash;
 
 		if (hash == AIROHA_FOE_V1_INVALID_HASH ||
@@ -2732,7 +2732,7 @@ static void airoha_ppe_foe_remove_l2_flow(struct airoha_ppe *ppe,
 
 	lockdep_assert_held(&ppe_lock);
 
-	if (ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1) {
+	if (ppe->eth->soc->foe_version == AIROHA_FOE_VERSION_V1) {
 		hlist_for_each_entry_safe(sub, n, head, l2_subflow_node) {
 			if (!all &&
 			    time_before(jiffies,
@@ -2762,7 +2762,7 @@ static void airoha_ppe_foe_flow_remove_entry(struct airoha_ppe *ppe,
 
 	if (e->type == FLOW_TYPE_L2)
 		airoha_ppe_foe_remove_l2_flow(ppe, e, true);
-	if (ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1) {
+	if (ppe->eth->soc->foe_version == AIROHA_FOE_VERSION_V1) {
 		airoha_ppe_foe_remove_flow(ppe, e);
 		airoha_ppe_flush_sram_entries(ppe);
 		hlist_del_init(&e->v1_list);
@@ -3666,7 +3666,7 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
 					   const void *owner,
 					   struct net_device *idev)
 {
-	bool v1 = eth->soc->foe_format == AIROHA_FOE_FORMAT_V1;
+	bool v1 = eth->soc->foe_version == AIROHA_FOE_VERSION_V1;
 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
 	struct xpon_endpoint_config endpoint = {};
 	struct airoha_ppe *ppe = eth->ppe;
@@ -4093,7 +4093,7 @@ free_entry:
 static int airoha_ppe_flow_offload_destroy(struct airoha_eth *eth,
 					   struct flow_cls_offload *f)
 {
-	bool v1 = eth->soc->foe_format == AIROHA_FOE_FORMAT_V1;
+	bool v1 = eth->soc->foe_version == AIROHA_FOE_VERSION_V1;
 	struct airoha_ppe *ppe = eth->ppe;
 	struct airoha_flow_table_entry *e;
 
@@ -4116,7 +4116,7 @@ static int airoha_ppe_flow_offload_destroy(struct airoha_eth *eth,
 static int airoha_ppe_flow_offload_stats(struct airoha_eth *eth,
 					 struct flow_cls_offload *f)
 {
-	bool v1 = eth->soc->foe_format == AIROHA_FOE_FORMAT_V1;
+	bool v1 = eth->soc->foe_version == AIROHA_FOE_VERSION_V1;
 	struct airoha_ppe *ppe = eth->ppe;
 	struct airoha_flow_table_entry *e;
 	u32 idle;
@@ -4177,7 +4177,7 @@ static int airoha_ppe_flow_offload_cmd(struct airoha_eth *eth,
 				       struct flow_cls_offload *f,
 				       const void *owner)
 {
-	bool v1 = eth->soc->foe_format == AIROHA_FOE_FORMAT_V1;
+	bool v1 = eth->soc->foe_version == AIROHA_FOE_VERSION_V1;
 
 	if (v1 && !dev)
 		return -EOPNOTSUPP;
@@ -4207,7 +4207,7 @@ static int airoha_ppe_flush_sram_entries(struct airoha_ppe *ppe)
 	struct airoha_foe_entry *hwe = ppe->foe;
 	int i;
 
-	if (ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1) {
+	if (ppe->eth->soc->foe_version == AIROHA_FOE_VERSION_V1) {
 		u32 gate = airoha_fe_rr(ppe->eth, REG_PPE_CACHE_GATE);
 		u32 val;
 		int err;
@@ -4718,7 +4718,7 @@ static void airoha_whnat_invalidate_vif(struct airoha_ppe *ppe, int idx)
 	struct airoha_flow_table_entry *flow;
 	struct hlist_node *tmp;
 
-	if (ppe->eth->soc->foe_format != AIROHA_FOE_FORMAT_V1) {
+	if (ppe->eth->soc->foe_version != AIROHA_FOE_VERSION_V1) {
 		u32 i;
 
 		spin_lock_bh(&ppe_lock);
@@ -5320,7 +5320,7 @@ bool airoha_whnat_rx(struct sk_buff *skb, struct napi_struct *napi,
 		}
 	} else {
 		/* Learn against the original vif, after removing its private tag. */
-		if (ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1) {
+		if (ppe->eth->soc->foe_version == AIROHA_FOE_VERSION_V1) {
 			airoha_ppe_dev_check_skb_reason(ppe->eth->ppe_dev,
 							skb, hash, reason,
 							AIROHA_PPE_RX_GEM_NONE);
@@ -5890,7 +5890,7 @@ static void airoha_ppe_check_skb_reason(struct airoha_ppe_dev *ppe_dev,
 {
 	struct airoha_ppe *ppe = ppe_dev->priv;
 
-	if (ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1)
+	if (ppe->eth->soc->foe_version == AIROHA_FOE_VERSION_V1)
 		airoha_ppe_v1_rx_check(ppe, skb, hash, reason, ingress_gem);
 }
 
@@ -6011,9 +6011,9 @@ static int airoha_ppe_v1_engine_arm(struct airoha_ppe *ppe)
 		 * ingress paths whenever a flow block binds.
 		 */
 		airoha_ppe_v1_set_gdm_ingress(ppe, 1,
-					      ppe->eth->soc->ppe_fport);
+					      FE_PSE_PORT_PPE1);
 		airoha_ppe_v1_set_gdm_ingress(ppe, 2,
-					      ppe->eth->soc->ppe_fport);
+					      FE_PSE_PORT_PPE1);
 		return 0;
 	}
 
@@ -6061,8 +6061,7 @@ static int airoha_ppe_v1_engine_arm(struct airoha_ppe *ppe)
 
 	/* SetGdmaFwd() in the stock module writes PPE_DFT_CPORT = 0x500. */
 	airoha_fe_wr(ppe->eth, REG_PPE_DFT_CPORT_BASE(0),
-		     FIELD_PREP(DFT_CPORT_MASK(2),
-				ppe->eth->soc->ppe_cpu_fport[1]));
+		     FIELD_PREP(DFT_CPORT_MASK(2), FE_PSE_PORT_CDM2));
 
 	if (airoha_fe_rr_timeout(ppe->eth, REG_PPE_GLO_CFG(0),
 	    val, PPE_GLO_CFG_BUSY_MASK))
@@ -6078,8 +6077,8 @@ static int airoha_ppe_v1_engine_arm(struct airoha_ppe *ppe)
 	airoha_fe_wr(ppe->eth, REG_PPE_GLO_CFG(0), val);
 
 	/* GDM redirection is deliberately the last arm step. */
-	airoha_ppe_v1_set_gdm_ingress(ppe, 1, ppe->eth->soc->ppe_fport);
-	airoha_ppe_v1_set_gdm_ingress(ppe, 2, ppe->eth->soc->ppe_fport);
+	airoha_ppe_v1_set_gdm_ingress(ppe, 1, FE_PSE_PORT_PPE1);
+	airoha_ppe_v1_set_gdm_ingress(ppe, 2, FE_PSE_PORT_PPE1);
 	WRITE_ONCE(ppe->offload_setup_done, true);
 	return 0;
 }
@@ -6091,8 +6090,8 @@ static void airoha_ppe_v1_engine_disarm(struct airoha_ppe *ppe)
 		return;
 
 	/* Restore the CPU ingress paths while preserving STAG/UNTAG state. */
-	airoha_ppe_v1_set_gdm_ingress(ppe, 1, ppe->eth->soc->ppe_cpu_fport[0]);
-	airoha_ppe_v1_set_gdm_ingress(ppe, 2, ppe->eth->soc->ppe_cpu_fport[1]);
+	airoha_ppe_v1_set_gdm_ingress(ppe, 1, FE_PSE_PORT_CDM1);
+	airoha_ppe_v1_set_gdm_ingress(ppe, 2, FE_PSE_PORT_CDM2);
 	WRITE_ONCE(ppe->offload_setup_done, false);
 	airoha_ppe_v1_flush(ppe);
 	val = airoha_fe_rr(ppe->eth, REG_PPE_GLO_CFG(0));
@@ -6185,7 +6184,7 @@ static int airoha_ppe_tc_block_cb(enum tc_setup_type type, void *type_data,
 	if (!ppe || type != TC_SETUP_CLSFLOWER)
 		return -EOPNOTSUPP;
 
-	if (ppe->eth->soc->foe_format != AIROHA_FOE_FORMAT_V1)
+	if (ppe->eth->soc->foe_version != AIROHA_FOE_VERSION_V1)
 		return airoha_ppe_setup_tc_block_cb(&ppe->dev, type_data);
 
 	mutex_lock(&flow_offload_mutex);
@@ -6215,7 +6214,7 @@ static int airoha_ppe_setup_tc_block(struct airoha_ppe *ppe,
 			return 0;
 		}
 		err = 0;
-		if (ppe->eth->soc->foe_format == AIROHA_FOE_FORMAT_V1)
+		if (ppe->eth->soc->foe_version == AIROHA_FOE_VERSION_V1)
 			err = airoha_ppe_v1_engine_arm(ppe);
 		if (err)
 			return err;
@@ -6245,8 +6244,8 @@ static int airoha_ppe_setup_tc_block(struct airoha_ppe *ppe,
 			return -ENOENT;
 		if (!flow_block_cb_decref(block_cb)) {
 			priv = flow_block_cb_priv(block_cb);
-			if (ppe->eth->soc->foe_format ==
-			    AIROHA_FOE_FORMAT_V1)
+			if (ppe->eth->soc->foe_version ==
+			    AIROHA_FOE_VERSION_V1)
 				airoha_ppe_v1_flush_owner(ppe, priv);
 			flow_block_cb_remove(block_cb, offload);
 			list_del(&block_cb->driver_list);
@@ -6300,7 +6299,7 @@ void airoha_ppe_xpon_vlan_update(struct airoha_eth *eth, bool begin)
 		WRITE_ONCE(eth->xpon_vlan_updating, begin);
 		return;
 	}
-	if (eth->soc->foe_format == AIROHA_FOE_FORMAT_V1) {
+	if (eth->soc->foe_version == AIROHA_FOE_VERSION_V1) {
 		spin_lock_bh(&ppe_lock);
 		WRITE_ONCE(eth->xpon_vlan_updating, begin);
 		if (begin) {
@@ -6361,7 +6360,7 @@ void airoha_ppe_xpon_vlan_update(struct airoha_eth *eth, bool begin)
 
 int airoha_ppe_init(struct airoha_eth *eth)
 {
-	bool v1 = eth->soc->foe_format == AIROHA_FOE_FORMAT_V1;
+	bool v1 = eth->soc->foe_version == AIROHA_FOE_VERSION_V1;
 	int err, ppe_num_stats_entries;
 	u32 ppe_num_entries;
 	size_t foe_size;
@@ -6503,7 +6502,7 @@ error_flow_table_destroy:
 
 void airoha_ppe_deinit(struct airoha_eth *eth)
 {
-	bool v1 = eth->soc->foe_format == AIROHA_FOE_FORMAT_V1;
+	bool v1 = eth->soc->foe_version == AIROHA_FOE_VERSION_V1;
 	struct airoha_ppe *ppe = eth->ppe;
 
 	if (!eth->soc->num_ppe || !ppe)

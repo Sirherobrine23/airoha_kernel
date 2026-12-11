@@ -460,10 +460,10 @@ enum {
 	AIROHA_FOE_STATE_FIN
 };
 
-enum airoha_foe_format {
-	AIROHA_FOE_FORMAT_V1,
-	AIROHA_FOE_FORMAT_V2,
-	AIROHA_FOE_FORMAT_V2_TUNNEL,
+enum airoha_foe_version {
+	AIROHA_FOE_VERSION_V1,
+	AIROHA_FOE_VERSION_V2,
+	AIROHA_FOE_VERSION_V2_TUNNEL,
 };
 
 enum {
@@ -1509,9 +1509,7 @@ struct airoha_eth_soc_data {
 	u32 ppe_stats_entries;
 	u32 ppe_sram_entries;
 	u32 ppe_dram_entries;
-	enum airoha_foe_format foe_format;
-	u8 ppe_fport;
-	u8 ppe_cpu_fport[AIROHA_MAX_NUM_QDMA];
+	enum airoha_foe_version foe_version;
 	struct {
 		int (*get_sport)(struct airoha_gdm_port *port, int nbq);
 		u32 (*get_vip_port)(struct airoha_gdm_port *port, int nbq);

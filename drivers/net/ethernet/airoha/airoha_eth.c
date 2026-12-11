@@ -916,7 +916,7 @@ static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 	 * duplicate keepalive copy through the network stack a second time.
 	 * Process it first so the PPE can invalidate a changed ingress GEM.
 	 */
-	if (unlikely(eth->soc->foe_format == AIROHA_FOE_FORMAT_V1 &&
+	if (unlikely(eth->soc->foe_version == AIROHA_FOE_VERSION_V1 &&
 		     reason == AIROHA_PPE_CPU_REASON_KEEPALIVE_DUP_OLD_HDR)) {
 		airoha_ppe_dev_check_skb_reason(eth->ppe_dev, skb, hash,
 						reason, ingress_gem);
@@ -9159,12 +9159,7 @@ const struct airoha_eth_soc_data econet_en751221_soc_data = {
 	.irq_banks = 1,
 	.max_gdm_ports = 2,
 	.ppe_dram_entries = 16 * 1024,
-	.foe_format = AIROHA_FOE_FORMAT_V1,
-	.ppe_fport = EN751221_GDM_FPORT_PPE,
-	.ppe_cpu_fport = {
-		EN751221_GDM_FPORT_QDMA0_CPU,
-		EN751221_GDM_FPORT_QDMA1_CPU,
-	},
+	.foe_version = AIROHA_FOE_VERSION_V1,
 	.ops = {
 		.get_dev_from_sport = airoha_en751221_get_dev_from_sport,
 	},
@@ -9179,12 +9174,7 @@ const struct airoha_eth_soc_data econet_en751627_soc_data = {
 	.irq_banks = 4,
 	.max_gdm_ports = 2,
 	.ppe_dram_entries = 16 * 1024,
-	.foe_format = AIROHA_FOE_FORMAT_V1,
-	.ppe_fport = EN751221_GDM_FPORT_PPE,
-	.ppe_cpu_fport = {
-		EN751221_GDM_FPORT_QDMA0_CPU,
-		EN751221_GDM_FPORT_QDMA1_CPU,
-	},
+	.foe_version = AIROHA_FOE_VERSION_V1,
 	.ops = {
 		.get_dev_from_sport = airoha_en7528_get_dev_from_sport,
 	},
@@ -9198,12 +9188,7 @@ const struct airoha_eth_soc_data econet_en7528_soc_data = {
 	.irq_banks = 4,
 	.max_gdm_ports = 2,
 	.ppe_dram_entries = 16 * 1024,
-	.foe_format = AIROHA_FOE_FORMAT_V1,
-	.ppe_fport = EN751221_GDM_FPORT_PPE,
-	.ppe_cpu_fport = {
-		EN751221_GDM_FPORT_QDMA0_CPU,
-		EN751221_GDM_FPORT_QDMA1_CPU,
-	},
+	.foe_version = AIROHA_FOE_VERSION_V1,
 	.ops = {
 		.get_dev_from_sport = airoha_en7528_get_dev_from_sport,
 	},
@@ -9222,7 +9207,7 @@ const struct airoha_eth_soc_data econet_en7580_soc_data = {
 	.ppe_stats_entries = 0,
 	.ppe_sram_entries = 16 * 1024,
 	.ppe_dram_entries = 16 * 1024,
-	.foe_format = AIROHA_FOE_FORMAT_V2,
+	.foe_version = AIROHA_FOE_VERSION_V2,
 	.ops = {
 		.get_dev_from_sport = airoha_en7580_get_dev_from_sport,
 	},
@@ -9243,7 +9228,7 @@ const struct airoha_eth_soc_data airoha_en7581_soc_data = {
 	.ppe_stats_entries = 4 * 1024,
 	.ppe_sram_entries = 8 * 1024,
 	.ppe_dram_entries = 16 * 1024,
-	.foe_format = AIROHA_FOE_FORMAT_V2_TUNNEL,
+	.foe_version = AIROHA_FOE_VERSION_V2_TUNNEL,
 	.ops = {
 		.get_sport = airoha_en7581_get_sport,
 		.get_vip_port = airoha_en7581_get_vip_port,
@@ -9266,7 +9251,7 @@ const struct airoha_eth_soc_data airoha_an7583_soc_data = {
 	.ppe_stats_entries = 4 * 1024,
 	.ppe_sram_entries = 8 * 1024,
 	.ppe_dram_entries = 16 * 1024,
-	.foe_format = AIROHA_FOE_FORMAT_V2_TUNNEL,
+	.foe_version = AIROHA_FOE_VERSION_V2_TUNNEL,
 	.ops = {
 		.get_sport = airoha_an7583_get_sport,
 		.get_vip_port = airoha_an7583_get_vip_port,
@@ -9289,7 +9274,7 @@ const struct airoha_eth_soc_data airoha_en7523_soc_data = {
 	.ppe_stats_entries = 0,
 	.ppe_sram_entries = 512,
 	.ppe_dram_entries = 16 * 1024,
-	.foe_format = AIROHA_FOE_FORMAT_V2,
+	.foe_version = AIROHA_FOE_VERSION_V2,
 	.ops = {
 		.get_sport = airoha_en7523_get_sport,
 		.get_vip_port = airoha_en7523_get_vip_port,
@@ -9311,7 +9296,7 @@ static const struct airoha_eth_soc_data airoha_an7552_soc_data = {
 	.ppe_stats_entries = 0,
 	.ppe_sram_entries = 512,
 	.ppe_dram_entries = 16 * 1024,
-	.foe_format = AIROHA_FOE_FORMAT_V2_TUNNEL,
+	.foe_version = AIROHA_FOE_VERSION_V2_TUNNEL,
 	.ops = {
 		.get_sport = airoha_en7523_get_sport,
 		.get_vip_port = airoha_en7523_get_vip_port,
