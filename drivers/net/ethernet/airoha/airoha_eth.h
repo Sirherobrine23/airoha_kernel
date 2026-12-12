@@ -57,9 +57,6 @@ struct airoha_eth;
 /* EN751221/EN7528 QDMA GLB_CFG: loop UMAC TX back instead of sending it. */
 #define ECONET_GLOBAL_CFG_UMAC_LOOPBACK		BIT(17)
 
-#define EN751221_DSA_SPORT_BASE			8
-#define EN751221_DSA_NUM_PORTS			5
-
 #define EN7523_GPON_MAX_FRAME_LEN		2000
 #define EN7523_GPON_PSE_BUF_INIT_CHAN_THR	4
 #define EN7523_GPON_PSE_BUF_INIT_TOTAL_THR	0xe0
@@ -1044,17 +1041,6 @@ enum airoha_dev_flags {
 #define AIROHA_XPON_OAM_RX_F_MIC_VALID		BIT(1)
 #define AIROHA_XPON_OAM_RX_F_CRC_ERROR		BIT(2)
 
-/* Internal Ethernet/PPE mode & VLAN offload descriptors driven by net/xpon */
-enum xpon_mode {
-	XPON_MODE_NONE = XPON_TECH_UNSPEC,
-	XPON_MODE_GPON = XPON_TECH_GPON,
-	XPON_MODE_EPON = XPON_TECH_EPON,
-	XPON_MODE_XGPON = XPON_TECH_XGPON,
-	XPON_MODE_XGSPON = XPON_TECH_XGSPON,
-	XPON_MODE_XEPON = XPON_TECH_XEPON,
-	XPON_MODE_NGPON2 = XPON_TECH_NGPON2,
-};
-
 enum {
 	XPON_VLAN_SINGLE_TAG = 0,
 	XPON_VLAN_DOUBLE_TAG = 1,
@@ -1129,7 +1115,7 @@ struct airoha_xpon_link_ops {
  * conventional netdev representation.
  */
 struct airoha_xpon_link_state {
-	enum xpon_mode mode;
+	enum xpon_tech mode;
 	bool valid;
 	bool link;
 	u32 speed;
@@ -1257,15 +1243,15 @@ struct airoha_xpon_tx_info {
 	bool tag;
 };
 
-static inline bool airoha_xpon_mode_is_itu(enum xpon_mode mode)
+static inline bool airoha_xpon_mode_is_itu(enum xpon_tech mode)
 {
-	return mode == XPON_MODE_GPON || mode == XPON_MODE_XGPON ||
-	       mode == XPON_MODE_XGSPON || mode == XPON_MODE_NGPON2;
+	return mode == XPON_TECH_GPON || mode == XPON_TECH_XGPON ||
+	       mode == XPON_TECH_XGSPON || mode == XPON_TECH_NGPON2;
 }
 
-static inline bool airoha_xpon_mode_is_ieee(enum xpon_mode mode)
+static inline bool airoha_xpon_mode_is_ieee(enum xpon_tech mode)
 {
-	return mode == XPON_MODE_EPON || mode == XPON_MODE_XEPON;
+	return mode == XPON_TECH_EPON || mode == XPON_TECH_XEPON;
 }
 
 enum airoha_gdm_mode {
@@ -1311,12 +1297,12 @@ struct airoha_gdm_dev {
 	/* Serializes xPON registration, netdev notifications and control-plane IO. */
 	struct mutex xpon_lock;
 	struct xpon_netdev_link *xpon_netlink;
-	void (*xpon_mac_irq)(void *priv);
+	irq_handler_t xpon_mac_irq;
 	void *xpon_mac_irq_priv;
-	enum xpon_mode xpon_mac_irq_mode;
+	enum xpon_tech xpon_mac_irq_mode;
 	const struct airoha_xpon_link_ops *xpon_ops;
 	void *xpon_priv;
-	enum xpon_mode xpon_mode;
+	enum xpon_tech xpon_mode;
 	/* EN7580/AN758x QDMA TXQ close registers are write-only.  One u32
 	 * holds the queue-close bits for four channels (8 queues each).
 	 */
@@ -1675,7 +1661,7 @@ static inline bool airoha_is_econet(struct airoha_eth *eth)
 	return airoha_is(eth, 751221, 751627, 7528, 7580);
 }
 
-static inline bool airoha_has_legacy_qdma(struct airoha_eth *eth)
+static inline bool airoha_shared_irq(struct airoha_eth *eth)
 {
 	return airoha_is(eth, 751221, 751627, 7528);
 }
@@ -1724,7 +1710,7 @@ extern const struct airoha_eth_soc_data airoha_an7583_soc_data;
 
 struct net_device *airoha_eth_get_xpon_netdev(void);
 int airoha_eth_register_xpon(struct net_device *netdev,
-			     enum xpon_mode mode,
+			     enum xpon_tech mode,
 			     const struct airoha_xpon_link_ops *ops,
 			     void *priv);
 void airoha_eth_unregister_xpon(struct net_device *netdev,
@@ -1772,13 +1758,13 @@ void airoha_eth_unregister_xdsl(struct net_device *netdev,
 void airoha_eth_xdsl_update_link(struct net_device *netdev,
 				 const struct airoha_xdsl_link_state *state);
 int airoha_eth_set_xpon_mode(struct net_device *netdev,
-			     enum xpon_mode mode);
+			     enum xpon_tech mode);
 int airoha_eth_set_xpon_datapath(struct net_device *netdev,
-				 enum xpon_mode mode, bool enable);
+				 enum xpon_tech mode, bool enable);
 int airoha_eth_set_xpon_tcont_channel(struct net_device *netdev,
 				      unsigned int channel, bool enable);
 int airoha_eth_register_xpon_mac_irq(struct net_device *netdev,
-				     void (*fn)(void *priv), void *priv);
+				     irq_handler_t fn, void *priv);
 /* Internal helpers shared between airoha_eth.c and airoha_eth_xpon.c */
 int airoha_xpon_get_tx_info(struct net_device *netdev, bool vlan_valid,
 			  u16 vlan_id, bool pcp_valid, u8 pcp,
@@ -1796,7 +1782,7 @@ int airoha_eth_xpon_lookup_service(struct airoha_gdm_dev *dev, bool vlan_valid,
 				  u16 vlan_id, bool pcp_valid, u8 pcp,
 				  struct airoha_xpon_tx_info *info);
 int airoha_qdma_mips_set_xpon_irq(struct airoha_qdma *qdma,
-				  enum xpon_mode mode, bool enable);
+				  enum xpon_tech mode, bool enable);
 int airoha_gdm_xpon_start(struct airoha_gdm_dev *dev);
 void airoha_gdm_xpon_stop(struct airoha_gdm_dev *dev);
 int airoha_qdma_set_gpon_dba_report(struct net_device *netdev,
@@ -1924,20 +1910,14 @@ enum etx_fport {
 #define ECONET_QDMA_IRQ_REGS	3
 
 void econet_xpon_irq(struct airoha_eth *eth, u8 qdma_id,
-		     enum xpon_mode mode);
+		     enum xpon_tech mode);
 
 #if IS_ENABLED(CONFIG_AIROHA_XPON)
-bool airoha_xpon_node_match(struct device_node *np);
 int airoha_xpon_add_hw(struct airoha_eth *eth, struct device_node *np,
 		       struct net_device *netdev);
 void airoha_xpon_del_hw(struct airoha_eth *eth);
 void airoha_xpon_shutdown_hw(struct airoha_eth *eth);
 #else
-static inline bool airoha_xpon_node_match(struct device_node *np)
-{
-	return false;
-}
-
 static inline int airoha_xpon_add_hw(struct airoha_eth *eth,
 				     struct device_node *np,
 				     struct net_device *netdev)

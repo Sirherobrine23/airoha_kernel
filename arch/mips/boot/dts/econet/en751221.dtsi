@@ -609,7 +609,7 @@
 				#size-cells = <0>;
 
 				xpon: ethernet-port@0 {
-					compatible = "airoha,eth-pon", "airoha,en751221-xpon";
+					compatible = "airoha,eth-pon";
 					reg = <0>;
 					phy-mode = "internal";
 					status = "disabled";

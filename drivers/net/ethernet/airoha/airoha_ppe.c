@@ -830,7 +830,7 @@ static struct airoha_gdm_dev *airoha_ppe_xpon_port(struct airoha_eth *eth)
 	port = eth->ports[AIROHA_GDM2_IDX - 1];
 	dev = port ? port->devs[0] : NULL;
 	if (!dev || !test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) ||
-	    READ_ONCE(dev->xpon_mode) != XPON_MODE_GPON)
+	    READ_ONCE(dev->xpon_mode) != XPON_TECH_GPON)
 		return NULL;
 
 	return dev;
@@ -2011,7 +2011,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 
 			if (airoha_is(eth, 7523, 7552) &&
 			    test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) &&
-			    dev->xpon_mode == XPON_MODE_GPON) {
+			    dev->xpon_mode == XPON_TECH_GPON) {
 				int ret;
 
 				ret = xpon_flow ? 0 :

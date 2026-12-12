@@ -303,7 +303,7 @@ static void airoha_gdm_phylink_destroy(struct airoha_gdm_dev *gdm)
 /* QDMA resource profiles are independent of the hardware initialization. */
 static unsigned int airoha_qdma_num_channels(struct airoha_eth *eth, int id)
 {
-	if (!airoha_has_legacy_qdma(eth))
+	if (!airoha_shared_irq(eth))
 		return AIROHA_NUM_QOS_CHANNELS;
 
 	if (airoha_is(eth, 751221) && !id)
@@ -314,7 +314,7 @@ static unsigned int airoha_qdma_num_channels(struct airoha_eth *eth, int id)
 
 static int airoha_qdma_rx_ndesc(struct airoha_qdma *qdma, int ring)
 {
-	if (!airoha_has_legacy_qdma(qdma->eth))
+	if (!airoha_shared_irq(qdma->eth))
 		return RX_DSCP_NUM(ring);
 
 	/* Keep the vendor QDMA_LAN and QDMA_WAN descriptor profiles. */
@@ -347,7 +347,7 @@ static int airoha_qdma_rx_ndesc(struct airoha_qdma *qdma, int ring)
 
 static int airoha_qdma_tx_ndesc(struct airoha_qdma *qdma, int ring)
 {
-	if (!airoha_has_legacy_qdma(qdma->eth))
+	if (!airoha_shared_irq(qdma->eth))
 		return TX_DSCP_NUM(ring);
 
 	if (airoha_is(qdma->eth, 751221) && qdma->id && !ring)
@@ -368,7 +368,7 @@ static int airoha_qdma_irq_queue_len(struct airoha_qdma *qdma, int ring)
 	case 0x7528:
 		return 1024;
 	default:
-		if (!airoha_has_legacy_qdma(qdma->eth))
+		if (!airoha_shared_irq(qdma->eth))
 			return IRQ_QUEUE_LEN(ring);
 		return 256;
 	}
@@ -376,7 +376,7 @@ static int airoha_qdma_irq_queue_len(struct airoha_qdma *qdma, int ring)
 
 static int airoha_qdma_irq_threshold(struct airoha_qdma *qdma)
 {
-	if (airoha_has_legacy_qdma(qdma->eth) &&
+	if (airoha_shared_irq(qdma->eth) &&
 	    airoha_is(qdma->eth, 751221, 751627, 7528))
 		return 16;
 
@@ -385,7 +385,7 @@ static int airoha_qdma_irq_threshold(struct airoha_qdma *qdma)
 
 static int airoha_qdma_fwd_ndesc(struct airoha_qdma *qdma)
 {
-	if (!airoha_has_legacy_qdma(qdma->eth))
+	if (!airoha_shared_irq(qdma->eth))
 		return HW_DSCP_NUM;
 
 	/* PPE traffic consumes the same LMGR resource pool on EN751221. */
@@ -397,7 +397,7 @@ static int airoha_qdma_fwd_ndesc(struct airoha_qdma *qdma)
 
 static int airoha_qdma_fwd_threshold(struct airoha_qdma *qdma)
 {
-	if (!airoha_has_legacy_qdma(qdma->eth))
+	if (!airoha_shared_irq(qdma->eth))
 		return 128;
 
 	if (airoha_is(qdma->eth, 751221))
@@ -408,7 +408,7 @@ static int airoha_qdma_fwd_threshold(struct airoha_qdma *qdma)
 
 static unsigned int airoha_qdma_fwd_buf_size(struct airoha_qdma *qdma)
 {
-	if (!airoha_has_legacy_qdma(qdma->eth) && qdma->id)
+	if (!airoha_shared_irq(qdma->eth) && qdma->id)
 		return AIROHA_MAX_PACKET_SIZE / 2;
 
 	return AIROHA_MAX_PACKET_SIZE;
@@ -485,7 +485,7 @@ static int airoha_qdma_alloc_fwd_buf(struct airoha_qdma *qdma,
 	int profile_ndesc = airoha_qdma_fwd_ndesc(qdma);
 	u64 count;
 
-	max_desc = airoha_has_legacy_qdma(qdma->eth) ?
+	max_desc = airoha_shared_irq(qdma->eth) ?
 			   FIELD_MAX(EN751221_LMGR_DESC_NUM_MASK) :
 			   FIELD_MAX(HW_FWD_DESC_NUM_MASK);
 
@@ -554,14 +554,14 @@ static inline u32 airoha_desc_read(struct airoha_eth *eth,
 {
 	__le32 raw = READ_ONCE(*field);
 
-	return airoha_has_legacy_qdma(eth) ? (__force u32)raw :
+	return airoha_shared_irq(eth) ? (__force u32)raw :
 					     le32_to_cpu(raw);
 }
 
 static inline void airoha_desc_write(struct airoha_eth *eth,
 				     __le32 *field, u32 val)
 {
-	WRITE_ONCE(*field, airoha_has_legacy_qdma(eth) ? (__force __le32)val :
+	WRITE_ONCE(*field, airoha_shared_irq(eth) ? (__force __le32)val :
 							 cpu_to_le32(val));
 }
 
@@ -903,7 +903,7 @@ static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 	    test_bit(AIROHA_DEV_F_XPON_MANAGED, &port->flags)) {
 		xpon_managed = true;
 		if (port->port->id == AIROHA_GDM2_IDX &&
-		    READ_ONCE(port->xpon_mode) == XPON_MODE_GPON) {
+		    READ_ONCE(port->xpon_mode) == XPON_TECH_GPON) {
 			/* PPE VLAN validation needs the physical ingress
 			 * device before any xPON rewrite/delivery.
 			 */
@@ -1111,7 +1111,7 @@ static void econet_qdma_set_irqmask(struct airoha_qdma *qdma, int bank, int reg,
 }
 
 static int econet_qdma_set_xpon_irq_mips(struct airoha_qdma *qdma,
-					 enum xpon_mode mode, bool enable)
+					 enum xpon_tech mode, bool enable)
 {
 	u32 mask;
 
@@ -1120,10 +1120,10 @@ static int econet_qdma_set_xpon_irq_mips(struct airoha_qdma *qdma,
 		return -EINVAL;
 
 	switch (mode) {
-	case XPON_MODE_GPON:
+	case XPON_TECH_GPON:
 		mask = EN751221_INT_GPON;
 		break;
-	case XPON_MODE_EPON:
+	case XPON_TECH_EPON:
 		mask = EN751221_INT_EPON;
 		break;
 	default:
@@ -1190,9 +1190,9 @@ static irqreturn_t econet_irq_handler(int irq_num, void *dev_instance)
 				}
 
 				if (regval & EN751221_INT_GPON)
-					xpon_pending |= XPON_MODE_GPON;
+					xpon_pending |= XPON_TECH_GPON;
 				if (regval & EN751221_INT_EPON)
-					xpon_pending |= XPON_MODE_EPON;
+					xpon_pending |= XPON_TECH_EPON;
 
 				other = regval & ~(EN751221_INT_RX_DONE_MASK |
 						   EN751221_INT_TX_DONE_MASK |
@@ -1238,10 +1238,10 @@ static irqreturn_t econet_irq_handler(int irq_num, void *dev_instance)
 	 * QDMA aggregator and after dropping irq->irq_lock; the MAC ISR
 	 * performs its own W1C and FIFO drain operations.
 	 */
-	if (xpon_pending & XPON_MODE_GPON)
-		econet_xpon_irq(qdma->eth, qdma->id, XPON_MODE_GPON);
-	if (xpon_pending & XPON_MODE_EPON)
-		econet_xpon_irq(qdma->eth, qdma->id, XPON_MODE_EPON);
+	if (xpon_pending & XPON_TECH_GPON)
+		econet_xpon_irq(qdma->eth, qdma->id, XPON_TECH_GPON);
+	if (xpon_pending & XPON_TECH_EPON)
+		econet_xpon_irq(qdma->eth, qdma->id, XPON_TECH_EPON);
 
 	return handled ? IRQ_HANDLED : IRQ_NONE;
 }
@@ -1250,7 +1250,7 @@ static int airoha_qdma_tx_enqueue(struct airoha_qdma *qdma, struct sk_buff *skb,
 				  u32 msg0, u32 msg1, int qid)
 {
 	struct airoha_eth *eth = qdma->eth;
-	bool legacy = airoha_has_legacy_qdma(eth);
+	bool shared_irq = airoha_shared_irq(eth);
 	struct airoha_queue *q = &qdma->q_tx[qid];
 	unsigned int nr_frags = 1 + skb_shinfo(skb)->nr_frags, i;
 	struct airoha_queue_entry *e, *next;
@@ -1262,7 +1262,7 @@ static int airoha_qdma_tx_enqueue(struct airoha_qdma *qdma, struct sk_buff *skb,
 		return -ENODEV;
 	if (!skb_headlen(skb) || skb_has_frag_list(skb))
 		return -EINVAL;
-	if (legacy && nr_frags > 1 &&
+	if (shared_irq && nr_frags > 1 &&
 	    airoha_tso_version(eth) != AIROHA_TSO_V1)
 		return -EOPNOTSUPP;
 
@@ -1280,7 +1280,7 @@ static int airoha_qdma_tx_enqueue(struct airoha_qdma *qdma, struct sk_buff *skb,
 		if (q->queued + nr_frags >= q->ndesc) {
 			netif_tx_stop_queue(txq);
 			q->txq_stopped = true;
-			if (legacy)
+			if (shared_irq)
 				q->stopped_dev = skb->dev;
 			return -EBUSY;
 		}
@@ -1313,7 +1313,7 @@ static int airoha_qdma_tx_enqueue(struct airoha_qdma *qdma, struct sk_buff *skb,
 				  FIELD_PREP(QDMA_DESC_NEXT_ID_MASK, index));
 		airoha_desc_write(eth, &desc->msg0, msg0);
 		airoha_desc_write(eth, &desc->msg1, msg1);
-		if (!legacy && !airoha_is(eth, 7523, 7580))
+		if (!shared_irq && !airoha_is(eth, 7523, 7580))
 			airoha_desc_write(eth, &desc->msg2, 0xffff);
 		e->skb = i + 1 == nr_frags ? skb : NULL;
 	}
@@ -1330,14 +1330,14 @@ static int airoha_qdma_tx_enqueue(struct airoha_qdma *qdma, struct sk_buff *skb,
 		if (q->ndesc - q->queued < q->free_thr) {
 			netif_tx_stop_queue(txq);
 			q->txq_stopped = true;
-			if (legacy)
+			if (shared_irq)
 				q->stopped_dev = skb->dev;
 		}
 	}
 
 	/* Publish every descriptor before handing ownership to hardware. */
 	dma_wmb();
-	if (legacy) {
+	if (shared_irq) {
 		airoha_qdma_wr(qdma, REG_EN751221_TX_CPU_IDX(qid), index);
 	} else if (!txq || netif_xmit_stopped(txq) || !netdev_xmit_more() ||
 		   airoha_tso_is_v2(eth)) {
@@ -1352,7 +1352,7 @@ unmap:
 	list_for_each_entry(e, &tx_list, list) {
 		airoha_unmap_xmit_buf(eth, e);
 		e->skb = NULL;
-		if (!legacy) {
+		if (!shared_irq) {
 			struct airoha_qdma_desc *desc = &q->desc[e - q->entry];
 
 			WRITE_ONCE(desc->ctrl, 0);
@@ -1886,7 +1886,7 @@ int airoha_whnat_qdma_xmit(struct airoha_qdma *qdma, struct sk_buff *skb)
 	if (qdma->id || !READ_ONCE(qdma->users))
 		return -EOPNOTSUPP;
 
-	if (airoha_has_legacy_qdma(qdma->eth)) {
+	if (airoha_shared_irq(qdma->eth)) {
 		msg0 = FIELD_PREP(EN751221_QDMA_ETH_TXMSG_CHAN_MASK, 7) |
 		       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK, 0);
 		msg1 = FIELD_PREP(EN751221_QDMA_ETH_TXMSG_FPORT_MASK,
@@ -1913,9 +1913,9 @@ int airoha_whnat_qdma_xmit(struct airoha_qdma *qdma, struct sk_buff *skb)
 }
 
 int airoha_qdma_mips_set_xpon_irq(struct airoha_qdma *qdma,
-					 enum xpon_mode mode, bool enable)
+					 enum xpon_tech mode, bool enable)
 {
-	if (!airoha_has_legacy_qdma(qdma->eth))
+	if (!airoha_shared_irq(qdma->eth))
 		return -ENODEV;
 
 	return econet_qdma_set_xpon_irq_mips(qdma, mode, enable);
@@ -2649,21 +2649,21 @@ static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
 	struct airoha_queue *q = container_of(napi, struct airoha_queue, napi);
 	struct airoha_whnat_batch batch, *pending = NULL;
 	struct airoha_qdma *qdma = q->qdma;
-	bool legacy = airoha_has_legacy_qdma(qdma->eth);
+	bool shared_irq = airoha_shared_irq(qdma->eth);
 	int cur, done = 0;
 
-	if (legacy && !qdma->id && airoha_whnat_active()) {
+	if (shared_irq && !qdma->id && airoha_whnat_active()) {
 		pending = &batch;
 		airoha_whnat_batch_init(pending);
 	}
 
 	do {
-		cur = legacy ? econet_qdma_rx_process(q, budget - done, pending) :
+		cur = shared_irq ? econet_qdma_rx_process(q, budget - done, pending) :
 			       airoha_qdma_rx_process(q, budget - done);
 		done += cur;
 	} while (cur && done < budget);
 
-	if (legacy) {
+	if (shared_irq) {
 		econet_fill_rx_queue(q, q->legacy.next_i);
 
 		if (pending)
@@ -2682,7 +2682,7 @@ static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
 	if (done < budget && napi_complete_done(napi, done)) {
 		int qid = q - &qdma->q_rx[0];
 
-		if (legacy) {
+		if (shared_irq) {
 			int bank = econet_rx_ring_irq_bank(qdma, qid);
 
 			if (qid < 2)
@@ -2715,14 +2715,14 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
 				     struct airoha_qdma *qdma, int ndesc)
 {
 	struct airoha_eth *eth = qdma->eth;
-	bool legacy = airoha_has_legacy_qdma(eth);
+	bool shared_irq = airoha_shared_irq(eth);
 	int qid = q - &qdma->q_rx[0], thr, order = 0;
 	dma_addr_t dma_addr;
 	bool lro_q = false;
 	int err;
 
 	q->qdma = qdma;
-	if (!legacy) {
+	if (!shared_irq) {
 		lro_q = airoha_qdma_is_lro_queue(q);
 		if (lro_q)
 			order = airoha_is(eth, 7523, 7552) ?
@@ -2734,11 +2734,11 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
 	if (err)
 		return err;
 
-	err = airoha_qdma_create_page_pool(q, order, legacy ? ndesc : 256);
+	err = airoha_qdma_create_page_pool(q, order, shared_irq ? ndesc : 256);
 	if (err)
 		return err;
 
-	if (legacy)
+	if (shared_irq)
 		q->buf_size = AIROHA_MAX_PACKET_SIZE;
 	else if (lro_q && airoha_is(eth, 7523))
 		q->buf_size = SKB_HEAD_ALIGN(EN7523_AIROHA_RXQ_LRO_MAX_AGG_SIZE);
@@ -2751,7 +2751,7 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
 	q->ndesc = ndesc;
 	netif_napi_add(eth->napi_dev, &q->napi, airoha_qdma_rx_napi_poll);
 
-	if (legacy) {
+	if (shared_irq) {
 		int i;
 
 		if (airoha_is(eth, 751221))
@@ -2825,7 +2825,7 @@ static void airoha_qdma_cleanup_rx_queue(struct airoha_queue *q)
 	if (!q->page_pool)
 		return;
 
-	if (airoha_has_legacy_qdma(eth)) {
+	if (airoha_shared_irq(eth)) {
 		int i;
 
 		for (i = 0; i < q->ndesc; i++) {
@@ -2962,17 +2962,17 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 	struct sk_buff *skb;
 	u16 bql_qid = 0;
 	u32 status, head;
-	bool legacy;
+	bool shared_irq;
 
 	irq_q = container_of(napi, struct airoha_tx_irq_queue, napi);
 	qdma = irq_q->qdma;
 	id = irq_q - &qdma->q_tx_irq[0];
 	eth = qdma->eth;
-	legacy = airoha_has_legacy_qdma(eth);
+	shared_irq = airoha_shared_irq(eth);
 	__skb_queue_head_init(&free_list);
 
-	status = airoha_qdma_rr(qdma, legacy ? REG_EN751221_IRQ_STATUS :
-					       REG_IRQ_STATUS(id));
+	status = airoha_qdma_rr(qdma, shared_irq ? REG_EN751221_IRQ_STATUS :
+						   REG_IRQ_STATUS(id));
 	head = FIELD_GET(IRQ_HEAD_IDX_MASK, status);
 	head = head % irq_q->size;
 	irq_queued = FIELD_GET(IRQ_ENTRY_LEN_MASK, status);
@@ -3008,7 +3008,7 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 		 */
 		dma_rmb();
 
-		qid = legacy ? FIELD_GET(EN751221_QDMA_IRQ_RING_IDX_MASK, val) :
+		qid = shared_irq ? FIELD_GET(EN751221_QDMA_IRQ_RING_IDX_MASK, val) :
 			       FIELD_GET(IRQ_RING_IDX_MASK, val);
 		if (qid >= eth->soc->tx_ring)
 			goto consume;
@@ -3017,7 +3017,7 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 		if (!q->ndesc)
 			goto consume;
 
-		index = legacy ? FIELD_GET(EN751221_QDMA_IRQ_DESC_IDX_MASK, val) :
+		index = shared_irq ? FIELD_GET(EN751221_QDMA_IRQ_DESC_IDX_MASK, val) :
 				 FIELD_GET(IRQ_DESC_IDX_MASK, val);
 		if (index >= q->ndesc)
 			goto consume;
@@ -3054,7 +3054,7 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 		 * retained. Submission rewrites ctrl, addr and next before
 		 * publishing it.
 		 */
-		if (!legacy) {
+		if (!shared_irq) {
 			if (!airoha_is(eth, 7523)) {
 				WRITE_ONCE(desc->ctrl, 0);
 				WRITE_ONCE(desc->addr, 0);
@@ -3072,7 +3072,7 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 
 		if (unlikely(q->txq_stopped) &&
 		    q->ndesc - q->queued >= q->free_thr) {
-			if (legacy) {
+			if (shared_irq) {
 				wake_dev = q->stopped_dev;
 				q->stopped_dev = NULL;
 				q->txq_stopped = false;
@@ -3130,7 +3130,7 @@ consume:
 		/* Publish empty markers before returning entries to hardware. */
 		dma_wmb();
 
-		if (legacy) {
+		if (shared_irq) {
 			for (i = 0; i < len; i++) {
 				airoha_qdma_rr(qdma, REG_EN751221_IRQ_CLEAR_LEN);
 				airoha_qdma_wr(qdma, REG_EN751221_IRQ_CLEAR_LEN,
@@ -3149,7 +3149,7 @@ consume:
 	}
 
 	if (done < budget && napi_complete_done(napi, done)) {
-		if (legacy)
+		if (shared_irq)
 			/* EN751221 shares one completion list across TX0/TX1. */
 			econet_qdma_set_irqmask(qdma, 0, 0,
 						EN751221_INT_TX_DONE_MASK,
@@ -3167,7 +3167,7 @@ static int airoha_qdma_init_tx_queue(struct airoha_queue *q,
 				     struct airoha_qdma *qdma, int size)
 {
 	struct airoha_eth *eth = qdma->eth;
-	bool legacy = airoha_has_legacy_qdma(eth);
+	bool shared_irq = airoha_shared_irq(eth);
 	int i, qid = q - &qdma->q_tx[0];
 	dma_addr_t dma_addr;
 	int err;
@@ -3176,7 +3176,7 @@ static int airoha_qdma_init_tx_queue(struct airoha_queue *q,
 	q->qdma = qdma;
 	q->txq_stopped = false;
 	q->stopped_dev = NULL;
-	if (legacy)
+	if (shared_irq)
 		q->free_thr = airoha_tso_version(eth) == AIROHA_TSO_V1 ?
 			      MAX_SKB_FRAGS + 2 : 2;
 	else
@@ -3189,13 +3189,13 @@ static int airoha_qdma_init_tx_queue(struct airoha_queue *q,
 
 	for (i = 0; i < size; i++) {
 		list_add_tail(&q->entry[i].list, &q->tx_list);
-		if (!legacy)
+		if (!shared_irq)
 			WRITE_ONCE(q->desc[i].ctrl,
 				   cpu_to_le32(QDMA_DESC_DONE_MASK));
 	}
 	q->ndesc = size;
 
-	if (legacy) {
+	if (shared_irq) {
 		airoha_qdma_wr(qdma, REG_EN751221_TX_RING_BASE(qid),
 			       lower_32_bits(dma_addr));
 		/* On TX, hardware advances hwi until it is equal to cpui. */
@@ -3220,7 +3220,7 @@ static int airoha_qdma_init_tx_queue(struct airoha_queue *q,
 static int airoha_qdma_tx_irq_init(struct airoha_tx_irq_queue *irq_q,
 				   struct airoha_qdma *qdma, int size)
 {
-	bool legacy = airoha_has_legacy_qdma(qdma->eth);
+	bool shared_irq = airoha_shared_irq(qdma->eth);
 	int id = irq_q - &qdma->q_tx_irq[0];
 	dma_addr_t dma_addr;
 	int err;
@@ -3230,7 +3230,7 @@ static int airoha_qdma_tx_irq_init(struct airoha_tx_irq_queue *irq_q,
 	if (err)
 		return err;
 
-	if (legacy) {
+	if (shared_irq) {
 		airoha_qdma_wr(qdma, REG_EN751221_TX_IRQ_BASE,
 			       lower_32_bits(dma_addr));
 		airoha_qdma_rmw(qdma, REG_EN751221_TX_IRQ_CFG,
@@ -3256,11 +3256,11 @@ static int airoha_qdma_tx_irq_init(struct airoha_tx_irq_queue *irq_q,
 void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
 {
 	struct airoha_eth *eth = qdma->eth;
-	bool legacy = airoha_has_legacy_qdma(eth);
+	bool shared_irq = airoha_shared_irq(eth);
 	u32 status;
 	int i;
 
-	if (!legacy) {
+	if (!shared_irq) {
 		airoha_qdma_clear(qdma, REG_QDMA_GLOBAL_CFG,
 				  GLOBAL_CFG_TX_DMA_EN_MASK);
 		if (read_poll_timeout(airoha_qdma_rr, status,
@@ -3292,7 +3292,7 @@ void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
 			airoha_unmap_xmit_buf(eth, e);
 			list_add_tail(&e->list, &q->tx_list);
 
-			if (!legacy) {
+			if (!shared_irq) {
 				WRITE_ONCE(desc->ctrl, 0);
 				WRITE_ONCE(desc->addr, 0);
 				WRITE_ONCE(desc->data, 0);
@@ -3302,7 +3302,7 @@ void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
 			}
 
 			if (skb) {
-				if (!legacy && skb->dev) {
+				if (!shared_irq && skb->dev) {
 					struct netdev_queue *txq;
 
 					txq = skb_get_tx_queue(skb->dev, skb);
@@ -3318,7 +3318,7 @@ void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
 		q->txq_stopped = false;
 		q->stopped_dev = NULL;
 
-		if (!legacy) {
+		if (!shared_irq) {
 			if (!list_empty(&q->tx_list)) {
 				struct airoha_queue_entry *e;
 
@@ -3604,7 +3604,7 @@ static int airoha_qdma_prepare(struct airoha_eth *eth,
 
 	airoha_qdma_setup(qdma, eth, qdma->regs, id,
 			  airoha_qdma_num_channels(eth, id));
-	if (airoha_has_legacy_qdma(eth)) {
+	if (airoha_shared_irq(eth)) {
 		mutex_init(&qdma->legacy_lock);
 		/* Keep DMA stopped until the rings have been initialized. */
 		airoha_qdma_wr(qdma, REG_QDMA_GLOBAL_CFG, 0);
@@ -3619,10 +3619,10 @@ static int airoha_qdma_init_irqs(struct platform_device *pdev,
 				 struct airoha_qdma *qdma)
 {
 	struct airoha_eth *eth = qdma->eth;
-	bool legacy = airoha_has_legacy_qdma(eth);
+	bool shared_irq = airoha_shared_irq(eth);
 	int i, id = qdma - &eth->qdma[0];
 
-	if (legacy && eth->soc->irq_banks > ECONET_MAX_QDMA_IRQS)
+	if (shared_irq && eth->soc->irq_banks > ECONET_MAX_QDMA_IRQS)
 		return -EINVAL;
 
 	qdma->irq_banks = devm_kcalloc(eth->dev, eth->soc->irq_banks,
@@ -3632,7 +3632,7 @@ static int airoha_qdma_init_irqs(struct platform_device *pdev,
 
 	for (i = 0; i < eth->soc->irq_banks; i++) {
 		struct airoha_irq_bank *irq_bank = &qdma->irq_banks[i];
-		int err, j, irq_index = legacy ? id * eth->soc->irq_banks + i :
+		int err, j, irq_index = shared_irq ? id * eth->soc->irq_banks + i :
 						 4 * id + i;
 		char irq_name[16];
 		const char *name;
@@ -3650,7 +3650,7 @@ static int airoha_qdma_init_irqs(struct platform_device *pdev,
 					     "failed to get QDMA%u IRQ bank %d (%s)\n",
 					     qdma->id, i, irq_name);
 
-		if (legacy) {
+		if (shared_irq) {
 			for (j = 0; j < ECONET_QDMA_IRQ_REGS; j++) {
 				irq_bank->status_reg[j] =
 					econet_irq_status_reg(qdma, i, j);
@@ -3671,8 +3671,8 @@ static int airoha_qdma_init_irqs(struct platform_device *pdev,
 			return -ENOMEM;
 
 		err = devm_request_irq(eth->dev, irq_bank->irq,
-				       legacy ? econet_irq_handler :
-						airoha_irq_handler,
+				       shared_irq ? econet_irq_handler :
+						    airoha_irq_handler,
 				       IRQF_SHARED, name, irq_bank);
 		if (err)
 			return err;
@@ -3683,14 +3683,14 @@ static int airoha_qdma_init_irqs(struct platform_device *pdev,
 
 static int airoha_qdma_init_rx(struct airoha_qdma *qdma)
 {
-	bool legacy = airoha_has_legacy_qdma(qdma->eth);
+	bool shared_irq = airoha_shared_irq(qdma->eth);
 	int i, err;
 
 	for (i = 0; i < qdma->eth->soc->rx_ring; i++) {
 		struct airoha_queue *q = &qdma->q_rx[i];
 		int ndesc = airoha_qdma_rx_ndesc(qdma, i);
 
-		if (!legacy && !(RX_DONE_INT_MASK & BIT(i)))
+		if (!shared_irq && !(RX_DONE_INT_MASK & BIT(i)))
 			continue;
 
 		err = airoha_qdma_init_rx_queue(q, qdma, ndesc);
@@ -3728,7 +3728,7 @@ static int airoha_qdma_init_tx(struct airoha_qdma *qdma)
 
 static int airoha_qdma_init_hfwd(struct airoha_qdma *qdma)
 {
-	bool legacy = airoha_has_legacy_qdma(qdma->eth);
+	bool shared_irq = airoha_shared_irq(qdma->eth);
 	struct device *dev = qdma->eth->dev;
 	u32 hwf_data_addr, lmgr_reg, status;
 	int ret, size, num_desc;
@@ -3753,20 +3753,20 @@ static int airoha_qdma_init_hfwd(struct airoha_qdma *qdma)
 	}
 	qdma->num_fwd_descs = num_desc;
 
-	airoha_qdma_wr(qdma, legacy ? REG_EN751221_FWD_BUF_BASE :
+	airoha_qdma_wr(qdma, shared_irq ? REG_EN751221_FWD_BUF_BASE :
 				      REG_FWD_BUF_BASE, hwf_data_addr);
 
-	size = num_desc * (legacy ? sizeof(struct econet_qdma_fwd_desc) :
+	size = num_desc * (shared_irq ? sizeof(struct econet_qdma_fwd_desc) :
 				    sizeof(struct airoha_qdma_fwd_desc));
 	if (!dmam_alloc_coherent(dev, size, &dma_addr, GFP_KERNEL))
 		return -ENOMEM;
 
-	airoha_qdma_wr(qdma, legacy ? REG_EN751221_FWD_DSCP_BASE :
+	airoha_qdma_wr(qdma, shared_irq ? REG_EN751221_FWD_DSCP_BASE :
 				      REG_FWD_DSCP_BASE, lower_32_bits(dma_addr));
 	dev_info(dev, "QDMA%d HWFWD: payload=%u bytes descriptors=%d\n",
 		 qdma->id, qdma->fwd_buf_size, num_desc);
 
-	if (legacy) {
+	if (shared_irq) {
 		/* Payload size and low threshold share HW_FWD_DSCP_CFG. */
 		airoha_qdma_rmw(qdma, REG_EN751221_HW_FWD_DSCP_CFG,
 				HW_FWD_DSCP_PAYLOAD_SIZE_MASK |
@@ -3819,7 +3819,7 @@ static int airoha_qdma_init_hfwd(struct airoha_qdma *qdma)
 
 static int airoha_qdma_hw_init(struct airoha_qdma *qdma)
 {
-	if (airoha_has_legacy_qdma(qdma->eth))
+	if (airoha_shared_irq(qdma->eth))
 		return econet_qdma_hw_init(qdma);
 
 	return airoha_qdma_modern_hw_init(qdma);
@@ -3866,10 +3866,10 @@ int airoha_qdma_init(struct platform_device *pdev,
 void airoha_qdma_cleanup(struct airoha_qdma *qdma)
 {
 	struct airoha_eth *eth = qdma->eth;
-	bool legacy = airoha_has_legacy_qdma(eth);
+	bool shared_irq = airoha_shared_irq(eth);
 	int i;
 
-	if (legacy) {
+	if (shared_irq) {
 		u32 qcfg;
 
 		mutex_lock(&qdma->legacy_lock);
@@ -3947,7 +3947,7 @@ void airoha_qdma_cleanup(struct airoha_qdma *qdma)
 			netif_napi_del(&q->napi);
 	}
 
-	if (legacy) {
+	if (shared_irq) {
 		airoha_qdma_tx_cleanup(qdma);
 		mutex_unlock(&qdma->legacy_lock);
 	}
@@ -3986,7 +3986,7 @@ void airoha_qdma_stop_napi(struct airoha_qdma *qdma)
 
 void airoha_qdma_start(struct airoha_qdma *qdma)
 {
-	if (airoha_has_legacy_qdma(qdma->eth)) {
+	if (airoha_shared_irq(qdma->eth)) {
 		u32 qcfg;
 
 		guard(mutex)(&qdma->legacy_lock);
@@ -4006,7 +4006,7 @@ void airoha_qdma_start(struct airoha_qdma *qdma)
 
 void airoha_qdma_stop(struct airoha_qdma *qdma)
 {
-	if (airoha_has_legacy_qdma(qdma->eth)) {
+	if (airoha_shared_irq(qdma->eth)) {
 		u32 qcfg;
 
 		guard(mutex)(&qdma->legacy_lock);
@@ -4173,7 +4173,7 @@ static u32 airoha_mib_read_delta(struct airoha_eth *eth, u32 reg, u32 *previous)
 	return delta;
 }
 
-static void airoha_update_mib_hist(struct airoha_gdm_dev *dev, bool tx, bool legacy)
+static void airoha_update_mib_hist(struct airoha_gdm_dev *dev, bool tx, bool shared_irq)
 {
 	static const struct {
 		u16 runt, long_pkt, low, high;
@@ -4201,7 +4201,7 @@ static void airoha_update_mib_hist(struct airoha_gdm_dev *dev, bool tx, bool leg
 	int i;
 
 	/* EcoNet totals are added and cleared by econet_update_hw_stats(). */
-	if (legacy)
+	if (shared_irq)
 		hist[0] += airoha_fe_rr(eth, base + regs[tx].runt);
 	else
 		*runt64 += airoha_mib_read_delta(eth, base + regs[tx].runt, runt);
@@ -4211,7 +4211,7 @@ static void airoha_update_mib_hist(struct airoha_gdm_dev *dev, bool tx, bool leg
 		u32 low = base + regs[tx].low + i * sizeof(u32);
 		u64 data;
 
-		if (legacy) {
+		if (shared_irq) {
 			hist[i] += airoha_fe_rr(eth, low);
 			continue;
 		}
@@ -4221,7 +4221,7 @@ static void airoha_update_mib_hist(struct airoha_gdm_dev *dev, bool tx, bool leg
 			data += *runt64;
 		hist[i] = max(data, hist[i]);
 	}
-	hist[i] += legacy ? airoha_fe_rr(eth, base + regs[tx].long_pkt) :
+	hist[i] += shared_irq ? airoha_fe_rr(eth, base + regs[tx].long_pkt) :
 			    airoha_mib_read_delta(eth, base + regs[tx].long_pkt, long_pkt);
 }
 
@@ -4299,13 +4299,6 @@ airoha_eth_get_gdm_dev(struct airoha_eth *eth, unsigned int id)
 
 	port = eth->ports[id - 1];
 	return port ? port->devs[0] : NULL;
-}
-
-
-static bool econet_en751221_dsa_sport(u32 sport)
-{
-	return sport >= EN751221_DSA_SPORT_BASE &&
-	       sport < EN751221_DSA_SPORT_BASE + EN751221_DSA_NUM_PORTS;
 }
 
 static bool airoha_xpon_receive_data(struct airoha_gdm_dev *dev,
@@ -4481,9 +4474,9 @@ void airoha_eth_xdsl_update_link(struct net_device *netdev,
 EXPORT_SYMBOL_GPL(airoha_eth_xdsl_update_link);
 
 void econet_xpon_irq(struct airoha_eth *eth, u8 qdma_id,
-			      enum xpon_mode mode)
+			      enum xpon_tech mode)
 {
-	void (*mac_irq)(void *priv);
+	irq_handler_t mac_irq;
 	struct airoha_gdm_dev *port;
 	void *priv;
 
@@ -4501,15 +4494,15 @@ void econet_xpon_irq(struct airoha_eth *eth, u8 qdma_id,
 	smp_rmb();
 	priv = READ_ONCE(port->xpon_mac_irq_priv);
 	if (mac_irq)
-		mac_irq(priv);
+		mac_irq(0, priv);
 }
 
 int airoha_eth_register_xpon_mac_irq(struct net_device *netdev,
-				     void (*fn)(void *priv), void *priv)
+				     irq_handler_t fn, void *priv)
 {
 	struct airoha_gdm_dev *dev = airoha_gdm_from_netdev(netdev);
 	struct airoha_qdma *qdma;
-	enum xpon_mode prev_mode, mode;
+	enum xpon_tech prev_mode, mode;
 	int ret = 0;
 
 	if (!dev)
@@ -4520,9 +4513,9 @@ int airoha_eth_register_xpon_mac_irq(struct net_device *netdev,
 	prev_mode = dev->xpon_mac_irq_mode;
 
 	if (!fn) {
-		if (prev_mode != XPON_MODE_NONE && qdma) {
+		if (prev_mode != XPON_TECH_UNSPEC && qdma) {
 			airoha_qdma_mips_set_xpon_irq(qdma, prev_mode, false);
-			dev->xpon_mac_irq_mode = XPON_MODE_NONE;
+			dev->xpon_mac_irq_mode = XPON_TECH_UNSPEC;
 		}
 		WRITE_ONCE(dev->xpon_mac_irq, NULL);
 		WRITE_ONCE(dev->xpon_mac_irq_priv, NULL);
@@ -4530,9 +4523,9 @@ int airoha_eth_register_xpon_mac_irq(struct net_device *netdev,
 	}
 
 	mode = READ_ONCE(dev->xpon_mode);
-	if (prev_mode != XPON_MODE_NONE && prev_mode != mode && qdma) {
+	if (prev_mode != XPON_TECH_UNSPEC && prev_mode != mode && qdma) {
 		airoha_qdma_mips_set_xpon_irq(qdma, prev_mode, false);
-		dev->xpon_mac_irq_mode = XPON_MODE_NONE;
+		dev->xpon_mac_irq_mode = XPON_TECH_UNSPEC;
 	}
 
 	WRITE_ONCE(dev->xpon_mac_irq_priv, priv);
@@ -4540,8 +4533,7 @@ int airoha_eth_register_xpon_mac_irq(struct net_device *netdev,
 	smp_wmb();
 	WRITE_ONCE(dev->xpon_mac_irq, fn);
 
-	if (qdma && airoha_has_legacy_qdma(dev->eth) &&
-	    airoha_is(dev->eth, 751221, 751627, 7528)) {
+	if (qdma && airoha_is(dev->eth, 751221, 751627, 7528)) {
 		ret = airoha_qdma_mips_set_xpon_irq(qdma, mode, true);
 		if (ret) {
 			WRITE_ONCE(dev->xpon_mac_irq, NULL);
@@ -5872,7 +5864,7 @@ static int airoha_dev_open(struct net_device *netdev)
 		 * CDM/GDM special-tag bits used by the vendor datapath.
 		 */
 		scoped_guard(spinlock, &dev->reg_lock) {
-			if (airoha_has_legacy_qdma(eth) &&
+			if (airoha_shared_irq(eth) &&
 			    dev->fport == ETX_FPORT_GDM1) {
 				u32 reg = REG_GDM_FWD_CFG(port->id);
 
@@ -5985,7 +5977,7 @@ static int airoha_dev_stop(struct net_device *netdev)
 						GDM_STAG_EN_MASK);
 			else
 				airoha_fe_wr(dev->eth, REG_GDM_INGRESS_CFG(port->id), 0);
-			if (airoha_has_legacy_qdma(dev->eth) &&
+			if (airoha_shared_irq(dev->eth) &&
 			    dev->fport == ETX_FPORT_GDM1) {
 				airoha_fe_clear(dev->eth, REG_GDM_FWD_CFG(port->id),
 						EN751221_GDM_STAG_EN);
@@ -6245,7 +6237,7 @@ static int airoha_dev_init(struct net_device *netdev)
 			    ETX_FPORT_QDMA1_CPU : ETX_FPORT_QDMA0_CPU;
 		scoped_guard(spinlock, &dev->reg_lock) {
 			u32 addr = REG_GDM_FWD_CFG(port->id);
-			bool legacy = airoha_has_legacy_qdma(dev->eth);
+			bool shared_irq = airoha_shared_irq(dev->eth);
 
 			airoha_set_gdm_port_fwd_cfg(dev->eth, addr, cpu_fport);
 			/*
@@ -6256,9 +6248,9 @@ static int airoha_dev_init(struct net_device *netdev)
 			 * here: some bootloaders leave bit 25 set.
 			 */
 			airoha_fe_rmw(dev->eth, addr,
-				      legacy ? EN751221_GDM_UNTAG_EN :
+				      shared_irq ? EN751221_GDM_UNTAG_EN :
 					       GDM_DROP_OVERSIZE_MASK,
-				      legacy ? 0 : GDM_DROP_OVERSIZE_MASK);
+				      shared_irq ? 0 : GDM_DROP_OVERSIZE_MASK);
 		}
 
 		if (dev->fport == ETX_FPORT_GDM1) {
@@ -6583,7 +6575,7 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
 				     const struct airoha_xpon_tx_info *xpon)
 {
 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
-	bool legacy = airoha_has_legacy_qdma(dev->eth);
+	bool shared_irq = airoha_shared_irq(dev->eth);
 	struct airoha_xpon_tx_info classified;
 	struct airoha_qdma_skb_meta skb_meta;
 	bool xpon_oam = xpon && xpon->oam;
@@ -6604,16 +6596,16 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
 	rcu_read_lock();
 	qdma = rcu_dereference(dev->qdma);
 	if (!xpon && test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags)) {
-		enum xpon_mode xmode = READ_ONCE(dev->xpon_mode);
+		enum xpon_tech xmode = READ_ONCE(dev->xpon_mode);
 
-		if (legacy) {
+		if (shared_irq) {
 			switch (xmode) {
-			case XPON_MODE_GPON:
+			case XPON_TECH_GPON:
 				if (econet_xpon_classify(dev, skb, &classified))
 					goto error;
 				xpon = &classified;
 				break;
-			case XPON_MODE_EPON:
+			case XPON_TECH_EPON:
 				memset(&classified, 0, sizeof(classified));
 				classified.queue = skb_get_queue_mapping(skb) %
 						   ECONET_NUM_QUEUES;
@@ -6645,7 +6637,7 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
 	    !xpon_netdev_llid_registered(dev->xpon_netlink, xpon->tcont))
 		goto error;
 
-	if (legacy) {
+	if (shared_irq) {
 		if (airoha_qdma_tx_prepare_legacy(dev, skb, netdev, xpon,
 						  &msg0, &msg1))
 			goto error;
@@ -6653,7 +6645,7 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
 		/* Make sure short GPON data frames meet ETH_ZLEN.
 		 * skb_put_padto() consumes skb on failure.
 		 */
-		if (xpon && READ_ONCE(dev->xpon_mode) == XPON_MODE_GPON &&
+		if (xpon && READ_ONCE(dev->xpon_mode) == XPON_TECH_GPON &&
 		    !xpon_oam && skb->len < ETH_ZLEN &&
 		    skb_put_padto(skb, ETH_ZLEN)) {
 			skb = NULL;
@@ -6873,13 +6865,13 @@ int airoha_qdma_xmit_xpon_oam(struct net_device *netdev, struct sk_buff *skb,
 		.oam = true,
 	};
 	struct airoha_gdm_dev *dev;
-	bool legacy;
+	bool shared_irq;
 	netdev_tx_t ret;
 	int err;
 
 	dev = airoha_gdm_from_netdev(netdev);
-	legacy = dev && dev->eth && airoha_has_legacy_qdma(dev->eth);
-	if (legacy) {
+	shared_irq = dev && dev->eth && airoha_shared_irq(dev->eth);
+	if (shared_irq) {
 		err = econet_validate_xpon_gdm2(netdev, &dev);
 		if (err)
 			return err;
@@ -7651,7 +7643,7 @@ static int airoha_qdma_set_rx_meter(struct airoha_gdm_dev *dev,
 	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
 	int i;
 
-	if (airoha_has_legacy_qdma(dev->eth))
+	if (airoha_shared_irq(dev->eth))
 		return -EOPNOTSUPP;
 
 	for (i = 0; i < qdma->eth->soc->rx_ring; i++) {
@@ -8289,7 +8281,7 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 	struct airoha_gdm_dev *dev;
 	char* netdev_name;
 	bool econet = airoha_is_econet(eth);
-	bool legacy_qdma = airoha_has_legacy_qdma(eth);
+	bool legacy_qdma = airoha_shared_irq(eth);
 	unsigned int txqs, rxqs;
 	int err;
 	u8 index;
@@ -8451,7 +8443,6 @@ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
 {
 	struct airoha_gdm_port *port;
 	struct device_node *node;
-	enum airoha_gdm_mode kind = AIROHA_GDM_MODE_ETHERNET;
 	bool econet = airoha_is_econet(eth);
 	int err, nbq, p, d = 0;
 	u32 id, max_ports = eth->soc->max_gdm_ports;
@@ -8479,7 +8470,7 @@ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
 	 * EN751221/EN7528 keep the MT7530 special tag in-band, while EN7580
 	 * uses the EcoNet GDM with descriptor-carried switch metadata.
 	 */
-	if (!airoha_has_legacy_qdma(eth)) {
+	if (!airoha_shared_irq(eth)) {
 		err = airoha_metadata_dst_alloc(port);
 		if (err)
 			return err;
@@ -8499,7 +8490,6 @@ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
 				continue;
 			if (of_device_is_compatible(node, "airoha,eth-port") ||
 			    of_device_is_compatible(node, "airoha,eth-pon") ||
-			    airoha_xpon_node_match(node) ||
 			    of_device_is_compatible(node, "airoha,eth-xdsl") ||
 			    airoha_xdsl_node_match(node))
 				enableds++;
@@ -8509,30 +8499,24 @@ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
 			dev_err(eth->dev, "more than one node enabled in gdm2 (enableds %d)\n",
 				enableds);
 			return -EINVAL;
-		} else if (enableds == 0 && of_device_is_available(np) &&
-			   (of_device_is_compatible(np, "airoha,eth-pon") ||
-			    airoha_xpon_node_match(np))) {
-			return airoha_alloc_gdm_device(eth, port, nbq, np,
-						       AIROHA_GDM_MODE_XPON);
-		} else if (enableds == 0 && of_device_is_available(np) &&
-			   (of_device_is_compatible(np, "airoha,eth-xdsl") ||
-			    airoha_xdsl_node_match(np))) {
-			return airoha_alloc_gdm_device(eth, port, nbq, np,
-						       AIROHA_GDM_MODE_XDSL);
-		} else if (enableds == 0 && of_device_is_available(np) &&
-			   of_device_is_compatible(np, "airoha,eth-port")) {
-			return airoha_alloc_gdm_device(eth, port, nbq, np,
-						       AIROHA_GDM_MODE_ETHERNET);
-		} else if (enableds == 0) {
+		} else if (enableds == 0 && of_device_is_available(np)) {
+			if (of_device_is_compatible(np, "airoha,eth-pon"))
+				return airoha_alloc_gdm_device(eth, port, nbq, np,
+							       AIROHA_GDM_MODE_XPON);
+			if (of_device_is_compatible(np, "airoha,eth-xdsl"))
+				return airoha_alloc_gdm_device(eth, port, nbq, np,
+							       AIROHA_GDM_MODE_XDSL);
+			if (of_device_is_compatible(np, "airoha,eth-port"))
+				return airoha_alloc_gdm_device(eth, port, nbq, np,
+							       AIROHA_GDM_MODE_ETHERNET);
+		} else if (enableds == 0)
 			return 0; /* return okay, because not connected in gdm2 */
-		}
 
 		for_each_child_of_node(np, node) {
 			if (!of_device_is_available(node))
 				continue;
 
-			if (of_device_is_compatible(node, "airoha,eth-pon") ||
-			    airoha_xpon_node_match(node))
+			if (of_device_is_compatible(node, "airoha,eth-pon"))
 				return airoha_alloc_gdm_device(eth, port, nbq,
 							       node, AIROHA_GDM_MODE_XPON);
 			else if (of_device_is_compatible(node, "airoha,eth-xdsl") ||
@@ -8571,14 +8555,14 @@ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
 			return err;
 		}
 
-		err = airoha_alloc_gdm_device(eth, port, nbq, node, kind);
+		err = airoha_alloc_gdm_device(eth, port, nbq, node, AIROHA_GDM_MODE_ETHERNET);
 		if (err) {
 			of_node_put(node);
 			return err;
 		}
 	}
 
-	return !d ? airoha_alloc_gdm_device(eth, port, nbq, np, kind) : 0;
+	return !d ? airoha_alloc_gdm_device(eth, port, nbq, np, AIROHA_GDM_MODE_ETHERNET) : 0;
 }
 
 static int airoha_register_gdm_devices(struct airoha_eth *eth)
@@ -8754,7 +8738,7 @@ static void airoha_eth_cleanup(struct airoha_eth *eth)
 		for (i = 0; i < AIROHA_MAX_NUM_QDMA; i++) {
 			if (eth->qdma[i].eth) {
 				airoha_qdma_stop_napi(&eth->qdma[i]);
-				if (!airoha_has_legacy_qdma(eth)) {
+				if (!airoha_shared_irq(eth)) {
 					airoha_whnat_clear_qdma(&eth->qdma[i]);
 					airoha_qdma_tx_cleanup(&eth->qdma[i]);
 				}
@@ -8787,7 +8771,7 @@ static void airoha_eth_cleanup(struct airoha_eth *eth)
 				netdev->dev.of_node = NULL;
 			}
 
-			if (!airoha_has_legacy_qdma(eth))
+			if (!airoha_shared_irq(eth))
 				airoha_metadata_dst_free(port);
 		}
 	}
@@ -8814,33 +8798,35 @@ airoha_en751221_get_dev_from_sport(struct airoha_eth *eth, u32 sport,
 {
 	*dev = 0;
 
-	if (sport == ETX_FPORT_GDM2 || sport == ETX_FPORT_QDMA1_CPU) {
+	switch (sport) {
+	case ETX_FPORT_GDM2:
+	case ETX_FPORT_QDMA1_CPU:
 		*port = AIROHA_GDM2_IDX - 1;
 		return 0;
-	}
-
-	if (sport == ETX_FPORT_GDM1 || sport == ETX_FPORT_QDMA0_CPU ||
-	    econet_en751221_dsa_sport(sport)) {
+	case ETX_FPORT_GDM1:
+	case ETX_FPORT_QDMA0_CPU:
+	case 8 ... 13:
+	case 16 ... 21:
+		*port = AIROHA_GDM1_IDX - 1;
+		return 0;
+	default:
+		/*
+		 * Keep the generation-1 fallback used before the QDMA lifecycle was
+		 * folded into the common core.  Once HW flow offload is armed, GDM
+		 * ingress is redirected through the PPE and search-miss/CPU-return
+		 * descriptors may carry a PPE/otherwise non-GDM SPORT.  Dropping an
+		 * unknown SPORT here therefore drops ordinary control traffic as well
+		 * (ARP/ICMP) and makes enabling HW offload disconnect the interface.
+		 *
+		 * The legacy EcoNet receive path deliberately returned such frames on
+		 * GDM1; preserve that behaviour for EN751221.
+		 */
+		dev_info_ratelimited(eth->dev,
+				     "EN751221 RX unexpected sport %#x, using GDM1\n",
+				     sport);
 		*port = AIROHA_GDM1_IDX - 1;
 		return 0;
 	}
-
-	/*
-	 * Keep the generation-1 fallback used before the QDMA lifecycle was
-	 * folded into the common core.  Once HW flow offload is armed, GDM
-	 * ingress is redirected through the PPE and search-miss/CPU-return
-	 * descriptors may carry a PPE/otherwise non-GDM SPORT.  Dropping an
-	 * unknown SPORT here therefore drops ordinary control traffic as well
-	 * (ARP/ICMP) and makes enabling HW offload disconnect the interface.
-	 *
-	 * The legacy EcoNet receive path deliberately returned such frames on
-	 * GDM1; preserve that behaviour for EN751221.
-	 */
-	dev_info_ratelimited(eth->dev,
-			     "EN751221 RX unexpected sport %#x, using GDM1\n",
-			     sport);
-	*port = AIROHA_GDM1_IDX - 1;
-	return 0;
 }
 
 static int airoha_en7528_get_dev_from_sport(struct airoha_eth *eth, u32 sport,
@@ -9415,7 +9401,8 @@ static int airoha_eth_probe(struct platform_device *pdev)
 	}
 
 	for_each_available_child_of_node(pdev->dev.of_node, np) {
-		if (!of_device_is_compatible(np, "airoha,eth-mac"))
+		if (!(of_device_is_compatible(np, "airoha,eth-mac") ||
+		      of_device_is_compatible(np, "airoha,eth-pon")))
 			continue;
 
 		err = airoha_alloc_gdm_port(eth, np);
@@ -9450,7 +9437,7 @@ static int airoha_eth_probe(struct platform_device *pdev)
 
 	for (i = 0; i < AIROHA_MAX_NUM_QDMA; i++) {
 		airoha_qdma_start_napi(&eth->qdma[i]);
-		if (!airoha_has_legacy_qdma(eth)) {
+		if (!airoha_shared_irq(eth)) {
 			airoha_qdma_set(&eth->qdma[i], REG_QDMA_GLOBAL_CFG,
 					GLOBAL_CFG_TX_DMA_EN_MASK |
 					GLOBAL_CFG_RX_DMA_EN_MASK);

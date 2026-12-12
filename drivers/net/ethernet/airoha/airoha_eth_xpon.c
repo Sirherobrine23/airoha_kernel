@@ -38,13 +38,13 @@ struct airoha_eth_xpon_ops {
 	int (*validate_service)(struct net_device *netdev,
 				struct airoha_gdm_dev **gdm);
 	u16 max_service_gem;
-	int (*set_mode)(struct net_device *netdev, enum xpon_mode mode);
+	int (*set_mode)(struct net_device *netdev, enum xpon_tech mode);
 	int (*set_datapath)(struct net_device *netdev,
-			    enum xpon_mode mode, bool enable);
+			    enum xpon_tech mode, bool enable);
 	int (*set_tcont_channel)(struct net_device *netdev,
 				 unsigned int channel, bool enable);
 	int (*register_link)(struct net_device *netdev,
-			     enum xpon_mode mode,
+			     enum xpon_tech mode,
 			     const struct airoha_xpon_link_ops *ops,
 			     void *priv);
 	void (*unregister_link)(struct net_device *netdev,
@@ -168,28 +168,28 @@ bool airoha_xpon_has_10g_mac(struct airoha_eth *eth)
 	return airoha_is(eth, 7580, 7581, 7583);
 }
 
-static int airoha_xpon_fe_mode(struct airoha_eth *eth, enum xpon_mode mode,
+static int airoha_xpon_fe_mode(struct airoha_eth *eth, enum xpon_tech mode,
 			       enum airoha_xpon_fe_mode *fe_mode)
 {
 	bool mac_10g = airoha_xpon_has_10g_mac(eth);
 
 	switch (mode) {
-	case XPON_MODE_GPON:
+	case XPON_TECH_GPON:
 		*fe_mode = mac_10g ? AIROHA_XPON_FE_ITU_10G :
 				     AIROHA_XPON_FE_ITU_1G;
 		break;
-	case XPON_MODE_EPON:
+	case XPON_TECH_EPON:
 		*fe_mode = mac_10g ? AIROHA_XPON_FE_IEEE_10G :
 				     AIROHA_XPON_FE_IEEE_1G;
 		break;
-	case XPON_MODE_XGPON:
-	case XPON_MODE_XGSPON:
-	case XPON_MODE_NGPON2:
+	case XPON_TECH_XGPON:
+	case XPON_TECH_XGSPON:
+	case XPON_TECH_NGPON2:
 		if (!mac_10g)
 			return -EOPNOTSUPP;
 		*fe_mode = AIROHA_XPON_FE_ITU_10G;
 		break;
-	case XPON_MODE_XEPON:
+	case XPON_TECH_XEPON:
 		if (!mac_10g)
 			return -EOPNOTSUPP;
 		*fe_mode = AIROHA_XPON_FE_IEEE_10G;
@@ -263,7 +263,7 @@ static void airoha_xpon_qdma_reset_channel_close(struct airoha_gdm_dev *dev)
 }
 
 static int airoha_xpon_set_mode(struct net_device *netdev,
-				enum xpon_mode mode)
+				enum xpon_tech mode)
 {
 	struct airoha_gdm_dev *dev;
 	enum airoha_xpon_fe_mode fe_mode;
@@ -347,7 +347,7 @@ static int airoha_xpon_set_mode(struct net_device *netdev,
 }
 
 static int airoha_xpon_set_datapath(struct net_device *netdev,
-				  enum xpon_mode mode, bool enable)
+				  enum xpon_tech mode, bool enable)
 {
 	struct airoha_gdm_dev *dev;
 	enum airoha_xpon_fe_mode fe_mode;
@@ -440,7 +440,7 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 	if (!gpon_1g && !gpon_10g && !ieee_10g)
 		return -EOPNOTSUPP;
 
-	setup_dba = gpon_1g && !airoha_has_legacy_qdma(dev->eth) &&
+	setup_dba = gpon_1g && !airoha_shared_irq(dev->eth) &&
 		    !airoha_is(dev->eth, 7552);
 
 	if (setup_dba && enable) {
@@ -497,7 +497,7 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 
 
 static int airoha_xpon_register_link(struct net_device *netdev,
-			     enum xpon_mode mode,
+			     enum xpon_tech mode,
 			     const struct airoha_xpon_link_ops *ops,
 			     void *priv)
 {
@@ -668,7 +668,7 @@ static void airoha_xpon_dump_oam_rx_state(struct net_device *netdev)
 
 	rcu_read_lock();
 	qdma = rcu_dereference(dev->qdma);
-	if (!qdma || airoha_has_legacy_qdma(dev->eth) ||
+	if (!qdma || airoha_shared_irq(dev->eth) ||
 	    !qdma->q_rx || dev->eth->soc->rx_ring <= 15) {
 		rcu_read_unlock();
 		dev_info_ratelimited(&netdev->dev,
@@ -779,7 +779,7 @@ static int airoha_xpon_ndev_set_mode(struct net_device *netdev,
 				     const struct xpon_link_mode *mode)
 {
 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
-	enum xpon_mode m = (enum xpon_mode)mode->tech;
+	enum xpon_tech m = (enum xpon_tech)mode->tech;
 	int err;
 
 	WRITE_ONCE(dev->xpon_mode, m);
@@ -795,7 +795,7 @@ static int airoha_xpon_ndev_set_mode(struct net_device *netdev,
 	 * 1G GPON enables the GDM2 RX datapath immediately after releasing
 	 * GPON MBI/MPI in gpon_hw_prepare(); other modes enable it here.
 	 */
-	if (m == XPON_MODE_GPON)
+	if (m == XPON_TECH_GPON)
 		return 0;
 
 	return airoha_eth_set_xpon_datapath(netdev, m, true);
@@ -952,7 +952,7 @@ int econet_xpon_lookup_service(struct airoha_gdm_dev *port,
 }
 
 static int econet_set_xpon_mode(struct net_device *netdev,
-				enum xpon_mode mode)
+				enum xpon_tech mode)
 {
 	struct airoha_gdm_dev *port;
 	int ret;
@@ -960,7 +960,7 @@ static int econet_set_xpon_mode(struct net_device *netdev,
 	ret = econet_validate_xpon_gdm2(netdev, &port);
 	if (ret)
 		return ret;
-	if (mode != XPON_MODE_GPON && mode != XPON_MODE_EPON)
+	if (mode != XPON_TECH_GPON && mode != XPON_TECH_EPON)
 		return -EINVAL;
 
 	/* feDevGdm2Cdm2Stop(XPON_ENABLE) starts both protocols from a fully
@@ -976,7 +976,7 @@ static int econet_set_xpon_mode(struct net_device *netdev,
 }
 
 static int econet_set_xpon_datapath(struct net_device *netdev,
-				    enum xpon_mode mode, bool enable)
+				    enum xpon_tech mode, bool enable)
 {
 	struct airoha_gdm_dev *port;
 	int ret;
@@ -986,7 +986,7 @@ static int econet_set_xpon_datapath(struct net_device *netdev,
 		return ret;
 
 	switch (mode) {
-	case XPON_MODE_GPON:
+	case XPON_TECH_GPON:
 		/* EN7521 feDevGdm2Cdm2Stop(XPON_DISABLE): only downstream
 		 * receive channels 0 and 1 are released here. T-CONT TX/HWF
 		 * channels are enabled when their Alloc-ID is provisioned.
@@ -995,7 +995,7 @@ static int econet_set_xpon_datapath(struct net_device *netdev,
 			      EN751221_GPON_RX_CHN_MASK,
 			      enable ? EN751221_GPON_RX_CHN_MASK : 0);
 		break;
-	case XPON_MODE_EPON:
+	case XPON_TECH_EPON:
 		/* eponFeChannelEnable(): LLID 0..7 plus TX 16..23 used by
 		 * the vendor OAM-favour path.
 		 */
@@ -1039,7 +1039,7 @@ static int econet_set_xpon_tcont_channel(struct net_device *netdev,
 }
 
 static int econet_register_xpon(struct net_device *netdev,
-				enum xpon_mode mode,
+				enum xpon_tech mode,
 				const struct airoha_xpon_link_ops *ops,
 				void *priv)
 {
@@ -1261,7 +1261,7 @@ static int econet_xpon_get_tx_info(struct net_device *netdev, bool vlan_valid,
 	if (ret)
 		return ret;
 	if (!test_bit(AIROHA_DEV_F_XPON_MANAGED, &port->flags) ||
-	    READ_ONCE(port->xpon_mode) != XPON_MODE_GPON)
+	    READ_ONCE(port->xpon_mode) != XPON_TECH_GPON)
 		return -EOPNOTSUPP;
 
 	return econet_xpon_lookup_service(port, vlan_valid, vlan_id,
@@ -1366,7 +1366,7 @@ static void airoha_retire_txbuf_limit(struct airoha_eth *eth,
 {
 	struct airoha_qdma *qdma = &eth->qdma[1];
 
-	if (airoha_has_legacy_qdma(eth)) {
+	if (airoha_shared_irq(eth)) {
 		u32 val;
 
 		saved->cfg = airoha_qdma_rr(qdma, REG_EN751221_PSE_BUF_USAGE_CFG);
@@ -1393,7 +1393,7 @@ static void airoha_retire_txbuf_restore(struct airoha_eth *eth,
 {
 	struct airoha_qdma *qdma = &eth->qdma[1];
 
-	if (airoha_has_legacy_qdma(eth)) {
+	if (airoha_shared_irq(eth)) {
 		airoha_qdma_wr(qdma, REG_EN751221_PSE_BUF_USAGE_CFG, saved->cfg);
 		return;
 	}
@@ -1945,7 +1945,7 @@ struct net_device *airoha_eth_get_xpon_netdev(void)
 EXPORT_SYMBOL_GPL(airoha_eth_get_xpon_netdev);
 
 int airoha_eth_set_xpon_mode(struct net_device *netdev,
-			     enum xpon_mode mode)
+			     enum xpon_tech mode)
 {
 	const struct airoha_eth_xpon_ops *ops = airoha_eth_get_xpon_ops(netdev);
 
@@ -1954,7 +1954,7 @@ int airoha_eth_set_xpon_mode(struct net_device *netdev,
 EXPORT_SYMBOL_GPL(airoha_eth_set_xpon_mode);
 
 int airoha_eth_set_xpon_datapath(struct net_device *netdev,
-				 enum xpon_mode mode, bool enable)
+				 enum xpon_tech mode, bool enable)
 {
 	const struct airoha_eth_xpon_ops *ops = airoha_eth_get_xpon_ops(netdev);
 
@@ -1974,7 +1974,7 @@ int airoha_eth_set_xpon_tcont_channel(struct net_device *netdev,
 EXPORT_SYMBOL_GPL(airoha_eth_set_xpon_tcont_channel);
 
 int airoha_eth_register_xpon(struct net_device *netdev,
-			     enum xpon_mode mode,
+			     enum xpon_tech mode,
 			     const struct airoha_xpon_link_ops *link_ops,
 			     void *priv)
 {

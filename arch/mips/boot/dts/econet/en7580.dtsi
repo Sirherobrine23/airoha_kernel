@@ -998,7 +998,7 @@
 			};
 
 			xpon: ethernet@2 {
-				compatible = "airoha,eth-mac", "airoha,en7580-xpon";
+				compatible = "airoha,eth-pon";
 				reg = <2>;
 				phy-mode = "internal";
 				status = "disabled";
