@@ -715,11 +715,14 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 				"xpon%u: GPON Assign_ONU-ID=%u (SN %8phN)\n",
 				xpon->id, assigned, &msg->content[1]);
 		} else {
+			/*
+			 * Another ONU on the splitter. Its serial is all some
+			 * OLTs need to admit it, and logs get shared: only the
+			 * vendor code goes in the log, never the serial.
+			 */
 			dev_info_ratelimited(xpon->parent,
-					     "xpon%u: GPON Assign_ONU-ID=%u ignored (SN %8phN != %8phN)\n",
-					     xpon->id, assigned,
-					     &msg->content[1],
-					     id.serial_number);
+					     "xpon%u: GPON Assign_ONU-ID=%u for another ONU (vendor %4pE)\n",
+					     xpon->id, assigned, &msg->content[1]);
 		}
 		break;
 	}
