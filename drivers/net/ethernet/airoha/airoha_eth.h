@@ -1967,16 +1967,10 @@ static inline void airoha_xpon_shutdown_hw(struct airoha_eth *eth)
 #endif
 
 #if IS_ENABLED(CONFIG_AIROHA_XDSL)
-bool airoha_xdsl_node_match(struct device_node *np);
 int airoha_xdsl_add_hw(struct airoha_eth *eth, struct device_node *np,
 		       struct net_device *netdev);
 void airoha_xdsl_del_hw(struct airoha_eth *eth);
 #else
-static inline bool airoha_xdsl_node_match(struct device_node *np)
-{
-	return false;
-}
-
 static inline int airoha_xdsl_add_hw(struct airoha_eth *eth,
 				     struct device_node *np,
 				     struct net_device *netdev)

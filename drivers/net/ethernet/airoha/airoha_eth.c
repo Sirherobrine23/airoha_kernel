@@ -8620,8 +8620,7 @@ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
 				continue;
 			if (of_device_is_compatible(node, "airoha,eth-port") ||
 			    of_device_is_compatible(node, "airoha,eth-pon") ||
-			    of_device_is_compatible(node, "airoha,eth-xdsl") ||
-			    airoha_xdsl_node_match(node))
+			    of_device_is_compatible(node, "airoha,eth-xdsl"))
 				enableds++;
 		}
 
@@ -8649,8 +8648,7 @@ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
 			if (of_device_is_compatible(node, "airoha,eth-pon"))
 				return airoha_alloc_gdm_device(eth, port, nbq,
 							       node, AIROHA_GDM_MODE_XPON);
-			else if (of_device_is_compatible(node, "airoha,eth-xdsl") ||
-				 airoha_xdsl_node_match(node))
+			else if (of_device_is_compatible(node, "airoha,eth-xdsl"))
 				return airoha_alloc_gdm_device(eth, port, nbq,
 							       node, AIROHA_GDM_MODE_XDSL);
 			else if (of_device_is_compatible(node, "airoha,eth-port"))
