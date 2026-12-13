@@ -35,7 +35,6 @@
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
-
 #define GN25L95_I2C_A0_ADDR		0x50
 #define GN25L95_I2C_A2_ADDR		0x51
 
@@ -45,50 +44,61 @@
 #define GN25L95_DDMI_TX_POWER		0x66
 #define GN25L95_DDMI_RX_POWER		0x68
 #define GN25L95_STATUS_CTRL		0x6e
+#define   GN25L95_STATUS_TX_DISABLE		BIT(7)
+#define   GN25L95_STATUS_SOFT_TX_DISABLE	BIT(6)
+#define   GN25L95_STATUS_ROGUE_ONU		BIT(5)
+#define   GN25L95_STATUS_TX_FAULT		BIT(2)
+#define   GN25L95_STATUS_RX_LOS			BIT(1)
+#define   GN25L95_STATUS_DATA_READY_BAR		BIT(0)
 #define GN25L95_ALARM_FLAGS_1		0x70
+#define   GN25L95_ALARM_TEMP_HIGH	BIT(7)
+#define   GN25L95_ALARM_TEMP_LOW	BIT(6)
+#define   GN25L95_ALARM_VCC_HIGH	BIT(5)
+#define   GN25L95_ALARM_VCC_LOW		BIT(4)
+#define   GN25L95_ALARM_TX_BIAS_HIGH	BIT(3)
+#define   GN25L95_ALARM_TX_BIAS_LOW	BIT(2)
+#define   GN25L95_ALARM_TX_POWER_HIGH	BIT(1)
+#define   GN25L95_ALARM_TX_POWER_LOW	BIT(0)
 #define GN25L95_ALARM_FLAGS_2		0x71
+#define   GN25L95_ALARM_RX_POWER_HIGH	BIT(7)
+#define   GN25L95_ALARM_RX_POWER_LOW	BIT(6)
 
-#define GN25L95_STATUS_TX_DISABLE	BIT(7)
-#define GN25L95_STATUS_SOFT_TX_DISABLE	BIT(6)
-#define GN25L95_STATUS_ROGUE_ONU	BIT(5)
-#define GN25L95_STATUS_TX_FAULT		BIT(2)
-#define GN25L95_STATUS_RX_LOS		BIT(1)
-#define GN25L95_STATUS_DATA_READY_BAR	BIT(0)
+#define GN25L95_PASSWORD_ENTRY		0x7b
 
-#define GN25L95_ALARM_TEMP_HIGH		BIT(7)
-#define GN25L95_ALARM_TEMP_LOW		BIT(6)
-#define GN25L95_ALARM_VCC_HIGH		BIT(5)
-#define GN25L95_ALARM_VCC_LOW		BIT(4)
-#define GN25L95_ALARM_TX_BIAS_HIGH	BIT(3)
-#define GN25L95_ALARM_TX_BIAS_LOW	BIT(2)
-#define GN25L95_ALARM_TX_POWER_HIGH	BIT(1)
-#define GN25L95_ALARM_TX_POWER_LOW	BIT(0)
-#define GN25L95_ALARM_RX_POWER_HIGH	BIT(7)
-#define GN25L95_ALARM_RX_POWER_LOW	BIT(6)
-
+/* Table 0/1 - User A2 Upper page
+ * Table 2 - GN25L95 Control & Status page
+ * Table 4 - Modulation Look-Up Table
+ * Table 5 - Bias Look-Up Table
+ * Table 6 - APCSET and APD DAC Look-Up Tables
+ * Table B - State Machine Reset Function
+ */
 #define GN25L95_TABLE_SELECT		0x7f
-#define GN25L95_TABLE_0		0x00
-#define GN25L95_TABLE_2		0x02
-#define GN25L95_TABLE_4		0x04
-#define GN25L95_TABLE_5		0x05
-#define GN25L95_TABLE_6		0x06
+#define   GN25L95_TABLE_0		0x00
+#define   GN25L95_TABLE_2		0x02
+#define   GN25L95_TABLE_4		0x04
+#define   GN25L95_TABLE_5		0x05
+#define   GN25L95_TABLE_6		0x06
+#define   GN25L95_TABLE_STATE_RESET	0x0b
 
 #define GN25L95_TABLE2_SAFE_MODE_STARTUP	0xa0
+#define   GN25L95_SAFE_MODE_NORMAL		0x6a
+
 #define GN25L98_TABLE2_SAFE_MODE_STARTUP	0x98
-#define GN25L95_TABLE2_RX_LOS_CTRL		0xbb
-#define GN25L95_TABLE2_RX_LOS_LEVEL		0xbc
+
+#define GN25L95_TABLE2_RX_LOS_CTRL	0xbb
+#define   GN25L95_RX_LOS_POLARITY	BIT(0)
+#define GN25L95_TABLE2_RX_LOS_LEVEL	0xbc
+
 #define GN25L95_TABLE2_APD_DAC_CTRL		0xbd
+#define   GN25L95_APD_DAC_LUT_EN		BIT(0)
 #define GN25L95_TABLE2_APD_DAC			0xbe
-#define GN25L95_TABLE2_STATUS_0		0xc0
-#define GN25L95_TABLE2_EE_ACCESS		0xc4
-#define GN25L95_TABLE2_EEPROM_CTRL		0xc7
-
-#define GN25L95_RX_LOS_POLARITY		BIT(0)
-
-#define GN25L95_STATUS0_DDMI_READY	BIT(1)
-#define GN25L95_STATUS0_EEPROM_PRESENT	BIT(0)
-#define GN25L95_APD_DAC_LUT_EN		BIT(0)
-#define GN25L95_SAFE_MODE_NORMAL	0x6a
+#define GN25L95_TABLE2_STATUS_0			0xc0
+#define   GN25L95_STATUS0_DDMI_READY		BIT(1)
+#define   GN25L95_STATUS0_EEPROM_PRESENT	BIT(0)
+#define GN25L95_TABLE2_EE_ACCESS	0xc4
+#define GN25L95_TABLE2_EEPROM_CTRL	0xc7
+#define   GN25L95_EEPROM_EE_TAB2_DIS	BIT(1)
+#define   GN25L95_EEPROM_EE_UPDATE_DIS	BIT(0)
 
 /* Vendor /bosa/hwconfig layout. */
 #define GN25L95_HWCONFIG_SIZE		0x800
@@ -105,7 +115,7 @@
 #define GN25L98_HWCONFIG_TABLE4		0x100
 #define GN25L98_HWCONFIG_TABLE2		0x180
 #define GN25L98_HWCONFIG_TABLE0		0x200
-#define GN25L98_BOSA_RECORD_SIZE		0x80
+#define GN25L98_BOSA_RECORD_SIZE	0x80
 #define GN25L95_VENDOR_WRITE_DELAY_MS	10
 #define GN25L95_VENDOR_READ_DELAY_MS	1
 #define GN25L95_RESET_DELAY_MS		150
@@ -118,8 +128,8 @@
 #define GN25L98_TX_OPEN		BIT(5)
 
 #define GN28L96_TABLE_CONTROL		0x80
-#define GN28L96_TABLE_DIAGNOSTICS		0x81
-#define GN28L96_TABLE_ID			0xff
+#define GN28L96_TABLE_DIAGNOSTICS	0x81
+#define GN28L96_TABLE_ID		0xff
 #define GN28L96_TX_DIS_CTRL		0x80
 #define GN28L96_SOFT_TX_DIS_INHIBIT	BIT(2)
 #define GN28L96_TX_DISABLE_REPORT_MODE	BIT(3)
@@ -129,21 +139,21 @@
 #define GN28L96_TX_FAULT_STATE_SOURCE	BIT(4)
 #define GN28L96_RX_LOS_CTRL		0xed
 #define GN28L96_LOS_POLARITY		BIT(0)
-#define GN28L96_SAFE_MODE_STARTUP		0x88
+#define GN28L96_SAFE_MODE_STARTUP	0x88
 #define GN28L96_DIG_STATUS		0x89
 #define GN28L96_DIG_STATUS_MCU_MODE	BIT(0)
 #define GN28L96_DIG_STATUS_DDMI_READY	BIT(1)
 #define GN28L96_EEPROM_CTRL		0x8d
 #define GN28L96_EE_UPDATE_DIS		BIT(0)
 #define GN28L96_SAFE_MODE_CUSTOM_ADDR	0xc5
-#define GN28L96_READY_TIMEOUT_MS		1000
+#define GN28L96_READY_TIMEOUT_MS	1000
 
 /* A0, A2, then 128-byte tables 80..83, optionally followed by 84..86. */
 #define GN28L96_HWCONFIG_SIZE		0x400
-#define GN28L96_HWCONFIG_EXT_SIZE		0x580
+#define GN28L96_HWCONFIG_EXT_SIZE	0x580
 #define GN28L96_HWCONFIG_A2		0x100
-#define GN28L96_HWCONFIG_TABLE80		0x200
-#define GN28L96_HWCONFIG_TABLE81		0x280
+#define GN28L96_HWCONFIG_TABLE80	0x200
+#define GN28L96_HWCONFIG_TABLE81	0x280
 #define GN28L96_DEFAULT_FW_NAME		"semtech/gn28l96-hwconfig.bin"
 
 enum gn25l9x_variant {
@@ -413,15 +423,19 @@ static int gn25l95_vendor_read_range(struct gn25l95_priv *priv, u8 reg,
 
 static int gn25l95_soft_reset(struct gn25l95_priv *priv)
 {
-	static const u8 reset_seq[] = { 0x5d, 0x2c, 0x6a, 0xc9, 0x0b };
+	static const u8 reset_seq[] = { 0x5d, 0x2c, 0x6a, 0xc9 };
 	int ret;
 
 	ret = gn25l95_select_table(priv, GN25L95_TABLE_0);
 	if (ret)
 		return ret;
 
-	ret = gn25l95_vendor_write_range(priv, 0x7b, reset_seq,
+	ret = gn25l95_vendor_write_range(priv, GN25L95_PASSWORD_ENTRY, reset_seq,
 					 sizeof(reset_seq));
+	if (ret)
+		return ret;
+
+	ret = gn25l95_select_table(priv, GN25L95_TABLE_STATE_RESET);
 	if (ret)
 		return ret;
 
@@ -439,7 +453,7 @@ static int gn25l95_read_eeprom_status(struct gn25l95_priv *priv, u8 *status)
 		return ret;
 
 	return gn25l95_vendor_read_range(priv, GN25L95_TABLE2_STATUS_0,
-					   status, 1);
+					 status, 1);
 }
 
 static int gn25l95_read_los_polarity(struct gn25l95_priv *priv)
@@ -506,6 +520,10 @@ static int gn25l95_program_hwconfig(struct gn25l95_priv *priv,
 		return ret;
 	}
 	
+	/* Set alarm/warning thresholds (0x00~0x37), calibration constants (0x38~0x5f).
+	 * Real Time Diagnostic Interface (0x60~0x77f) and Delay Timers (0x78~0x79)
+	 * for ONU FAULT/TXOFF.
+	 */
 	ret = gn25l95_vendor_write_range(priv, 0x00,
 					 data + GN25L95_HWCONFIG_TABLE0, 0x7b);
 	if (ret) {
@@ -519,6 +537,7 @@ static int gn25l95_program_hwconfig(struct gn25l95_priv *priv,
 		return ret;
 	}
 
+	/* Set GN25L95 Factory Settings (0x80~0x9f) and Control Settings (0xa0~0xf6) */
 	ret = gn25l95_vendor_write_range(priv, 0x80,
 					 data + GN25L95_HWCONFIG_TABLE2, 0x80);
 	if (ret) {
@@ -528,7 +547,7 @@ static int gn25l95_program_hwconfig(struct gn25l95_priv *priv,
 	
 	ret = gn25l95_vendor_write_byte(priv,
 					GN25L95_TABLE2_SAFE_MODE_STARTUP,
-					  GN25L95_SAFE_MODE_NORMAL);
+					GN25L95_SAFE_MODE_NORMAL);
 	if (ret) {
 		dev_err(dev, "error on back to normal startup");
 		return ret;
@@ -540,6 +559,7 @@ static int gn25l95_program_hwconfig(struct gn25l95_priv *priv,
 		return ret;
 	}
 	
+	/* Set Modulation LUT bytes */
 	ret = gn25l95_vendor_write_range(priv, 0x80,
 					 data + GN25L95_HWCONFIG_TABLE4, 0x80);
 	if (ret) {
@@ -553,6 +573,7 @@ static int gn25l95_program_hwconfig(struct gn25l95_priv *priv,
 		return ret;
 	}
 
+	/* Set Bias LUT Bytes */
 	ret = gn25l95_vendor_write_range(priv, 0x80,
 					 data + GN25L95_HWCONFIG_TABLE5, 0x80);
 	if (ret) {
@@ -566,6 +587,7 @@ static int gn25l95_program_hwconfig(struct gn25l95_priv *priv,
 		return ret;
 	}
 
+	/* Set APD DAC LUT bytes */
 	ret = gn25l95_vendor_write_range(priv, 0xc0,
 					 data + GN25L95_HWCONFIG_TABLE6 + 0x40,
 					 0x40);
