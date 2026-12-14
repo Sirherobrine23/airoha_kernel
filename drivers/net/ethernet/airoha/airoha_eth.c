@@ -632,15 +632,52 @@ void airoha_qdma_setup(struct airoha_qdma *qdma, struct airoha_eth *eth,
 	qdma->regs = regs;
 	qdma->id = id;
 	qdma->num_channels = num_channels;
+
+	if (airoha_is(eth, 751627, 7528)) {
+		/* Coalesce up to 16 RX frames or 80 us (4 * 20 us) on RX0/RX1
+		 * by default.
+		 */
+		qdma->rx_coal_frames = 16;
+		qdma->rx_coal_ticks = 4;
+	}
 }
 
-/* Program the RX delay interrupt of every active ring of a modern QDMA. */
+/* Program the RX delay interrupt of a QDMA. */
 static void airoha_qdma_set_rx_coalesce(struct airoha_qdma *qdma)
 {
-	u32 val = FIELD_PREP(RX_DELAY_INT_PINT_MASK, qdma->rx_coal_frames) |
-		  FIELD_PREP(RX_DELAY_INT_PTIME_MASK, qdma->rx_coal_ticks);
+	u32 val;
 	int i;
 
+	if (airoha_shared_irq(qdma->eth)) {
+		val = 0;
+		if (qdma->rx_coal_frames || qdma->rx_coal_ticks) {
+			if (qdma->q_rx[0].ndesc)
+				val |= EN751221_RX0_DLY_INT_EN |
+				       FIELD_PREP(EN751221_RX0_MAX_PINT_MASK,
+						  qdma->rx_coal_frames) |
+				       FIELD_PREP(EN751221_RX0_MAX_PTIME_MASK,
+						  qdma->rx_coal_ticks);
+			if (qdma->eth->soc->rx_ring > 1 && qdma->q_rx[1].ndesc)
+				val |= EN751221_RX1_DLY_INT_EN |
+				       FIELD_PREP(EN751221_RX1_MAX_PINT_MASK,
+						  qdma->rx_coal_frames) |
+				       FIELD_PREP(EN751221_RX1_MAX_PTIME_MASK,
+						  qdma->rx_coal_ticks);
+		}
+		airoha_qdma_wr(qdma, REG_EN751221_RX_DELAY_INT_CFG, val);
+
+		/* Keep RX2..RX15 delay interrupts disabled on EN751627/EN7528
+		 * for low-latency control, OAM/OMCI, and auxiliary rings.
+		 */
+		for (i = 2; i < qdma->eth->soc->rx_ring; i++)
+			airoha_qdma_wr(qdma,
+				       REG_EN751221_RX_DELAY_INT_CFG_2_15(i),
+				       0U);
+		return;
+	}
+
+	val = FIELD_PREP(RX_DELAY_INT_PINT_MASK, qdma->rx_coal_frames) |
+	      FIELD_PREP(RX_DELAY_INT_PTIME_MASK, qdma->rx_coal_ticks);
 	for (i = 0; i < qdma->eth->soc->rx_ring; i++) {
 		if (!qdma->q_rx[i].ndesc)
 			continue;
@@ -1628,24 +1665,8 @@ static int econet_qdma_hw_init(struct airoha_qdma *qdma)
 	}
 	airoha_qdma_wr(qdma, REG_QDMA_GLOBAL_CFG, qcfg);
 
-	if (airoha_is(qdma->eth, 751627, 7528)) {
-		/* Coalesce up to 16 RX frames or 80 us (4 * 20 us) on RX0/RX1;
-		 * keep RX2..RX15 delay interrupts disabled for low-latency
-		 * control, OAM/OMCI, and auxiliary rings.
-		 */
-		airoha_qdma_wr(qdma, REG_EN751221_RX_DELAY_INT_CFG,
-			       EN751221_RX0_DLY_INT_EN |
-			       FIELD_PREP(EN751221_RX0_MAX_PINT_MASK, 16) |
-			       FIELD_PREP(EN751221_RX0_MAX_PTIME_MASK, 4) |
-			       EN751221_RX1_DLY_INT_EN |
-			       FIELD_PREP(EN751221_RX1_MAX_PINT_MASK, 16) |
-			       FIELD_PREP(EN751221_RX1_MAX_PTIME_MASK, 4));
-		for (i = 2; i < qdma->eth->soc->rx_ring; i++)
-			airoha_qdma_wr(qdma, REG_EN751221_RX_DELAY_INT_CFG_2_15(i),
-				       0U);
-	} else {
-		airoha_qdma_wr(qdma, REG_EN751221_RX_DELAY_INT_CFG, 0U);
-	}
+	/* RX interrupt coalescing through the QDMA delay interrupt */
+	airoha_qdma_set_rx_coalesce(qdma);
 
 	if (airoha_is(qdma->eth, 751221)) {
 		u32 wrr = TWRR_WEIGHT_BASE_MASK;
@@ -8156,21 +8177,21 @@ static int airoha_ethtool_set_coalesce(struct net_device *netdev,
 				       struct netlink_ext_ack *extack)
 {
 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+	u32 max_frames = airoha_shared_irq(dev->eth) ?
+			 FIELD_MAX(EN751221_RX0_MAX_PINT_MASK) :
+			 FIELD_MAX(RX_DELAY_INT_PINT_MASK);
 	u32 max_usecs = FIELD_MAX(RX_DELAY_INT_PTIME_MASK) *
 			RX_DELAY_INT_TICK_US;
 	struct airoha_qdma *qdma;
-
-	if (airoha_shared_irq(dev->eth))
-		return -EOPNOTSUPP;
 
 	if (ec->rx_coalesce_usecs > max_usecs) {
 		NL_SET_ERR_MSG_FMT_MOD(extack, "rx-usecs is at most %u",
 				       max_usecs);
 		return -EINVAL;
 	}
-	if (ec->rx_max_coalesced_frames > FIELD_MAX(RX_DELAY_INT_PINT_MASK)) {
-		NL_SET_ERR_MSG_FMT_MOD(extack, "rx-frames is at most %lu",
-				       FIELD_MAX(RX_DELAY_INT_PINT_MASK));
+	if (ec->rx_max_coalesced_frames > max_frames) {
+		NL_SET_ERR_MSG_FMT_MOD(extack, "rx-frames is at most %u",
+				       max_frames);
 		return -EINVAL;
 	}
 	/* A frame limit alone could hold a quiet ring's frames forever. */

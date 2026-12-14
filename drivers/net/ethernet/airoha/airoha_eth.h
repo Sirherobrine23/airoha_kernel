@@ -1045,7 +1045,7 @@ struct airoha_qdma {
 
 	/* RX interrupt coalescing (delay interrupt), shared by every netdev
 	 * on this QDMA: at most rx_coal_frames frames or rx_coal_ticks * 20 us.
-	 * Off (0) until set with ethtool -C.
+	 * Off (0) until set with ethtool -C, except EN751627/EN7528 defaults.
 	 */
 	u8 rx_coal_frames;
 	u8 rx_coal_ticks;
