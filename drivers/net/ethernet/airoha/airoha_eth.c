@@ -2386,14 +2386,15 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 		q->tail = (q->tail + 1) % q->ndesc;
 		q->queued--;
 
-		dma_sync_single_for_cpu(eth->dev, e->dma_addr, e->dma_len, dir);
-
 		page = virt_to_head_page(e->buf);
 		len = airoha_is(eth, 7523, 7580, 7552) ?
 			FIELD_GET(EN7523_QDMA_DESC_LEN_MASK, desc_ctrl) :
 			FIELD_GET(QDMA_DESC_LEN_MASK, desc_ctrl);
 		if (!len || len > e->dma_len)
 			goto free_frag;
+
+		/* Only the received bytes need invalidating. */
+		dma_sync_single_for_cpu(eth->dev, e->dma_addr, len, dir);
 
 		desc = airoha_qdma_rx_frame_desc(q, desc, &frame_desc);
 		msg0 = le32_to_cpu(READ_ONCE(desc->msg0));
