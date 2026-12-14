@@ -5498,6 +5498,9 @@ static int airoha_fe_init(struct airoha_eth *eth)
 			airoha_fe_wr(eth, EN7523_QDMA_FC_MAPPING(i) + 0x2000,
 				     0x00400040);
 		}
+		/* The switch never pauses the FE: pace it to 1G (2500 B/20 us). */
+		airoha_fe_wr(eth, REG_FE_CPORT_SHPR_CFG,
+			     BIT(31) | (2500 << 8) | (1 << 1));
 	}
 
 	airoha_fe_clear(eth, REG_FE_CPORT_CFG, FE_CPORT_QUEUE_XFC_MASK);

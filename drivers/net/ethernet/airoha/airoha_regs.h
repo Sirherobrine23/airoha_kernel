@@ -99,6 +99,7 @@
 #define AN7552_PSE_SHARE_USED_THD	0x00d0
 #define AN7552_QDMA2_FC_MAPPING5		0x21c4
 #define EN7523_QDMA_FC_MAPPING(_n)	(0x01b0 + ((_n) << 2))
+#define REG_FE_CPORT_SHPR_CFG		(GDM1_BASE + 0x48)
 
 #define PSE_FQ_CFG(_eth)		(airoha_is(eth, 7523) ? 0x008c : 0x014c)
 #define PSE_FQ_LIMIT_MASK		GENMASK(14, 0)
