@@ -620,6 +620,10 @@ static void en7523_pcs_link_up(struct phylink_pcs *pcs, unsigned int neg_mode,
 	    port->priv->data->type != EN7523_PCS_PON)
 		return;
 
+	/* Obey PAUSE from a rate-matching PHY instead of overflowing it. */
+	if (port->mac)
+		regmap_set_bits(port->mac, 0x0, AIROHA_PCS_XFI_RX_FC_EN);
+
 	if (interface == PHY_INTERFACE_MODE_2500BASEX) {
 		en7523_pcs_set_phya_mode(port, interface);
 		return;
