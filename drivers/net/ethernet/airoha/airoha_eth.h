@@ -695,6 +695,17 @@ struct airoha_foe_ipv6 {
 			u32 ib2;
 			u32 l2[5];
 		} v1;
+		/* EN7523 keeps the three 6RD words in front of data, like
+		 * the V1 format, and ends the entry with the full source MAC
+		 * address, like IPv4 entries: SMAC[47:16], then
+		 * SMAC[15:0] | PPPoE ID. There is no SMAC table index.
+		 */
+		struct {
+			u32 rsv[3];
+			u32 data;
+			u32 ib2;
+			struct airoha_foe_mac_info l2;
+		} en7523;
 	};
 };
 
@@ -715,6 +726,20 @@ struct airoha_foe_entry {
 		u8 data[AIROHA_FOE_ENTRY_SIZE];
 	};
 };
+
+/* Field access for IPv6 entries of the V2 format, see airoha_foe_ipv6.
+ * data and ib2 are lvalues, l2 is a struct airoha_foe_mac_info_common
+ * pointer.
+ */
+#define airoha_foe_ipv6_data(_eth, _e)					\
+	(*(airoha_is(_eth, 7523) ? &(_e)->ipv6.en7523.data :		\
+				   &(_e)->ipv6.data))
+#define airoha_foe_ipv6_ib2(_eth, _e)					\
+	(*(airoha_is(_eth, 7523) ? &(_e)->ipv6.en7523.ib2 :		\
+				   &(_e)->ipv6.ib2))
+#define airoha_foe_ipv6_l2(_eth, _e)					\
+	(airoha_is(_eth, 7523) ? &(_e)->ipv6.en7523.l2.common :		\
+				 &(_e)->ipv6.l2)
 
 static inline bool
 airoha_foe_v1_is_ipv6_5t(const struct airoha_foe_entry *entry)
