@@ -3525,8 +3525,13 @@ static int airoha_qdma_modern_hw_init(struct airoha_qdma *qdma)
 				  RX_DELAY_INT_MASK);
 	}
 
-	airoha_qdma_set(qdma, REG_TXQ_CNGST_CFG,
-			TXQ_CNGST_DROP_EN | TXQ_CNGST_DEI_DROP_EN);
+	/* EN7523: block on congestion; dropping costs TCP retransmits. */
+	if (airoha_is(qdma->eth, 7523))
+		airoha_qdma_clear(qdma, REG_TXQ_CNGST_CFG,
+				  TXQ_CNGST_DROP_EN | TXQ_CNGST_DEI_DROP_EN);
+	else
+		airoha_qdma_set(qdma, REG_TXQ_CNGST_CFG,
+				TXQ_CNGST_DROP_EN | TXQ_CNGST_DEI_DROP_EN);
 	airoha_qdma_init_qos_stats(qdma);
 
 	return 0;
@@ -5481,6 +5486,19 @@ static int airoha_fe_init(struct airoha_eth *eth)
 	/* AN7552 QDMA2 flow control uses PSE port 2, OQs 10 and 11. */
 	if (airoha_is(eth, 7552))
 		airoha_fe_wr(eth, AN7552_QDMA2_FC_MAPPING5, 0x004b004a);
+
+	if (airoha_is(eth, 7523)) {
+		int i;
+
+		/* TX uses OQ 0 of GDM1 (LAN) and GDM2 (WAN) for every channel:
+		 * flow control the QDMA channels on it.
+		 */
+		for (i = 0; i < 4; i++) {
+			airoha_fe_wr(eth, EN7523_QDMA_FC_MAPPING(i), 0x00200020);
+			airoha_fe_wr(eth, EN7523_QDMA_FC_MAPPING(i) + 0x2000,
+				     0x00400040);
+		}
+	}
 
 	airoha_fe_clear(eth, REG_FE_CPORT_CFG, FE_CPORT_QUEUE_XFC_MASK);
 	if (!airoha_is(eth, 7523))
