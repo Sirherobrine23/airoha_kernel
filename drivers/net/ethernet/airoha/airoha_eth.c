@@ -2530,12 +2530,18 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 			}
 		}
 
-		if (airoha_is(eth, 7552)) {
+		if (airoha_is(eth, 7523, 7552)) {
 			msg1 = le32_to_cpu(READ_ONCE(desc->msg1));
-			hash = FIELD_GET(QDMA_ETH_RXMSG_PPE_ENTRY_MASK, msg1);
-			reason = FIELD_GET(QDMA_ETH_RXMSG_CRSN_MASK, msg1);
+			hash = airoha_is(eth, 7523) ?
+			       FIELD_GET(EN7523_QDMA_ETH_RXMSG_PPE_ENTRY_MASK, msg1) :
+			       FIELD_GET(QDMA_ETH_RXMSG_PPE_ENTRY_MASK, msg1);
+			reason = airoha_is(eth, 7523) ?
+				 FIELD_GET(EN7523_QDMA_ETH_RXMSG_CRSN_MASK, msg1) :
+				 FIELD_GET(QDMA_ETH_RXMSG_CRSN_MASK, msg1);
 			if (airoha_qdma_foe_entry_is_valid(eth, hash) &&
-			    reason == AIROHA_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+			    (reason == AIROHA_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED ||
+			     (airoha_is(eth, 7523) &&
+			      airoha_qdma_should_check_ppe_skb(eth, reason))))
 				airoha_ppe_check_lro(q->qdma, q->skb, hash);
 		}
 
@@ -5058,6 +5064,7 @@ static void airoha_fe_lro_disable(struct airoha_eth *eth, int qdma_id)
 	case 0x7523:
 		airoha_fe_clear(eth, REG_CDM_LRO_EN(id),
 			EN7523_LRO_RXQ_EN_MASK | EN7523_LRO_ALL_RXQ_MASK);
+		airoha_ppe_lro_flush(eth, qdma_id);
 		break;
 	case 0x7552:
 		/* Only the first RXQ map exists on this four-ring variant. */
@@ -5827,7 +5834,9 @@ static int airoha_dev_open(struct net_device *netdev)
 		 * the devices using it. Opening a second device on the same QDMA
 		 * turns LRO off rather than refusing to open.
 		 */
-		if (qdma->users > 1 && airoha_fe_lro_is_enabled(eth, qdma_id)) {
+		/* EN7523 aggregates only PPE-steered flows of LRO netdevs. */
+		if (qdma->users > 1 && !airoha_is(eth, 7523) &&
+		    airoha_fe_lro_is_enabled(eth, qdma_id)) {
 			netdev_info(netdev,
 				    "disabling LRO on shared QDMA%d\n", qdma_id);
 			airoha_fe_lro_disable(eth, qdma_id);
@@ -5945,7 +5954,8 @@ static int airoha_dev_open(struct net_device *netdev)
 		airoha_set_gdm_port_fwd_cfg(eth, REG_GDM_FWD_CFG(port->id),
 					    pse_port);
 
-		if ((netdev->features & NETIF_F_GRO_HW) && qdma->users <= 1)
+		if ((netdev->features & NETIF_F_GRO_HW) &&
+		    (qdma->users <= 1 || airoha_is(eth, 7523)))
 			airoha_dev_lro_enable(dev);
 
 		airoha_update_netdev_features(dev);
@@ -6426,7 +6436,7 @@ static netdev_features_t airoha_dev_fix_features(struct net_device *netdev,
 		features &= ~AIROHA_QDMA_TSO_HW_FEATURES;
 
 	qdma = airoha_qdma_deref(dev);
-	if (qdma->users > 1)
+	if (qdma->users > 1 && !airoha_is(dev->eth, 7523))
 		features &= ~NETIF_F_GRO_HW;
 
 	return features;

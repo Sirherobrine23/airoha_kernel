@@ -3259,7 +3259,7 @@ void airoha_ppe_lro_flush(struct airoha_eth *eth, unsigned int qdma_id)
 	struct airoha_ppe *ppe = eth->ppe;
 	unsigned int i;
 
-	if (!ppe || !airoha_is(eth, 7552) ||
+	if (!ppe || !airoha_is(eth, 7523, 7552) ||
 	    qdma_id >= AIROHA_MAX_NUM_QDMA)
 		return;
 
@@ -3292,16 +3292,22 @@ void airoha_ppe_check_lro(struct airoha_qdma *qdma, struct sk_buff *skb,
 	struct airoha_foe_entry entry, hwe;
 	u32 qdma_id = qdma - eth->qdma;
 	u32 sw_idx, type, ib2;
+	u32 lro_en_mask = airoha_is(eth, 7523) ? EN7523_LRO_RXQ_EN_MASK :
+					       AN7552_LRO_RXQ_EN_MASK;
 	u8 dsfield;
 	int i, free_slot = -1;
 
-	if (!ppe || !airoha_is(eth, 7552) || skb->len <= 256 ||
+	if (!ppe || !airoha_is(eth, 7523, 7552) || skb->len <= 256 ||
 	    !(skb->dev->features & NETIF_F_GRO_HW) ||
-	    !airoha_fe_get(eth, REG_CDM_LRO_EN(qdma_id + 1),
-			   AN7552_LRO_RXQ_EN_MASK) ||
+	    !(airoha_fe_rr(eth, REG_CDM_LRO_EN(qdma_id + 1)) & lro_en_mask) ||
 	    airoha_ppe_hw_to_sw_idx(ppe, hash, &sw_idx))
 		return;
-	if (!airoha_ppe_lro_parse(skb, &data, &tuple, &dsfield) ||
+	if (!airoha_ppe_lro_parse(skb, &data, &tuple, &dsfield))
+		return;
+	/* EN7523 also aggregates forwarded flows: the aggregate is a GSO
+	 * skb that is resegmented on egress. Only IPv4 is handled there.
+	 */
+	if (airoha_is(eth, 7523) ? tuple.family != AIROHA_PPE_TUPLE_IPV4 :
 	    !airoha_ppe_lro_local_socket(skb->dev, &tuple))
 		return;
 
@@ -3323,17 +3329,26 @@ void airoha_ppe_check_lro(struct airoha_qdma *qdma, struct sk_buff *skb,
 	    (airoha_ppe_xpon_port(eth) &&
 	     skb->dev == netdev_from_priv(airoha_ppe_xpon_port(eth)) &&
 	     READ_ONCE(airoha_ppe_xpon_port(eth)->xpon_vlans.count)) ||
-	    READ_ONCE(qdma->users) != 1 ||
-	    !airoha_fe_get(eth, REG_CDM_LRO_EN(qdma_id + 1),
-			   AN7552_LRO_RXQ_EN_MASK) ||
+	    (READ_ONCE(qdma->users) != 1 && !airoha_is(eth, 7523)) ||
+	    !(airoha_fe_rr(eth, REG_CDM_LRO_EN(qdma_id + 1)) & lro_en_mask) ||
 	    airoha_ppe_foe_read_entry_locked(ppe, sw_idx, &hwe))
 		goto unlock;
-	if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe.ib1) !=
-	    AIROHA_FOE_STATE_UNBIND ||
-	    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe.ib1) != type ||
-	    (hwe.ib1 & AIROHA_FOE_IB1_BIND_UDP))
+	if (airoha_is(eth, 7523) &&
+	    FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe.ib1) ==
+	    AIROHA_FOE_STATE_INVALID) {
+		/* EN7523 does not learn entries: build the tuple from the skb. */
+		data.v4.src_addr = tuple.v4.src;
+		data.v4.dst_addr = tuple.v4.dst;
+		data.src_port = cpu_to_be16(tuple.src_port);
+		data.dst_port = cpu_to_be16(tuple.dst_port);
+		airoha_ppe_foe_entry_set_ipv4_tuple(&entry, &data, false);
+		entry.ipv4.new_tuple = entry.ipv4.orig_tuple;
+	} else if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe.ib1) !=
+		   AIROHA_FOE_STATE_UNBIND ||
+		   FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe.ib1) != type ||
+		   (hwe.ib1 & AIROHA_FOE_IB1_BIND_UDP)) {
 		goto unlock;
-	if (type == PPE_PKT_TYPE_IPV4_HNAPT) {
+	} else if (type == PPE_PKT_TYPE_IPV4_HNAPT) {
 		if (!airoha_ppe_ipv4_tuple_match(&hwe.ipv4.orig_tuple, &tuple, true))
 			goto unlock;
 		entry.ipv4.orig_tuple = hwe.ipv4.orig_tuple;
