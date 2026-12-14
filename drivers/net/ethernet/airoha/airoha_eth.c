@@ -1932,7 +1932,7 @@ static int airoha_qdma_irq_reg_count(struct airoha_qdma *qdma)
 static u32 airoha_qdma_rx_irq_mask(struct airoha_qdma *qdma, int bank)
 {
 	/* The 16-ring QDMA routes RX10..14 through the second IRQ bank. */
-	if (airoha_is(qdma->eth, 7580, 7552) && bank == 1)
+	if (airoha_is(qdma->eth, 7523, 7580, 7552) && bank == 1)
 		return GENMASK(14, 10);
 
 	return RX_IRQ_BANK_PIN_MASK(bank);
