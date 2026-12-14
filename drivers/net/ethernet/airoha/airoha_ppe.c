@@ -3296,7 +3296,7 @@ void airoha_ppe_check_lro(struct airoha_qdma *qdma, struct sk_buff *skb,
 	int i, free_slot = -1;
 
 	if (!ppe || !airoha_is(eth, 7552) || skb->len <= 256 ||
-	    !(skb->dev->features & NETIF_F_LRO) ||
+	    !(skb->dev->features & NETIF_F_GRO_HW) ||
 	    !airoha_fe_get(eth, REG_CDM_LRO_EN(qdma_id + 1),
 			   AN7552_LRO_RXQ_EN_MASK) ||
 	    airoha_ppe_hw_to_sw_idx(ppe, hash, &sw_idx))
