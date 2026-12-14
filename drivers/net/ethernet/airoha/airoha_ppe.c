@@ -3236,7 +3236,8 @@ static bool airoha_ppe_lro_parse(struct sk_buff *skb,
 	       th_off + th.doff * 4 <= end && end <= limit;
 }
 
-static bool airoha_ppe_lro_entry_matches(const struct airoha_foe_entry *entry,
+static bool airoha_ppe_lro_entry_matches(struct airoha_eth *eth,
+					 const struct airoha_foe_entry *entry,
 					 const struct airoha_foe_entry *owner)
 {
 	u32 type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, owner->ib1);
@@ -3249,7 +3250,8 @@ static bool airoha_ppe_lro_entry_matches(const struct airoha_foe_entry *entry,
 		return entry->ipv4.ib2 == owner->ipv4.ib2 &&
 		       !memcmp(&entry->ipv4.orig_tuple, &owner->ipv4.orig_tuple,
 			       sizeof(entry->ipv4.orig_tuple));
-	return entry->ipv6.ib2 == owner->ipv6.ib2 &&
+	return airoha_foe_ipv6_ib2(eth, entry) ==
+	       airoha_foe_ipv6_ib2(eth, owner) &&
 	       !memcmp(&entry->ipv6, &owner->ipv6,
 		       offsetof(struct airoha_foe_ipv6, data));
 }
@@ -3272,7 +3274,7 @@ void airoha_ppe_lro_flush(struct airoha_eth *eth, unsigned int qdma_id)
 			continue;
 		if (airoha_ppe_foe_read_entry_locked(ppe, slot->hash, &entry))
 			continue;
-		if (airoha_ppe_lro_entry_matches(&entry, &slot->entry)) {
+		if (airoha_ppe_lro_entry_matches(eth, &entry, &slot->entry)) {
 			entry.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
 			if (airoha_ppe_foe_commit_entry(ppe, &entry, slot->hash, false))
 				continue;
@@ -3305,9 +3307,9 @@ void airoha_ppe_check_lro(struct airoha_qdma *qdma, struct sk_buff *skb,
 	if (!airoha_ppe_lro_parse(skb, &data, &tuple, &dsfield))
 		return;
 	/* EN7523 also aggregates forwarded flows: the aggregate is a GSO
-	 * skb that is resegmented on egress. Only IPv4 is handled there.
+	 * skb that is resegmented on egress.
 	 */
-	if (airoha_is(eth, 7523) ? tuple.family != AIROHA_PPE_TUPLE_IPV4 :
+	if (!airoha_is(eth, 7523) &&
 	    !airoha_ppe_lro_local_socket(skb->dev, &tuple))
 		return;
 
@@ -3319,7 +3321,8 @@ void airoha_ppe_check_lro(struct airoha_qdma *qdma, struct sk_buff *skb,
 		return;
 	/* CPU delivery must preserve TTL and the ingress source MAC. */
 	entry.ib1 &= ~AIROHA_FOE_IB1_BIND_TTL;
-	if (type == PPE_PKT_TYPE_IPV6_ROUTE_5T)
+	/* EN7523 entries carry the full ingress source MAC instead. */
+	if (type == PPE_PKT_TYPE_IPV6_ROUTE_5T && !airoha_is(eth, 7523))
 		entry.ipv6.l2.src_mac_hi =
 			FIELD_PREP(AIROHA_FOE_MAC_SMAC_ID, 0x10) | data.pppoe.sid;
 
@@ -3337,12 +3340,18 @@ void airoha_ppe_check_lro(struct airoha_qdma *qdma, struct sk_buff *skb,
 	    FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe.ib1) ==
 	    AIROHA_FOE_STATE_INVALID) {
 		/* EN7523 does not learn entries: build the tuple from the skb. */
-		data.v4.src_addr = tuple.v4.src;
-		data.v4.dst_addr = tuple.v4.dst;
 		data.src_port = cpu_to_be16(tuple.src_port);
 		data.dst_port = cpu_to_be16(tuple.dst_port);
-		airoha_ppe_foe_entry_set_ipv4_tuple(&entry, &data, false);
-		entry.ipv4.new_tuple = entry.ipv4.orig_tuple;
+		if (type == PPE_PKT_TYPE_IPV4_HNAPT) {
+			data.v4.src_addr = tuple.v4.src;
+			data.v4.dst_addr = tuple.v4.dst;
+			airoha_ppe_foe_entry_set_ipv4_tuple(&entry, &data, false);
+			entry.ipv4.new_tuple = entry.ipv4.orig_tuple;
+		} else {
+			data.v6.src_addr = tuple.v6.src;
+			data.v6.dst_addr = tuple.v6.dst;
+			airoha_ppe_foe_entry_set_ipv6_tuple(&entry, &data);
+		}
 	} else if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe.ib1) !=
 		   AIROHA_FOE_STATE_UNBIND ||
 		   FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe.ib1) != type ||
@@ -3367,7 +3376,7 @@ void airoha_ppe_check_lro(struct airoha_qdma *qdma, struct sk_buff *skb,
 		if (slot->valid) {
 			if (airoha_ppe_foe_read_entry_locked(ppe, slot->hash, &old))
 				continue;
-			if (airoha_ppe_lro_entry_matches(&old, &slot->entry))
+			if (airoha_ppe_lro_entry_matches(eth, &old, &slot->entry))
 				continue;
 			slot->valid = false;
 		}
@@ -3386,7 +3395,7 @@ void airoha_ppe_check_lro(struct airoha_qdma *qdma, struct sk_buff *skb,
 	if (type == PPE_PKT_TYPE_IPV4_HNAPT)
 		entry.ipv4.ib2 = ib2;
 	else
-		entry.ipv6.ib2 = ib2;
+		airoha_foe_ipv6_ib2(eth, &entry) = ib2;
 	if (!airoha_ppe_foe_commit_entry(ppe, &entry, sw_idx, false)) {
 		ppe->lro[qdma_id][free_slot].entry = entry;
 		ppe->lro[qdma_id][free_slot].hash = sw_idx;
