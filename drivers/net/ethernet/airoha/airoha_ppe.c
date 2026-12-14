@@ -1146,9 +1146,9 @@ static int airoha_ppe_vlan_encode(struct airoha_eth *eth,
 		ib2 = &entry->bridge.ib2;
 		data = &entry->bridge.data;
 	} else if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
-		l2 = &entry->ipv6.l2;
-		ib2 = &entry->ipv6.ib2;
-		data = &entry->ipv6.data;
+		l2 = airoha_foe_ipv6_l2(eth, entry);
+		ib2 = &airoha_foe_ipv6_ib2(eth, entry);
+		data = &airoha_foe_ipv6_data(eth, entry);
 	} else {
 		l2 = &entry->ipv4.l2.common;
 		ib2 = &entry->ipv4.ib2;
@@ -1537,8 +1537,9 @@ static int airoha_ppe_vlan_prepare(struct airoha_ppe *ppe,
 				data = entry->bridge.data;
 				info.gem_port_id = entry->bridge.l2.common.etype;
 			} else if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
-				data = entry->ipv6.data;
-				info.gem_port_id = entry->ipv6.l2.etype;
+				data = airoha_foe_ipv6_data(eth, entry);
+				info.gem_port_id =
+					airoha_foe_ipv6_l2(eth, entry)->etype;
 			} else {
 				data = entry->ipv4.data;
 				info.gem_port_id = entry->ipv4.l2.common.etype;
@@ -2095,9 +2096,9 @@ wlan_done:
 		hwe->bridge.ib2 = val;
 		l2 = &hwe->bridge.l2.common;
 	} else if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
-		hwe->ipv6.data = qdata;
-		hwe->ipv6.ib2 = val;
-		l2 = &hwe->ipv6.l2;
+		airoha_foe_ipv6_data(eth, hwe) = qdata;
+		airoha_foe_ipv6_ib2(eth, hwe) = val;
+		l2 = airoha_foe_ipv6_l2(eth, hwe);
 		l2->etype = ETH_P_IPV6;
 	} else {
 		hwe->ipv4.data = qdata;
@@ -2117,6 +2118,15 @@ wlan_done:
 
 		mac_info = (struct airoha_foe_mac_info *)l2;
 		mac_info->pppoe_id = data->pppoe.sid;
+	} else if (airoha_is(eth, 7523)) {
+		/* EN7523 IPv6 entries carry the source MAC address itself.
+		 * An SMAC table index there is sent as the address
+		 * (00:01:00:00:00:00 for index 1) and the packets are lost.
+		 */
+		l2->src_mac_hi = get_unaligned_be32(data->eth.h_source);
+		hwe->ipv6.en7523.l2.src_mac_lo =
+			get_unaligned_be16(data->eth.h_source + 4);
+		hwe->ipv6.en7523.l2.pppoe_id = data->pppoe.sid;
 	} else {
 		l2->src_mac_hi = FIELD_PREP(AIROHA_FOE_MAC_SMAC_ID, smac_id) |
 				 FIELD_PREP(AIROHA_FOE_MAC_PPPOE_ID,
@@ -2804,10 +2814,16 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
 
 	type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe.ib1);
 	if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
-		memcpy(&hwe.ipv6.l2, &e->data.bridge.l2, sizeof(hwe.ipv6.l2));
-		hwe.ipv6.ib2 = e->data.bridge.ib2;
-		hwe.ipv6.l2.src_mac_hi = FIELD_PREP(AIROHA_FOE_MAC_SMAC_ID,
-						    0xf);
+		if (airoha_is(ppe->eth, 7523)) {
+			/* Full source MAC, as in airoha_ppe_foe_entry_prepare() */
+			hwe.ipv6.en7523.l2 = e->data.bridge.l2;
+		} else {
+			memcpy(&hwe.ipv6.l2, &e->data.bridge.l2,
+			       sizeof(hwe.ipv6.l2));
+			hwe.ipv6.l2.src_mac_hi =
+				FIELD_PREP(AIROHA_FOE_MAC_SMAC_ID, 0xf);
+		}
+		airoha_foe_ipv6_ib2(ppe->eth, &hwe) = e->data.bridge.ib2;
 	} else if (type == PPE_PKT_TYPE_BRIDGE) {
 		hwe.bridge.l2 = e->data.bridge.l2;
 		hwe.bridge.ib2 = e->data.bridge.ib2;
@@ -2820,7 +2836,7 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
 	}
 
 	if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T)
-		hwe.ipv6.data = e->data.bridge.data;
+		airoha_foe_ipv6_data(ppe->eth, &hwe) = e->data.bridge.data;
 	else if (type == PPE_PKT_TYPE_BRIDGE)
 		hwe.bridge.data = e->data.bridge.data;
 	else

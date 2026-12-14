@@ -236,10 +236,11 @@ static int airoha_ppe_debugfs_foe_show(struct seq_file *m, void *private,
 			l2 = &hwe->bridge.l2.common;
 			*((__be16 *)&h_source[4]) = cpu_to_be16(hwe->bridge.l2.src_mac_lo);
 		} else if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
-			data = hwe->ipv6.data;
-			ib2 = hwe->ipv6.ib2;
-			l2 = &hwe->ipv6.l2;
-			*((__be16 *)&h_source[4]) = 0;
+			data = airoha_foe_ipv6_data(ppe->eth, hwe);
+			ib2 = airoha_foe_ipv6_ib2(ppe->eth, hwe);
+			l2 = airoha_foe_ipv6_l2(ppe->eth, hwe);
+			*((__be16 *)&h_source[4]) = airoha_is(ppe->eth, 7523) ?
+				cpu_to_be16(hwe->ipv6.en7523.l2.src_mac_lo) : 0;
 		} else {
 			data = hwe->ipv4.data;
 			ib2 = hwe->ipv4.ib2;
@@ -405,8 +406,8 @@ static int airoha_ppe_debugfs_flows_show(struct seq_file *m, void *private)
 			ib2 = entry->bridge.ib2;
 			data = entry->bridge.data;
 		} else if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
-			ib2 = entry->ipv6.ib2;
-			data = entry->ipv6.data;
+			ib2 = airoha_foe_ipv6_ib2(ppe->eth, entry);
+			data = airoha_foe_ipv6_data(ppe->eth, entry);
 		} else {
 			ib2 = entry->ipv4.ib2;
 			data = entry->ipv4.data;
