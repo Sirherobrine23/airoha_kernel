@@ -1018,6 +1018,10 @@
 	(((_n) < 16) ? 0x0214 + ((_n) << 5) : 0x0e14 + (((_n) - 16) << 5))
 
 #define RX_DELAY_INT_MASK		GENMASK(15, 0)
+/* Raise RX_DONE after PINT frames or PTIME ticks of 20 us; 0 disables each. */
+#define RX_DELAY_INT_PINT_MASK		GENMASK(15, 8)
+#define RX_DELAY_INT_PTIME_MASK		GENMASK(7, 0)
+#define RX_DELAY_INT_TICK_US		20
 
 #define RX_RING_DMA_IDX_MASK		GENMASK(15, 0)
 

@@ -1043,6 +1043,13 @@ struct airoha_qdma {
 
 	DECLARE_BITMAP(qos_channel_map, AIROHA_NUM_QOS_CHANNELS);
 
+	/* RX interrupt coalescing (delay interrupt), shared by every netdev
+	 * on this QDMA: at most rx_coal_frames frames or rx_coal_ticks * 20 us.
+	 * Off (0) until set with ethtool -C.
+	 */
+	u8 rx_coal_frames;
+	u8 rx_coal_ticks;
+
 	/* Legacy DMA start/stop serialization. */
 	struct mutex legacy_lock;
 	struct reserved_mem *fwd_mem;

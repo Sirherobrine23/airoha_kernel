@@ -634,6 +634,22 @@ void airoha_qdma_setup(struct airoha_qdma *qdma, struct airoha_eth *eth,
 	qdma->num_channels = num_channels;
 }
 
+/* Program the RX delay interrupt of every active ring of a modern QDMA. */
+static void airoha_qdma_set_rx_coalesce(struct airoha_qdma *qdma)
+{
+	u32 val = FIELD_PREP(RX_DELAY_INT_PINT_MASK, qdma->rx_coal_frames) |
+		  FIELD_PREP(RX_DELAY_INT_PTIME_MASK, qdma->rx_coal_ticks);
+	int i;
+
+	for (i = 0; i < qdma->eth->soc->rx_ring; i++) {
+		if (!qdma->q_rx[i].ndesc)
+			continue;
+
+		airoha_qdma_rmw(qdma, REG_RX_DELAY_INT_IDX(i),
+				RX_DELAY_INT_MASK, val);
+	}
+}
+
 static void airoha_qdma_skb_meta_init(struct airoha_qdma_skb_meta *meta)
 {
 	memset(meta, 0, sizeof(*meta));
@@ -3523,14 +3539,8 @@ static int airoha_qdma_modern_hw_init(struct airoha_qdma *qdma)
 
 	airoha_qdma_init_qos(qdma);
 
-	/* disable qdma rx delay interrupt */
-	for (i = 0; i < qdma->eth->soc->rx_ring; i++) {
-		if (!qdma->q_rx[i].ndesc)
-			continue;
-
-		airoha_qdma_clear(qdma, REG_RX_DELAY_INT_IDX(i),
-				  RX_DELAY_INT_MASK);
-	}
+	/* RX interrupt coalescing through the QDMA delay interrupt */
+	airoha_qdma_set_rx_coalesce(qdma);
 
 	/* EN7523: block on congestion; dropping costs TCP retransmits. */
 	if (airoha_is(qdma->eth, 7523))
@@ -8120,7 +8130,74 @@ airoha_ethtool_get_module_eeprom_by_page(struct net_device *netdev,
 	return -EOPNOTSUPP;
 }
 
+static int airoha_ethtool_get_coalesce(struct net_device *netdev,
+				       struct ethtool_coalesce *ec,
+				       struct kernel_ethtool_coalesce *kec,
+				       struct netlink_ext_ack *extack)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+	struct airoha_qdma *qdma;
+
+	rcu_read_lock();
+	qdma = rcu_dereference(dev->qdma);
+	if (qdma) {
+		ec->rx_coalesce_usecs = qdma->rx_coal_ticks *
+					RX_DELAY_INT_TICK_US;
+		ec->rx_max_coalesced_frames = qdma->rx_coal_frames;
+	}
+	rcu_read_unlock();
+
+	return 0;
+}
+
+static int airoha_ethtool_set_coalesce(struct net_device *netdev,
+				       struct ethtool_coalesce *ec,
+				       struct kernel_ethtool_coalesce *kec,
+				       struct netlink_ext_ack *extack)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+	u32 max_usecs = FIELD_MAX(RX_DELAY_INT_PTIME_MASK) *
+			RX_DELAY_INT_TICK_US;
+	struct airoha_qdma *qdma;
+
+	if (airoha_shared_irq(dev->eth))
+		return -EOPNOTSUPP;
+
+	if (ec->rx_coalesce_usecs > max_usecs) {
+		NL_SET_ERR_MSG_FMT_MOD(extack, "rx-usecs is at most %u",
+				       max_usecs);
+		return -EINVAL;
+	}
+	if (ec->rx_max_coalesced_frames > FIELD_MAX(RX_DELAY_INT_PINT_MASK)) {
+		NL_SET_ERR_MSG_FMT_MOD(extack, "rx-frames is at most %lu",
+				       FIELD_MAX(RX_DELAY_INT_PINT_MASK));
+		return -EINVAL;
+	}
+	/* A frame limit alone could hold a quiet ring's frames forever. */
+	if (ec->rx_max_coalesced_frames && !ec->rx_coalesce_usecs) {
+		NL_SET_ERR_MSG_MOD(extack, "rx-frames needs rx-usecs as well");
+		return -EINVAL;
+	}
+
+	rcu_read_lock();
+	qdma = rcu_dereference(dev->qdma);
+	if (qdma) {
+		/* The setting is per QDMA, so it applies to every netdev on it. */
+		qdma->rx_coal_frames = ec->rx_max_coalesced_frames;
+		qdma->rx_coal_ticks = DIV_ROUND_UP(ec->rx_coalesce_usecs,
+						   RX_DELAY_INT_TICK_US);
+		airoha_qdma_set_rx_coalesce(qdma);
+	}
+	rcu_read_unlock();
+
+	return qdma ? 0 : -ENODEV;
+}
+
 static const struct ethtool_ops airoha_ethtool_ops = {
+	.supported_coalesce_params = ETHTOOL_COALESCE_RX_USECS |
+				     ETHTOOL_COALESCE_RX_MAX_FRAMES,
+	.get_coalesce		= airoha_ethtool_get_coalesce,
+	.set_coalesce		= airoha_ethtool_set_coalesce,
 	.get_drvinfo		= airoha_eth_get_drvinfo,
 	.get_sset_count		= airoha_get_sset_count,
 	.get_strings		= airoha_get_strings,
