@@ -13,6 +13,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
+#include <net/xpon/diag.h>
 
 #include "internal.h"
 
@@ -24,15 +25,21 @@ static void omci_bump_sync(struct xpon_omci_ctx *ctx)
 }
 
 static void omci_send_pdu(struct xpon_omci_ctx *ctx, u8 *pdu, size_t len,
-			  u16 port_id, bool extended)
+			  u16 port_id, bool extended, bool faked, u8 orig_rc)
 {
+	u16 gem = port_id ? port_id : ctx->omcc_gem_port;
+
+	dev_dbg(ctx->xpon->parent,
+		"xpon%u: OMCI_TX len=%zu gem=%u ext=%u pdu=%*phN\n",
+		ctx->xpon->id, len, gem, extended, (int)min_t(size_t, len, 64),
+		pdu);
+	xpon_diag_omci_tx(ctx->xpon, gem, pdu, len, faked, orig_rc);
 	/*
 	 * GPON MAC hardware appends the 4-byte OMCI CRC-32 / MIC on transmit
 	 * when QDMA_ETH_TXMSG_OAM_MASK is set, so pass 44-byte baseline PDUs
 	 * and (10 + body_len)-byte extended PDUs without a trailing MIC.
 	 */
-	xpon_ctrl_tx(&ctx->xpon->omci_chan, pdu, len,
-		     port_id ? port_id : ctx->omcc_gem_port,
+	xpon_ctrl_tx(&ctx->xpon->omci_chan, pdu, len, gem,
 		     XPON_CTRL_F_OMCI | (extended ? XPON_CTRL_F_EXTENDED : 0));
 }
 
@@ -77,6 +84,8 @@ static void omci_note_fake_response(struct xpon_omci_ctx *ctx, u8 mt,
 		omci_find_class_profile(ctx->profile_effective, class_id);
 
 	ctx->fake_responses++;
+	ctx->last_faked = true;
+	ctx->last_orig_rc = orig_rc;
 	dev_dbg(ctx->xpon->parent,
 		"xpon%u: OMCI fake OK: mt=%u class=%u(%s) inst=0x%04x orig_rc=%u (profile=%s fake=%u perm=%u)\n",
 		ctx->xpon->id, mt, class_id,
@@ -140,7 +149,7 @@ static void omci_send_ani_g_test_result(struct xpon_omci_ctx *ctx,
 	body[12] = OMCI_ANI_G_TEST_TEMPERATURE;
 	put_unaligned_be16((u16)temp_256, &body[13]);
 
-	omci_send_pdu(ctx, pdu, pdu_len, port_id, extended);
+	omci_send_pdu(ctx, pdu, pdu_len, port_id, extended, false, 0);
 }
 
 static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
@@ -153,6 +162,8 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 	u8 mt_byte, mt, dev_id, onu_type, cfg_veip_slot;
 	bool extended, ar, permissive, fake, became_op = false;
 	bool send_ani_g_test_res = false;
+	bool rsp_faked = false;
+	u8 rsp_orig_rc = 0;
 	const u8 *content;
 	size_t content_len, rsp_max, rsp_len;
 	u8 *rsp;
@@ -168,6 +179,12 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 	dev_id = req[3];
 	class_id = get_unaligned_be16(&req[4]);
 	entity_id = get_unaligned_be16(&req[6]);
+
+	xpon_diag_omci_rx(xpon, port_id, req, req_len);
+	dev_dbg(xpon->parent,
+		"xpon%u: OMCI_RX len=%zu gem=%u tid=0x%04x mt=0x%02x class=%u inst=0x%04x pdu=%*phN\n",
+		xpon->id, req_len, port_id, tid, mt_byte, class_id, entity_id,
+		(int)min_t(size_t, req_len, 64), req);
 
 	extended = (dev_id == XPON_OMCI_EXTENDED_DEV_ID);
 	if (extended) {
@@ -209,8 +226,11 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 		ctx->duplicates++;
 		memcpy(rsp, ctx->last_rsp, ctx->last_rsp_len);
 		rsp_len = ctx->last_rsp_len;
+		rsp_faked = ctx->last_faked;
+		rsp_orig_rc = ctx->last_orig_rc;
 		mutex_unlock(&ctx->lock);
-		omci_send_pdu(ctx, rsp, rsp_len, port_id, extended);
+		omci_send_pdu(ctx, rsp, rsp_len, port_id, extended,
+			      rsp_faked, rsp_orig_rc);
 		if (mt == OMCI_MT_TEST && class_id == OMCI_ME_ANI_G &&
 		    rsp[extended ? XPON_OMCI_EXT_HDR_LEN : 8] == OMCI_RC_OK)
 			omci_send_ani_g_test_result(ctx, tid, mt_byte, dev_id,
@@ -240,6 +260,8 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 	}
 
 	*rc_out = OMCI_RC_OK;
+	ctx->last_faked = false;
+	ctx->last_orig_rc = 0;
 
 	if (onu_type == XPON_ONU_TYPE_HGU &&
 	    cfg_veip_slot == XPON_VEIP_SLOT_AUTO &&
@@ -588,13 +610,16 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 	ctx->last_valid = true;
 	ctx->last_rsp_len = rsp_len;
 	memcpy(ctx->last_rsp, rsp, rsp_len);
+	rsp_faked = ctx->last_faked;
+	rsp_orig_rc = ctx->last_orig_rc;
 
 	mutex_unlock(&ctx->lock);
 
 	if (became_op)
 		xpon_set_omci_operational(xpon, true);
 
-	omci_send_pdu(ctx, rsp, rsp_len, port_id, extended);
+	omci_send_pdu(ctx, rsp, rsp_len, port_id, extended,
+		      rsp_faked, rsp_orig_rc);
 	if (send_ani_g_test_res)
 		omci_send_ani_g_test_result(ctx, tid, mt_byte, dev_id,
 					    entity_id, port_id, extended);
@@ -800,7 +825,7 @@ int xpon_omci_send_dying_gasp(struct xpon_device *xpon)
 	pdu[8] = BIT(7); /* Alarm 0: Equipment/Powering alarm */
 	pdu[43] = 0x28;
 
-	omci_send_pdu(ctx, pdu, sizeof(pdu), omcc_gem_port, false);
+	omci_send_pdu(ctx, pdu, sizeof(pdu), omcc_gem_port, false, false, 0);
 	return 0;
 }
 

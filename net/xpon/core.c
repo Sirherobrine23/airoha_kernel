@@ -8,6 +8,7 @@
  */
 
 #include <linux/bob.h>
+#include <linux/ctype.h>
 #include <linux/err.h>
 #include <linux/etherdevice.h>
 #include <linux/idr.h>
@@ -17,12 +18,131 @@
 #include <linux/rtnetlink.h>
 #include <linux/slab.h>
 #include <net/xpon.h>
+#include <net/xpon/diag.h>
 
 #include "internal.h"
 
 static DEFINE_IDA(xpon_ida);
 static DEFINE_MUTEX(xpon_list_lock);
 static LIST_HEAD(xpon_devices);
+
+const struct xpon_diag_ops __rcu *xpon_diag_ops;
+EXPORT_SYMBOL_GPL(xpon_diag_ops);
+
+static DEFINE_MUTEX(xpon_diag_lock);
+
+int xpon_diag_register(const struct xpon_diag_ops *ops)
+{
+	if (!ops)
+		return -EINVAL;
+	mutex_lock(&xpon_diag_lock);
+	if (rcu_dereference_protected(xpon_diag_ops,
+				      lockdep_is_held(&xpon_diag_lock))) {
+		mutex_unlock(&xpon_diag_lock);
+		return -EBUSY;
+	}
+	rcu_assign_pointer(xpon_diag_ops, ops);
+	mutex_unlock(&xpon_diag_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(xpon_diag_register);
+
+void xpon_diag_unregister(const struct xpon_diag_ops *ops)
+{
+	mutex_lock(&xpon_diag_lock);
+	if (rcu_dereference_protected(xpon_diag_ops,
+				      lockdep_is_held(&xpon_diag_lock)) == ops)
+		RCU_INIT_POINTER(xpon_diag_ops, NULL);
+	mutex_unlock(&xpon_diag_lock);
+	synchronize_rcu();
+}
+EXPORT_SYMBOL_GPL(xpon_diag_unregister);
+
+ssize_t xpon_diag_dump_devices(char *buf, size_t len, bool mask_secrets)
+{
+	struct xpon_device *xpon;
+	ssize_t pos = 0;
+
+	mutex_lock(&xpon_list_lock);
+	list_for_each_entry(xpon, &xpon_devices, list) {
+		struct xpon_ploam_status pst = {};
+		struct xpon_omci_status ost = {};
+		struct xpon_identity id = {};
+		struct xpon_tcont_info *t;
+		struct xpon_gem_info *g;
+		unsigned long idx;
+
+		xpon_ploam_get_status(xpon, &pst);
+		xpon_omci_get_status(xpon, &ost);
+		xpon_device_get_identity(xpon, &id);
+
+		struct net_device *ndev = xpon_device_netdev(xpon);
+		char sn_buf[24];
+
+		if (mask_secrets) {
+			strscpy(sn_buf, "[masked]", sizeof(sn_buf));
+		} else if (id.valid & XPON_ID_F_SN) {
+			if (isprint(id.serial_number[0]) &&
+			    isprint(id.serial_number[1]) &&
+			    isprint(id.serial_number[2]) &&
+			    isprint(id.serial_number[3]))
+				scnprintf(sn_buf, sizeof(sn_buf),
+					  "%.4s%02X%02X%02X%02X",
+					  id.serial_number,
+					  id.serial_number[4],
+					  id.serial_number[5],
+					  id.serial_number[6],
+					  id.serial_number[7]);
+			else
+				scnprintf(sn_buf, sizeof(sn_buf), "%8phN",
+					  id.serial_number);
+		} else {
+			strscpy(sn_buf, "(unset)", sizeof(sn_buf));
+		}
+
+		pos += scnprintf(buf + pos, len - pos,
+				 "=== xpon%u (%s) ===\n"
+				 "state=O%u onu_id=%u eqd=%u to1_fails=%u ploam_rx=%u ploam_tx=%u\n"
+				 "omci_owner=%s channel_up=%u operational=%u omcc=%u mib_sync=%u mib_objects=%u\n"
+				 "profile=%s quirks=0x%x olt_vendor=%.4s rx=%llu tx=%llu rsp=%llu dup=%llu unsup=%llu fake=%llu\n"
+				 "serial=%s vendor=%.4s equip=%.20s hw=%.14s sw0=%.14s sw1=%.14s\n",
+				 xpon->id,
+				 ndev ? netdev_name(ndev) : "xpon",
+				 pst.state, pst.onu_id, pst.eqd, pst.to1_failures,
+				 pst.rx_messages, pst.tx_messages,
+				 xpon_ctrl_owner_name(ost.owner),
+				 ost.channel_up, ost.operational,
+				 ost.omcc_gem_port, ost.mib_sync,
+				 ost.mib_objects,
+				 xpon_omci_profile_name(ost.profile_effective),
+				 ost.profile_quirks,
+				 ost.olt_g.vendor_id[0] ? ost.olt_g.vendor_id : "none",
+				 ost.rx_packets, ost.tx_packets,
+				 ost.responses, ost.duplicates,
+				 ost.unsupported, ost.fake_responses,
+				 sn_buf,
+				 id.vendor_id, id.equipment_id,
+				 id.hw_version, id.sw_version[0],
+				 id.sw_version[1]);
+
+		mutex_lock(&xpon->prov_lock);
+		xa_for_each(&xpon->tconts, idx, t)
+			pos += scnprintf(buf + pos, len - pos,
+					 "  T-CONT alloc=%u slot=%u me=0x%04x active=%u gems=%u\n",
+					 t->alloc_id, t->hw_slot, t->me_id,
+					 t->hw_active, t->gem_count);
+		xa_for_each(&xpon->gems, idx, g)
+			pos += scnprintf(buf + pos, len - pos,
+					 "  GEM port=%u alloc=%u dir=%u enc=%u\n",
+					 g->gem_port_id, g->tcont_alloc_id,
+					 g->direction,
+					 g->crypto.status != XPON_UAPI_CRYPTO_OFF);
+		mutex_unlock(&xpon->prov_lock);
+	}
+	mutex_unlock(&xpon_list_lock);
+	return pos;
+}
+EXPORT_SYMBOL_GPL(xpon_diag_dump_devices);
 
 const char *xpon_readiness_name(enum xpon_hw_readiness r)
 {
@@ -713,7 +833,7 @@ static void xpon_update_optical_signal(struct xpon_device *xpon,
 	struct bob_device *bob = xpon_active_bob(xpon);
 	struct xpon_phy_status pst = {};
 	struct bob_state bs = {};
-	bool los, sd;
+	bool los, sd, prev_los, cur_carrier;
 	unsigned long flags;
 
 	if (!st && xpon->phy && !xpon_phy_get_status(xpon->phy, &pst))
@@ -727,9 +847,19 @@ static void xpon_update_optical_signal(struct xpon_device *xpon,
 	sd = !los;
 
 	spin_lock_irqsave(&xpon->state_lock, flags);
+	prev_los = xpon->state.los;
+	cur_carrier = xpon->state.carrier;
 	xpon->state.los = los;
 	xpon->state.signal_detect = sd;
 	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+	if (los != prev_los) {
+		struct xpon_optical_telemetry telem = {};
+
+		xpon_optical_get_telemetry(xpon, &telem);
+		xpon_diag_link(xpon, los, cur_carrier,
+			       telem.rx_power_nw, telem.tx_power_nw);
+	}
 
 	if (xpon_mode_is_itu(xpon))
 		xpon_ploam_notify_signal(xpon, sd);
@@ -865,12 +995,18 @@ void xpon_sync_netdev_state(struct xpon_device *xpon)
 	xpon->state.dormant = false;
 	spin_unlock_irqrestore(&xpon->state_lock, flags);
 
-	if (carrier != prev_carrier)
+	if (carrier != prev_carrier) {
+		struct xpon_optical_telemetry telem = {};
+
 		dev_dbg(xpon->parent,
-			 "xpon%u: link %s (reg=%s omci=%u rules=%u)\n",
-			 xpon->id, carrier ? "up" : "down",
-			 xpon_registration_name(st.registration),
-			 omci_op, rules);
+			"xpon%u: link %s (reg=%s omci=%u rules=%u)\n",
+			xpon->id, carrier ? "up" : "down",
+			xpon_registration_name(st.registration),
+			omci_op, rules);
+		xpon_optical_get_telemetry(xpon, &telem);
+		xpon_diag_link(xpon, st.los, carrier,
+			       telem.rx_power_nw, telem.tx_power_nw);
+	}
 
 	xpon_netdev_update_carrier(xpon);
 	xpon_endpoints_update_carrier(xpon);

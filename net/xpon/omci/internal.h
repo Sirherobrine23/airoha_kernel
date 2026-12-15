@@ -71,6 +71,8 @@ struct xpon_omci_ctx {
 	/* Last transaction duplicate cache */
 	u16 last_tid;
 	bool last_valid;
+	bool last_faked;
+	u8 last_orig_rc;
 	u8 last_rsp[XPON_OMCI_PDU_MAX];
 	size_t last_rsp_len;
 

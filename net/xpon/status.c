@@ -5,6 +5,7 @@
  */
 
 #include <linux/slab.h>
+#include <net/xpon/diag.h>
 
 #include "internal.h"
 
@@ -116,15 +117,19 @@ int xpon_tcont_set(struct xpon_device *xpon, u16 alloc_id, u16 me_id,
 	mutex_lock(&xpon->prov_lock);
 	t = xa_load(&xpon->tconts, alloc_id);
 	if (!valid) {
+		u16 old_me_id;
+
 		if (!t) {
 			mutex_unlock(&xpon->prov_lock);
 			return 0;
 		}
+		old_me_id = t->me_id;
 		if (xpon->ops->set_tcont)
 			ret = xpon->ops->set_tcont(xpon, t->hw_slot, alloc_id, false);
 		xa_erase(&xpon->tconts, alloc_id);
 		kfree(t);
 		mutex_unlock(&xpon->prov_lock);
+		xpon_diag_tcont(xpon, alloc_id, old_me_id, false);
 		xpon_queue_event(xpon, XPON_EVENT_TCONT);
 		return ret;
 	}
@@ -161,6 +166,7 @@ int xpon_tcont_set(struct xpon_device *xpon, u16 alloc_id, u16 me_id,
 	}
 	mutex_unlock(&xpon->prov_lock);
 
+	xpon_diag_tcont(xpon, alloc_id, me_id, true);
 	xpon_queue_event(xpon, XPON_EVENT_TCONT);
 	return ret;
 }
@@ -171,6 +177,9 @@ int xpon_gem_set(struct xpon_device *xpon, const struct xpon_gem_info *gem,
 {
 	struct xpon_gem_info *entry;
 	struct xpon_tcont_info *t;
+	u16 gem_port_id, alloc_id;
+	bool encrypted;
+	u8 dir;
 	int ret = 0;
 
 	if (!xpon || !gem)
@@ -191,6 +200,7 @@ int xpon_gem_set(struct xpon_device *xpon, const struct xpon_gem_info *gem,
 		xa_erase(&xpon->gems, gem->gem_port_id);
 		kfree(entry);
 		mutex_unlock(&xpon->prov_lock);
+		xpon_diag_gem(xpon, gem->gem_port_id, 0, 0, false, false);
 		xpon_queue_event(xpon, XPON_EVENT_GEM);
 		return ret;
 	}
@@ -242,8 +252,13 @@ int xpon_gem_set(struct xpon_device *xpon, const struct xpon_gem_info *gem,
 	} else {
 		entry->hw_active = true;
 	}
+	gem_port_id = entry->gem_port_id;
+	alloc_id = entry->tcont_alloc_id;
+	dir = entry->direction;
+	encrypted = (entry->crypto.status == XPON_UAPI_CRYPTO_ACTIVE);
 	mutex_unlock(&xpon->prov_lock);
 
+	xpon_diag_gem(xpon, gem_port_id, alloc_id, dir, encrypted, true);
 	xpon_queue_event(xpon, XPON_EVENT_GEM);
 	return ret;
 }

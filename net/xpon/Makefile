@@ -27,3 +27,6 @@ xpon-$(CONFIG_XPON_OMCI) += \
 xpon-$(CONFIG_XPON_OAM) += \
 	oam/core.o \
 	oam/ctc.o
+
+obj-$(CONFIG_XPON_DIAG) += xpon-diag.o
+xpon-diag-y := diag.o

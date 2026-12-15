@@ -13,6 +13,8 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 
+#include <net/xpon/diag.h>
+
 #include "internal.h"
 
 static void xpon_ctrl_kernel_rx_work(struct work_struct *work)
@@ -136,6 +138,17 @@ void xpon_ctrl_rx(struct xpon_ctrl_channel *ch, struct sk_buff *skb,
 	if (!ch || !skb)
 		return;
 
+	if (ch->is_omci) {
+		xpon_diag_frame(ch->xpon, false, XPON_DIAG_FRAME_OMCI,
+				port_id, NULL, skb->len, skb);
+		if (owner != XPON_CTRL_OWNER_KERNEL && skb_headlen(skb) >= 10)
+			xpon_diag_omci_rx(ch->xpon, port_id, skb->data,
+					  skb_headlen(skb));
+	} else {
+		xpon_diag_frame(ch->xpon, false, XPON_DIAG_FRAME_EPON_OAM,
+				port_id, NULL, skb->len, skb);
+	}
+
 	seq = atomic64_inc_return(&ch->sequence);
 	atomic64_inc(&ch->rx_packets);
 	atomic64_add(skb->len, &ch->rx_bytes);
@@ -218,6 +231,17 @@ int xpon_ctrl_tx(struct xpon_ctrl_channel *ch, const void *data, size_t len,
 	if (ret) {
 		atomic64_inc(&ch->tx_errors);
 		return ret;
+	}
+
+	if (ch->is_omci) {
+		xpon_diag_frame(ch->xpon, true, XPON_DIAG_FRAME_OMCI,
+				port_id, data, len, NULL);
+		if (READ_ONCE(ch->owner) != XPON_CTRL_OWNER_KERNEL)
+			xpon_diag_omci_tx(ch->xpon, port_id, data, len,
+					  false, 0);
+	} else {
+		xpon_diag_frame(ch->xpon, true, XPON_DIAG_FRAME_EPON_OAM,
+				port_id, data, len, NULL);
 	}
 
 	atomic64_inc(&ch->tx_packets);

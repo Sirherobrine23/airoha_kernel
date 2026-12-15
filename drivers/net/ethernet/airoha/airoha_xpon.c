@@ -34,6 +34,7 @@
 #include <linux/timer.h>
 #include <linux/workqueue.h>
 #include <net/xpon.h>
+#include <net/xpon/diag.h>
 #include <net/xpon/ploam.h>
 #include <net/xpon/ploam_msg.h>
 
@@ -644,6 +645,8 @@ static int gpon_ploam_send_up(struct xpon_device *xpon,
 				get_unaligned_be32(body + i * 4));
 	}
 	spin_unlock_irqrestore(&p->ploam_tx_lock, flags);
+	xpon_diag_frame(xpon, true, XPON_DIAG_FRAME_GPON_PLOAM,
+			msg->onu_id, body, sizeof(body), NULL);
 	return 0;
 }
 
@@ -903,8 +906,13 @@ static void gpon_irq_work_fn(struct work_struct *work)
 	while (READ_ONCE(p->ploam_tail) != READ_ONCE(p->ploam_head)) {
 		u16 tail = p->ploam_tail;
 		struct gpon_ploam_msg msg = p->ploam_q[tail];
+		u8 raw[GPON_PLOAM_BODY_LEN];
 
 		smp_store_release(&p->ploam_tail, (tail + 1) & 127);
+		if (gpon_ploam_build(raw, sizeof(raw), &msg) >= 0)
+			xpon_diag_frame(p->xpon, false,
+					XPON_DIAG_FRAME_GPON_PLOAM,
+					msg.onu_id, raw, sizeof(raw), NULL);
 		xpon_ploam_gpon_rx(p->xpon, &msg);
 	}
 
@@ -1164,6 +1172,9 @@ static int xgs_ploam_send_up(struct xpon_device *xpon,
 	airoha_xgspon_fifo_encode(words, body, !!kidx);
 	for (i = 0; i < XGSPON_MAC_TX_WORDS; i++)
 		xgs_wr(p, XGSPON_MAC_PLOAMU_WDATA, words[i]);
+	xpon_diag_frame(xpon, true, XPON_DIAG_FRAME_XGS_PLOAM,
+			get_unaligned_be16(body), body, XGSPON_PLOAM_BODY_LEN,
+			NULL);
 	return 0;
 }
 
@@ -1218,6 +1229,9 @@ static void xgs_irq_work_fn(struct work_struct *work)
 		for (i = 0; i < XGSPON_MAC_RX_WORDS; i++)
 			words[i] = xgs_rr(p, XGSPON_MAC_PLOAMD_RDATA);
 		airoha_xgspon_fifo_decode(body, words);
+		xpon_diag_frame(p->xpon, false, XPON_DIAG_FRAME_XGS_PLOAM,
+				get_unaligned_be16(body), body, sizeof(body),
+				NULL);
 		xpon_ploam_xgs_rx(p->xpon, body, sizeof(body), p->xgs_keys_ready);
 	}
 }

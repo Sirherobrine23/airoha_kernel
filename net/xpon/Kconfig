@@ -32,4 +32,20 @@ config XPON_OAM
 	  FSM, pluggable OUI extensions (including CTC 2.1/3.0), and runtime
 	  ownership switching to Generic Netlink or Sysfs Agent.
 
+config XPON_DIAG
+	tristate "Passive loadable xPON/PLOAM/OMCI diagnostics module"
+	depends on DEBUG_FS
+	default m
+	help
+	  Optional loadable kernel module (xpon-diag.ko) that passively taps
+	  PLOAM RX/TX, O-state transitions, OMCI RX/TX (with decoded names
+	  and hex PDU dumps), and T-CONT/GEM provisioning into a debugfs
+	  ring buffer (/sys/kernel/debug/xpon-diag/trace) with zero overhead
+	  when unloaded.
+
+	  Load with monitor=1 to create xponmon-rx and xponmon-tx for
+	  capturing OMCI and software-visible Airoha GPON/XGS-PON PLOAM
+	  frames with packet sockets. The captures contain raw payloads,
+	  which may include PON credentials and key material.
+
 endif # XPON

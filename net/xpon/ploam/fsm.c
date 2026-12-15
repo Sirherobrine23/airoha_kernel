@@ -14,6 +14,7 @@
 #include <linux/string.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
+#include <net/xpon/diag.h>
 
 #include "../internal.h"
 
@@ -162,6 +163,7 @@ static void ploam_gpon_set_state_locked(struct xpon_device *xpon,
 		dev_dbg(xpon->parent, "xpon%u: GPON state -> O%u\n",
 			xpon->id, st);
 
+	xpon_diag_ploam_state(xpon, false, prev, st, p->onu_id, p->eqd);
 	xpon_report_registration(xpon, gpon_to_reg_state(st));
 }
 
@@ -218,8 +220,11 @@ static void ploam_gpon_send_ack_locked(struct xpon_device *xpon,
 		"xpon%u: PLOAM_TX ack onu=%u msg_id=0x%02x content=%10phN\n",
 		xpon->id, ack.onu_id, ack.msg_id, ack.content);
 	/* ITU-T G.984.3 Table 9-3 requires Acknowledge to be repeated 3x. */
-	if (!hops->gpon_send_upstream(xpon, &ack, 3))
+	if (!hops->gpon_send_upstream(xpon, &ack, 3)) {
 		xpon->ploam.tx_messages += 3;
+		xpon_diag_ploam_tx(xpon, false, ack.onu_id, ack.msg_id, 0,
+				   ack.content, GPON_PLOAM_CONTENT_LEN, 3);
+	}
 }
 
 static void ploam_xgs_set_state_locked(struct xpon_device *xpon,
@@ -251,6 +256,7 @@ static void ploam_xgs_set_state_locked(struct xpon_device *xpon,
 		dev_info(xpon->parent, "xpon%u: XGS-PON O5 operational (ONU-ID=%u)\n",
 			 xpon->id, p->onu_id);
 
+	xpon_diag_ploam_state(xpon, true, prev, st, p->onu_id, p->eqd);
 	xpon_report_registration(xpon, xgs_to_reg_state(st));
 }
 
@@ -272,8 +278,11 @@ static void ploam_xgs_send_ack_locked(struct xpon_device *xpon, u8 seq_no,
 	if (xgspon_ploam_up_build(body, sizeof(body), &up) < 0)
 		return;
 
-	if (!hops->xgs_send_upstream(xpon, body, xpon->ploam.xgs_keys_ready))
+	if (!hops->xgs_send_upstream(xpon, body, xpon->ploam.xgs_keys_ready)) {
 		xpon->ploam.tx_messages++;
+		xpon_diag_ploam_tx(xpon, true, up.onu_id, up.msg_id, up.seq_no,
+				   body + 4, XGSPON_PLOAM_CONTENT_LEN, 1);
+	}
 }
 
 static void ploam_to1_work(struct work_struct *work)
@@ -518,6 +527,12 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 		return;
 	}
 
+	xpon_diag_ploam_rx(xpon, false, p->state, msg->onu_id, msg->msg_id, 0,
+			   msg->content, GPON_PLOAM_CONTENT_LEN);
+	dev_dbg(xpon->parent,
+		"xpon%u: PLOAM_RX state=O%u onu=%u msg_id=0x%02x content=%10phN\n",
+		xpon->id, p->state, msg->onu_id, msg->msg_id, msg->content);
+
 	/* Emergency stop only accepts Disable_SN (participate) */
 	if (p->state == GPON_O7_EMERGENCY_STOP &&
 	    msg->msg_id != GPON_PLOAM_DOWN_DISABLE_SN) {
@@ -718,8 +733,12 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 			rsp.onu_id = p->onu_id;
 			rsp.msg_id = GPON_PLOAM_UP_PASSWORD;
 			memcpy(rsp.content, id.password, XPON_PASSWORD_LEN);
-			if (!hops->gpon_send_upstream(xpon, &rsp, 3))
+			if (!hops->gpon_send_upstream(xpon, &rsp, 3)) {
 				p->tx_messages += 3;
+				xpon_diag_ploam_tx(xpon, false, rsp.onu_id,
+						   rsp.msg_id, 0, rsp.content,
+						   GPON_PLOAM_CONTENT_LEN, 3);
+			}
 		}
 		dev_dbg(xpon->parent,
 			"xpon%u: GPON Request_Password (onu=%u password=%s)\n",
@@ -844,14 +863,22 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 			rsp.content[0] = send_idx;
 			rsp.content[1] = 0;
 			memcpy(&rsp.content[2], &p->aes_key[0], 8);
-			if (!hops->gpon_send_upstream(xpon, &rsp, 3))
+			if (!hops->gpon_send_upstream(xpon, &rsp, 3)) {
 				p->tx_messages += 3;
+				xpon_diag_ploam_tx(xpon, false, rsp.onu_id,
+						   rsp.msg_id, 0, rsp.content,
+						   GPON_PLOAM_CONTENT_LEN, 3);
+			}
 
 			/* Fragment 1: bytes 8..15 */
 			rsp.content[1] = 1;
 			memcpy(&rsp.content[2], &p->aes_key[8], 8);
-			if (!hops->gpon_send_upstream(xpon, &rsp, 3))
+			if (!hops->gpon_send_upstream(xpon, &rsp, 3)) {
 				p->tx_messages += 3;
+				xpon_diag_ploam_tx(xpon, false, rsp.onu_id,
+						   rsp.msg_id, 0, rsp.content,
+						   GPON_PLOAM_CONTENT_LEN, 3);
+			}
 		}
 		p->active_key_index ^= 1;
 
@@ -1091,6 +1118,9 @@ int xpon_ploam_xgs_rx(struct xpon_device *xpon, const void *body, size_t len,
 	}
 
 	p->rx_messages++;
+	xpon_diag_ploam_rx(xpon, true, p->state, msg.onu_id, msg.msg_id,
+			   msg.seq_no, (const u8 *)body + 4,
+			   len > 4 ? len - 4 : 0);
 
 	if (p->state == XGSPON_O7 &&
 	    msg.msg_id != XGSPON_PLOAM_DOWN_DISABLE_SN) {
@@ -1216,8 +1246,13 @@ int xpon_ploam_xgs_rx(struct xpon_device *xpon, const void *body, size_t len,
 		up.key_report = rep;
 		if (xgspon_ploam_up_build(tx_body, sizeof(tx_body), &up) > 0) {
 			if (!hops->xgs_send_upstream(xpon, tx_body,
-						     p->xgs_keys_ready))
+						     p->xgs_keys_ready)) {
 				p->tx_messages++;
+				xpon_diag_ploam_tx(xpon, true, up.onu_id,
+						   up.msg_id, up.seq_no,
+						   tx_body + 4,
+						   XGSPON_PLOAM_CONTENT_LEN, 1);
+			}
 		}
 
 		p->active_key_index = rep.index;
@@ -1330,6 +1365,8 @@ int xpon_ploam_xgs_serial_number(struct xpon_device *xpon, u32 random_delay)
 		mutex_lock(&xpon->ploam.lock);
 		xpon->ploam.tx_messages++;
 		mutex_unlock(&xpon->ploam.lock);
+		xpon_diag_ploam_tx(xpon, true, up.onu_id, up.msg_id, up.seq_no,
+				   body + 4, XGSPON_PLOAM_CONTENT_LEN, 1);
 	}
 	return ret;
 }
@@ -1359,8 +1396,12 @@ int xpon_ploam_xgs_registration(struct xpon_device *xpon, u8 seq_no)
 	ret = xgspon_ploam_up_build(body, sizeof(body), &up);
 	if (ret >= 0) {
 		ret = hops->xgs_send_upstream(xpon, body, false);
-		if (!ret)
+		if (!ret) {
 			xpon->ploam.tx_messages++;
+			xpon_diag_ploam_tx(xpon, true, up.onu_id, up.msg_id,
+					   up.seq_no, body + 4,
+					   XGSPON_PLOAM_CONTENT_LEN, 1);
+		}
 	}
 	mutex_unlock(&xpon->ploam.lock);
 	return ret;
