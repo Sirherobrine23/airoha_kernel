@@ -513,14 +513,51 @@ struct airoha_foe_ipv6 {
 		u32 ports;
 	};
 
-	u32 data;
+	union {
+		struct {
+			u32 data;
 
-	u32 ib2;
+			u32 ib2;
 
-	struct airoha_foe_mac_info_common l2;
+			struct airoha_foe_mac_info_common l2;
 
-	u32 meter;
+			u32 meter;
+		};
+		/* EN7523 keeps three 6RD words before data and stores
+		 * the full source MAC address instead of an SMAC index.
+		 */
+		struct {
+			u32 rsv[3];
+			u32 data;
+			u32 ib2;
+			struct airoha_foe_mac_info_common l2;
+			u16 pppoe_id;
+			u16 src_mac_lo;
+		} v2;
+	};
 };
+
+/* Field access for IPv6 entries of the V2 format, see airoha_foe_ipv6.
+ * data and ib2 are lvalues, l2 is a struct airoha_foe_mac_info_common pointer.
+ */
+#define airoha_foe_ipv6_data(_eth, _e)					\
+	(*({								\
+		typeof(_e) __foe = (_e);				\
+		airoha_is_7523(_eth) ? &__foe->ipv6.v2.data :		\
+				       &__foe->ipv6.data;		\
+	}))
+#define airoha_foe_ipv6_ib2(_eth, _e)					\
+	(*({								\
+		typeof(_e) __foe = (_e);				\
+		airoha_is_7523(_eth) ? &__foe->ipv6.v2.ib2 :		\
+				       &__foe->ipv6.ib2;		\
+	}))
+#define airoha_foe_ipv6_l2(_eth, _e)					\
+	({								\
+		typeof(_e) __foe = (_e);				\
+		airoha_is_7523(_eth) ? &__foe->ipv6.v2.l2 :		\
+				       &__foe->ipv6.l2;			\
+	})
 
 struct airoha_foe_entry {
 	union {
@@ -695,6 +732,12 @@ struct airoha_gdm_port {
 #define EN7523_AIROHA_RXD4_FOE_ENTRY_INVALID	0x7fff
 #define AN7581_AIROHA_RXD4_FOE_ENTRY_INVALID	0xffff
 
+struct airoha_ppe_lro_entry {
+	struct airoha_foe_entry entry;
+	u16 hash;
+	bool valid;
+};
+
 struct airoha_ppe {
 	struct airoha_ppe_dev dev;
 	struct airoha_eth *eth;
@@ -703,6 +746,7 @@ struct airoha_ppe {
 	dma_addr_t foe_dma;
 
 	struct rhashtable l2_flows;
+	struct hlist_head pending_flows;
 
 	struct hlist_head *foe_flow;
 	u16 *foe_check_time;
@@ -710,6 +754,10 @@ struct airoha_ppe {
 	struct airoha_foe_stats *foe_stats;
 	dma_addr_t foe_stats_dma;
 	bool offload_setup_done;
+
+	/* Protected by ppe_lock; one TCP connection per LRO queue. */
+	struct airoha_ppe_lro_entry
+		lro[AIROHA_MAX_NUM_QDMA][EN7523_AIROHA_MAX_NUM_LRO_QUEUES];
 
 	struct dentry *debugfs_dir;
 };
@@ -888,6 +936,9 @@ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
 u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe);
 void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
 				    struct airoha_foe_stats64 *stats);
+void airoha_ppe_lro_flush(struct airoha_eth *eth, unsigned int qdma_id);
+void airoha_ppe_check_lro(struct airoha_qdma *qdma, struct sk_buff *skb,
+			  u16 hash);
 
 #ifdef CONFIG_DEBUG_FS
 struct airoha_ppe_flow_snapshot {
