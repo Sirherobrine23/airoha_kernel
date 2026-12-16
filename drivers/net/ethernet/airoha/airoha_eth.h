@@ -7,19 +7,23 @@
 #ifndef AIROHA_ETH_H
 #define AIROHA_ETH_H
 
+#include <linux/atomic.h>
+#include <linux/bitfield.h>
 #include <linux/debugfs.h>
 #include <linux/etherdevice.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/netdevice.h>
+#include <linux/platform_device.h>
 #include <linux/reset.h>
+#include <linux/workqueue.h>
 #include <linux/soc/airoha/airoha_offload.h>
 #include <net/dsa.h>
 
-#define AIROHA_MAX_NUM_GDM_PORTS	4
-#define AIROHA_MAX_NUM_GDM_DEVS		2
+struct reserved_mem;
+
+#define AIROHA_MAX_NUM_GDM_DEVS		3
 #define AIROHA_MAX_NUM_QDMA		2
-#define AIROHA_MAX_NUM_IRQ_BANKS	4
 #define AIROHA_MAX_DSA_PORTS		7
 #define AIROHA_MAX_NUM_RSTS		3
 #define AIROHA_MAX_MTU			9220
@@ -27,24 +31,48 @@
 #define AIROHA_MAX_PACKET_SIZE		2048
 #define AIROHA_NUM_QOS_CHANNELS		4
 #define AIROHA_NUM_QOS_QUEUES		8
-#define AIROHA_NUM_TX_RING		32
-#define AIROHA_NUM_RX_RING		32
-#define AIROHA_NUM_NETDEV_TX_RINGS	(AIROHA_NUM_TX_RING + \
-					 AIROHA_NUM_QOS_CHANNELS)
+#define AIROHA_NUM_NETDEV_TX_RINGS(_soc)	((_soc)->tx_ring + \
+						 AIROHA_NUM_QOS_CHANNELS)
 #define AIROHA_FE_MC_MAX_VLAN_TABLE	64
 #define AIROHA_FE_MC_MAX_VLAN_PORT	16
-#define AIROHA_NUM_TX_IRQ		2
-#define AIROHA_RX_HEADROOM		(NET_SKB_PAD + NET_IP_ALIGN)
+/* Scatter RX requires a word-aligned DMA payload without a two-byte offset. */
+#define AIROHA_RX_HEADROOM		NET_SKB_PAD
 #define AIROHA_RX_LEN(_n)		((_n) - AIROHA_RX_HEADROOM)
 #define HW_DSCP_NUM			2048
 #define IRQ_QUEUE_LEN(_n)		((_n) ? 1024 : 2048)
-#define TX_DSCP_NUM			1024
-#define RX_DSCP_NUM(_n)			\
-	((_n) ==  2 ? 128 :		\
-	 (_n) ==  4 ? 128 :		\
-	 (_n) == 11 ? 128 :		\
-	 (_n) == 15 ? 128 :		\
-	 (_n) ==  0 ? 1024 : 32)
+
+static inline u32 airoha_tx_dscp_num(int q)
+{
+	switch (q) {
+	case 0:
+		return 1536;
+	case 6:
+		return 1024;
+	case 7:
+		return 4096;
+	default:
+		return 128;
+	}
+}
+
+static inline u32 airoha_rx_dscp_num(int q)
+{
+	switch (q) {
+	case 0:
+		return 512;
+	case 1:
+		return 1024;
+	case 2:
+	case 11:
+	case 15:
+		return 128;
+	case 5:
+	case 6:
+		return 8;
+	default:
+		return 16;
+	}
+}
 
 #define AIROHA_LRO_PAGE_ORDER		get_order(SZ_16K)
 #define AIROHA_MAX_NUM_LRO_QUEUES	8
@@ -106,6 +134,7 @@ enum {
 enum {
 	DEV_STATE_INITIALIZED,
 	DEV_STATE_REGISTERED,
+	DEV_STATE_NAPI_STARTED,
 };
 
 enum {
@@ -225,6 +254,8 @@ struct airoha_queue {
 	struct napi_struct napi;
 	struct page_pool *page_pool;
 	struct sk_buff *skb;
+	__le32 rx_ctrl;
+	__le32 rx_msg[4];
 
 	struct list_head tx_list;
 };
@@ -577,14 +608,18 @@ struct airoha_qdma {
 
 	int users;
 
-	struct airoha_irq_bank irq_banks[AIROHA_MAX_NUM_IRQ_BANKS];
+	struct airoha_irq_bank *irq_banks;
 
-	struct airoha_tx_irq_queue q_tx_irq[AIROHA_NUM_TX_IRQ];
+	struct airoha_tx_irq_queue q_tx_irq[2];
 
-	struct airoha_queue q_tx[AIROHA_NUM_TX_RING];
-	struct airoha_queue q_rx[AIROHA_NUM_RX_RING];
+	struct airoha_queue *q_tx;
+	struct airoha_queue *q_rx;
 
 	DECLARE_BITMAP(qos_channel_map, AIROHA_NUM_QOS_CHANNELS);
+
+	struct reserved_mem *fwd_mem;
+	u8 rx_coal_frames;
+	u8 rx_coal_ticks;
 };
 
 enum airoha_dev_flags {
@@ -597,6 +632,9 @@ struct airoha_gdm_dev {
 	struct airoha_gdm_port *port;
 	struct airoha_eth *eth;
 
+	/* QDMA and TX completion paths can complete the same queue. */
+	spinlock_t tx_complete_lock;
+
 	DECLARE_BITMAP(qos_sq_bmap, AIROHA_NUM_QOS_CHANNELS);
 	struct {
 		u32 cpu_tx_packets;
@@ -607,17 +645,16 @@ struct airoha_gdm_dev {
 	int nbq;
 
 	struct airoha_hw_stats stats;
-
-	/* Serialize netdev_tx_completed_queue() calls per TX queue during
-	 * QDMA migration.
-	 */
-	spinlock_t txq_lock[AIROHA_NUM_NETDEV_TX_RINGS];
 };
 
 struct airoha_gdm_port {
 	struct airoha_gdm_dev *devs[AIROHA_MAX_NUM_GDM_DEVS];
 	int id;
 	int users;
+
+	/* Poll shared GDM counters while at least one netdev is open. */
+	struct delayed_work stats_work;
+	unsigned int stats_users;
 
 	/* protect concurrent hw_stats accesses */
 	spinlock_t stats_lock;
@@ -647,14 +684,20 @@ struct airoha_ppe {
 };
 
 struct airoha_eth_soc_data {
-	u16 version;
+	u32 version;
 	const char * const *xsi_rsts_names;
 	int num_xsi_rsts;
 	int num_ppe;
+	u16 tx_ring;
+	u16 rx_ring;
+	u8 tx_irq;
+	u8 irq_banks;
+	u8 max_gdm_ports;
+	u32 fe_irq_mask;
 	struct {
 		int (*get_sport)(struct airoha_gdm_port *port, int nbq);
 		u32 (*get_vip_port)(struct airoha_gdm_port *port, int nbq);
-		int (*get_dev_from_sport)(struct airoha_qdma_desc *desc,
+		int (*get_dev_from_sport)(struct airoha_eth *eth, u32 sport,
 					  u16 *port, u16 *dev);
 	} ops;
 };
@@ -676,9 +719,12 @@ struct airoha_eth {
 	struct reset_control_bulk_data *xsi_rsts;
 
 	struct net_device *napi_dev;
+	int fe_irq;
+	u32 fe_irq_mask;
+	atomic64_t fe_irq_stats[32];
 
 	struct airoha_qdma qdma[AIROHA_MAX_NUM_QDMA];
-	struct airoha_gdm_port *ports[AIROHA_MAX_NUM_GDM_PORTS];
+	struct airoha_gdm_port **ports;
 };
 
 u32 airoha_rr(void __iomem *base, u32 offset);
@@ -713,7 +759,7 @@ u32 airoha_rmw(void __iomem *base, u32 offset, u32 mask, u32 val);
 
 static inline u16 airoha_qdma_get_txq(struct airoha_qdma *qdma, u16 qid)
 {
-	return qid % ARRAY_SIZE(qdma->q_tx);
+	return qid % qdma->eth->soc->tx_ring;
 }
 
 static inline bool airoha_is_lan_gdm_dev(struct airoha_gdm_dev *dev)
@@ -731,6 +777,29 @@ static inline bool airoha_is_7583(struct airoha_eth *eth)
 	return eth->soc->version == 0x7583;
 }
 
+static inline bool airoha_has_lro(struct airoha_eth *eth)
+{
+	return airoha_is_7581(eth) || airoha_is_7583(eth);
+}
+
+static inline int airoha_lro_rxq_offset(struct airoha_eth *eth)
+{
+	return 24;
+}
+
+static inline int airoha_lro_num_rxqs(struct airoha_eth *eth)
+{
+	return AIROHA_MAX_NUM_LRO_QUEUES;
+}
+
+static inline bool airoha_lro_is_rxq(struct airoha_eth *eth, int qid)
+{
+	int off = airoha_lro_rxq_offset(eth);
+
+	return airoha_has_lro(eth) &&
+	       qid >= off && qid < off + airoha_lro_num_rxqs(eth);
+}
+
 static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
 {
 	struct airoha_qdma *qdma = q->qdma;
@@ -740,7 +809,7 @@ static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
 	BUILD_BUG_ON(hweight32(AIROHA_RXQ_LRO_EN_MASK) >
 		     AIROHA_MAX_NUM_LRO_QUEUES);
 
-	return !!(AIROHA_RXQ_LRO_EN_MASK & BIT(qid));
+	return airoha_lro_is_rxq(qdma->eth, qid);
 }
 
 int airoha_get_fe_port(struct airoha_gdm_dev *dev);
