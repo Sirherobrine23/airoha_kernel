@@ -107,6 +107,9 @@ void airoha_ppe_set_cpu_port(struct airoha_gdm_dev *dev, u8 ppe_id, u8 fport)
 	u8 qdma_id = qdma - &eth->qdma[0];
 	u32 fe_cpu_port;
 
+	if (!eth->soc->num_ppe)
+		return;
+
 	fe_cpu_port = qdma_id ? FE_PSE_PORT_CDM2 : FE_PSE_PORT_CDM1;
 	airoha_fe_rmw(eth, REG_PPE_DFT_CPORT(ppe_id, fport),
 		      DFT_CPORT_MASK(fport),
@@ -119,6 +122,9 @@ void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
 	struct airoha_eth *eth = dev->eth;
 	int i, ppe_id, index;
 	u32 len = 0;
+
+	if (!eth->soc->num_ppe)
+		return;
 
 	for (i = 0; i < ARRAY_SIZE(port->devs); i++) {
 		struct airoha_gdm_dev *d = port->devs[i];
