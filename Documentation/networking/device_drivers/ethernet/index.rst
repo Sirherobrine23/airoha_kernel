@@ -12,6 +12,8 @@ Contents:
 
    3com/3c509
    3com/vortex
+   airoha/fe-interrupts
+   airoha/tso
    amazon/ena
    altera/altera_tse
    amd/pds_core
