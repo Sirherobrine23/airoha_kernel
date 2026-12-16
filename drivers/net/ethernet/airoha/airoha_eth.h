@@ -103,6 +103,19 @@ static inline u32 airoha_rx_dscp_num(int q)
 #define AIROHA_FOE_ENTRY_SIZE		80
 #define AIROHA_FOE_ENTRY_WORDS		(AIROHA_FOE_ENTRY_SIZE / sizeof(u32))
 
+#define OFFLOAD_FAST_TXRING_IDX		7
+
+enum etx_fport {
+	ETX_FPORT_QDMA0_CPU = 0,
+	ETX_FPORT_GDM1 = 1,
+	ETX_FPORT_GDM2 = 2,
+	ETX_FPORT_QDMA0_HWF = 3,
+	ETX_FPORT_PPE = 4,
+	ETX_FPORT_QDMA1_CPU = 5,
+	ETX_FPORT_QDMA1_HWF = 6,
+	ETX_FPORT_DROP = 7,
+};
+
 #define MTK_HDR_LEN			4
 #define AIROHA_MTK_INVALID_CHANNEL	7
 #define AIROHA_MTK_STAG_PORT_MASK	GENMASK(5, 0)
@@ -435,6 +448,13 @@ struct airoha_foe_mac_info {
 #define AIROHA_FOE_METER_GRP3			GENMASK(8, 5)
 #define AIROHA_FOE_METER_GRP2			GENMASK(4, 0)
 
+#define AIROHA_FOE_L2_ETYPE			GENMASK(31, 16)
+#define AIROHA_FOE_L2_VLAN1			GENMASK(15, 0)
+#define AIROHA_FOE_L2_DMAC_LO			GENMASK(31, 16)
+#define AIROHA_FOE_L2_VLAN2			GENMASK(15, 0)
+#define AIROHA_FOE_L2_SMAC_LO			GENMASK(31, 16)
+#define AIROHA_FOE_L2_PPPOE_ID			GENMASK(15, 0)
+
 struct airoha_foe_bridge {
 	u32 dest_mac_hi;
 
@@ -450,6 +470,24 @@ struct airoha_foe_bridge {
 	u32 data;
 
 	struct airoha_foe_mac_info l2;
+};
+
+/* AN7552 L2 entries retain a 24-byte ingress key before the action. */
+struct an7552_foe_bridge {
+	u32 dest_mac_hi;
+	u32 vlan_dest_mac_lo;
+	u32 hsk;
+	u32 src_mac_hi;
+	u32 src_mac_lo;
+	u32 rsv1[4];
+	u32 data;
+	u32 ib2;
+	u32 vlan1_etype;
+	u32 rsv2;
+	u32 vlan2;
+	u32 rsv3;
+	u32 meter;
+	u32 rsv4[3];
 };
 
 struct airoha_foe_ipv4_tuple {
@@ -565,6 +603,7 @@ struct airoha_foe_entry {
 			u32 ib1;
 			union {
 				struct airoha_foe_bridge bridge;
+				struct an7552_foe_bridge an7552_bridge;
 				struct airoha_foe_ipv4 ipv4;
 				struct airoha_foe_ipv4_dslite dslite;
 				struct airoha_foe_ipv6 ipv6;
@@ -699,6 +738,8 @@ struct airoha_gdm_dev {
 
 	/* QDMA and TX completion paths can complete the same queue. */
 	spinlock_t tx_complete_lock;
+	/* protect concurrent EcoNet GDM and CDM register updates */
+	spinlock_t reg_lock;
 
 	DECLARE_BITMAP(qos_sq_bmap, AIROHA_NUM_QOS_CHANNELS);
 	struct {
@@ -708,6 +749,8 @@ struct airoha_gdm_dev {
 
 	unsigned long flags;
 	int nbq;
+	u8 fport;
+	bool g2_stats;
 
 	struct airoha_hw_stats stats;
 };
@@ -856,6 +899,28 @@ static inline bool airoha_is_7523(const struct airoha_eth *eth)
 	return eth->soc->version == 0x7523;
 }
 
+static inline bool airoha_is_7552(const struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x7552;
+}
+
+static inline bool airoha_is_7580(const struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x7580;
+}
+
+static inline bool airoha_is_econet(const struct airoha_eth *eth)
+{
+	return airoha_is_7580(eth);
+}
+
+static inline bool airoha_is_en7580_xsi(struct airoha_gdm_dev *dev)
+{
+	return airoha_is_7580(dev->eth) &&
+	       dev->port->id == AIROHA_GDM3_IDX &&
+	       !netdev_uses_dsa(netdev_from_priv(dev));
+}
+
 static inline bool airoha_is_7581(const struct airoha_eth *eth)
 {
 	return eth->soc->version == 0x7581;
@@ -868,19 +933,19 @@ static inline bool airoha_is_7583(const struct airoha_eth *eth)
 
 static inline bool airoha_has_lro(const struct airoha_eth *eth)
 {
-	return airoha_is_7523(eth) || airoha_is_7581(eth) ||
-	       airoha_is_7583(eth);
+	return airoha_is_7523(eth) || airoha_is_7552(eth) ||
+	       airoha_is_7581(eth) || airoha_is_7583(eth);
 }
 
 static inline int airoha_lro_rxq_offset(const struct airoha_eth *eth)
 {
-	return airoha_is_7523(eth) ? 11 : 24;
+	return (airoha_is_7523(eth) || airoha_is_7552(eth)) ? 11 : 24;
 }
 
 static inline int airoha_lro_num_rxqs(const struct airoha_eth *eth)
 {
-	return airoha_is_7523(eth) ? EN7523_AIROHA_MAX_NUM_LRO_QUEUES :
-				     AIROHA_MAX_NUM_LRO_QUEUES;
+	return (airoha_is_7523(eth) || airoha_is_7552(eth)) ?
+		EN7523_AIROHA_MAX_NUM_LRO_QUEUES : AIROHA_MAX_NUM_LRO_QUEUES;
 }
 
 static inline bool airoha_lro_is_rxq(const struct airoha_eth *eth, int qid)
@@ -896,7 +961,7 @@ static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
 	struct airoha_qdma *qdma = q->qdma;
 	int qid = q - &qdma->q_rx[0];
 
-	/* EN7523 supports 4 LRO rx queues (11-14). */
+	/* EN7523 and AN7552 support four LRO RX queues (11-14). */
 	BUILD_BUG_ON(hweight32(EN7523_AIROHA_RXQ_LRO_EN_MASK) >
 		     EN7523_AIROHA_MAX_NUM_LRO_QUEUES);
 
@@ -904,7 +969,7 @@ static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
 	BUILD_BUG_ON(hweight32(AIROHA_RXQ_LRO_EN_MASK) >
 		     AIROHA_MAX_NUM_LRO_QUEUES);
 
-	if (airoha_is_7523(qdma->eth))
+	if (airoha_is_7523(qdma->eth) || airoha_is_7552(qdma->eth))
 		return !!(EN7523_AIROHA_RXQ_LRO_EN_MASK & BIT(qid));
 
 	return airoha_lro_is_rxq(qdma->eth, qid);
