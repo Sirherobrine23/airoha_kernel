@@ -414,8 +414,8 @@ static void airoha_fe_vip_setup(struct airoha_eth *eth)
 		     PATN_FCPU_EN_MASK | FIELD_PREP(PATN_TYPE_MASK, 1) |
 		     PATN_EN_MASK);
 
-	/* BOOTP (0x43, 0x44) are omitted from the EN751627 VIP table. */
-	if (!airoha_is_751627(eth)) {
+	/* BOOTP (0x43, 0x44) are omitted from the EN751627/EN7528 VIP table. */
+	if (!airoha_is_751627(eth) && !airoha_is_7528(eth)) {
 		/* BOOTP (0x43) */
 		airoha_fe_wr(eth, REG_FE_VIP_PATN(8), 0x43);
 		airoha_fe_wr(eth, REG_FE_VIP_EN(8),
@@ -664,7 +664,7 @@ static int airoha_fe_mc_vlan_clear(struct airoha_eth *eth)
 static bool airoha_fe_crsn_qsel_is_4bit(struct airoha_eth *eth)
 {
 	return airoha_is_7523(eth) || airoha_is_751627(eth) ||
-	       airoha_is_7580(eth);
+	       airoha_is_7528(eth) || airoha_is_7580(eth);
 }
 
 static void airoha_fe_set_crsn_qsel(struct airoha_eth *eth, int cdm,
@@ -940,11 +940,13 @@ static void airoha_fe_pse_init(struct airoha_eth *eth)
 
 static void airoha_fe_pse_iq_init(struct airoha_eth *eth)
 {
+	u32 p5 = airoha_is_7528(eth) ? 0x80 : 0x40;
+
 	airoha_fe_rmw(eth, REG_PSE_IQ_REV1, PSE_IQ_RES1_P2_MASK,
 		      FIELD_PREP(PSE_IQ_RES1_P2_MASK, 0x10));
 	airoha_fe_rmw(eth, REG_PSE_IQ_REV2,
 		      PSE_IQ_RES2_P5_MASK | PSE_IQ_RES2_P4_MASK,
-		      FIELD_PREP(PSE_IQ_RES2_P5_MASK, 0x40) |
+		      FIELD_PREP(PSE_IQ_RES2_P5_MASK, p5) |
 		      FIELD_PREP(PSE_IQ_RES2_P4_MASK, 0x34));
 }
 
@@ -956,10 +958,32 @@ static int airoha_fe_init(struct airoha_eth *eth)
 		airoha_fe_rr(eth, REG_FE_INT_ENABLE);
 	}
 
+	/* Increase PSE free-queue pool to claim shared GDMP SRAM on EN7528,
+	 * then pulse the FE soft-reset bits so the updated limit takes effect.
+	 */
+	if (airoha_is_7528(eth)) {
+		airoha_fe_rmw(eth, REG_EN7528_PSE_FQFC_CFG,
+			      EN7528_PSE_FQ_MAX_MASK,
+			      FIELD_PREP(EN7528_PSE_FQ_MAX_MASK,
+					 EN7528_PSE_FQ_MAX));
+		airoha_fe_set(eth, REG_FE_RST_GLO_CFG, EN7528_FE_RST_CORE_MASK);
+		airoha_fe_set(eth, REG_FE_RST_GLO_CFG, FE_RST_CORE_MASK);
+		usleep_range(1000, 2000);
+
+		airoha_fe_wr(eth, REG_EN7528_FE_MISC_CFG, 0x2);
+		airoha_fe_rmw(eth, REG_CDM_FWD_CFG(2),
+			      EN7528_CDM_OAM_QSEL_MASK,
+			      FIELD_PREP(EN7528_CDM_OAM_QSEL_MASK, 15));
+		airoha_fe_wr(eth, REG_EN7528_GDM2_TX_CHN_BUF,
+			     EN7528_GDM2_TX_CHN_BUF_ENQ |
+			     EN7528_GDM2_TX_CHN_BUF_DEQ);
+	}
+
 	if (airoha_is_econet(eth)) {
 		airoha_fe_pse_iq_init(eth);
 		airoha_fe_vip_setup(eth);
-		if (airoha_is_751627(eth) || airoha_is_7580(eth))
+		if (airoha_is_751627(eth) || airoha_is_7528(eth) ||
+		    airoha_is_7580(eth))
 			airoha_fe_crsn_qsel_init(eth);
 		if (airoha_is_7580(eth))
 			airoha_fe_set(eth, REG_GDM_FWD_CFG(AIROHA_GDM3_IDX),
@@ -2860,7 +2884,9 @@ static int econet_qdma_hw_init(struct airoha_qdma *qdma)
 	       GLOBAL_CFG_PAYLOAD_BYTE_SWAP_MASK | GLOBAL_CFG_IRQ0_EN_MASK |
 	       GLOBAL_CFG_TX_WB_DONE_MASK |
 	       FIELD_PREP(GLOBAL_CFG_MAX_ISSUE_NUM_MASK, 3) |
-	       GLOBAL_CFG_DSCP_BYTE_SWAP_MASK | GLOBAL_CFG_RX_2B_OFFSET_MASK;
+	       GLOBAL_CFG_RX_2B_OFFSET_MASK;
+	if (airoha_is_751627(qdma->eth))
+		qcfg |= GLOBAL_CFG_DSCP_BYTE_SWAP_MASK;
 	if (qdma->id == 0)
 		qcfg |= ECONET_GLOBAL_CFG_TX_IMMEDIATE_DONE;
 	airoha_qdma_wr(qdma, REG_QDMA_GLOBAL_CFG, qcfg);
@@ -2871,12 +2897,14 @@ static int econet_qdma_hw_init(struct airoha_qdma *qdma)
 	if (qdma->id == 0) {
 		val &= ~ECONET_PSE_BUF_ESTIMATE_EN;
 	} else {
+		u32 tot = airoha_is_7528(qdma->eth) ? EN7528_PSE_FQ_MAX : 0x80;
+
 		val &= ~(ECONET_PSE_BUF_PREFETCH_EN |
 			 ECONET_PSE_BUF_CHAN_THR_MASK |
 			 ECONET_PSE_BUF_TOTAL_THR_MASK);
 		val |= ECONET_PSE_BUF_CTRL_EN | ECONET_PSE_BUF_ESTIMATE_EN |
 		       FIELD_PREP(ECONET_PSE_BUF_CHAN_THR_MASK, 0x20) |
-		       FIELD_PREP(ECONET_PSE_BUF_TOTAL_THR_MASK, 0x80);
+		       FIELD_PREP(ECONET_PSE_BUF_TOTAL_THR_MASK, tot);
 	}
 	airoha_qdma_wr(qdma, REG_ECONET_PSE_BUF_USAGE_CFG, val);
 
@@ -4681,26 +4709,32 @@ static int airoha_qdma_tx_prepare_legacy(struct airoha_gdm_dev *dev,
 					 struct net_device *netdev,
 					 u32 *msg0_out, u32 *msg1_out)
 {
-	struct airoha_qdma_skb_meta skb_meta;
 	int qid = skb_get_queue_mapping(skb);
 	u32 msg0, msg1;
 	u8 channel;
 
-	channel = qid / ECONET_NUM_QUEUES;
+	if (airoha_is_7528(dev->eth) && dev->fport == ETX_FPORT_GDM1)
+		channel = 1 + (qid / ECONET_NUM_QUEUES) % 4;
+	else
+		channel = qid / ECONET_NUM_QUEUES;
 	msg0 = FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK, qid % ECONET_NUM_QUEUES);
 	msg1 = FIELD_PREP(ECONET_QDMA_ETH_TXMSG_FPORT_MASK, dev->fport);
 
 	if (skb_linearize(skb))
 		return -ENOMEM;
 
-	/* Keep the MediaTek DSA special tag in-band and derive the TX channel
-	 * from the destination-port mask.
+	/* Keep the MediaTek DSA special tag in-band and derive the EN751627 TX
+	 * channel from the destination-port mask.
 	 */
-	airoha_qdma_skb_get_mtk_meta(skb, netdev, AIROHA_MTK_TAG_IN_SKB,
-				     &skb_meta);
-	if (skb_meta.has_mtk_tag &&
-	    skb_meta.channel != AIROHA_MTK_INVALID_CHANNEL)
-		channel = skb_meta.channel;
+	if (airoha_is_751627(dev->eth)) {
+		struct airoha_qdma_skb_meta skb_meta;
+
+		airoha_qdma_skb_get_mtk_meta(skb, netdev, AIROHA_MTK_TAG_IN_SKB,
+					     &skb_meta);
+		if (skb_meta.has_mtk_tag &&
+		    skb_meta.channel != AIROHA_MTK_INVALID_CHANNEL)
+			channel = skb_meta.channel;
+	}
 
 	msg0 |= FIELD_PREP(ECONET_QDMA_ETH_TXMSG_CHAN_MASK, channel);
 
@@ -6705,8 +6739,8 @@ static int airoha_an7552_get_dev_from_sport(struct airoha_eth *eth, u32 sport,
 	return 0;
 }
 
-static int airoha_en751627_get_dev_from_sport(struct airoha_eth *eth, u32 sport,
-					      u16 *port, u16 *dev)
+static int airoha_legacy_qdma_get_dev_from_sport(struct airoha_eth *eth,
+						 u32 sport, u16 *port, u16 *dev)
 {
 	*dev = 0;
 
@@ -6723,7 +6757,7 @@ static int airoha_en751627_get_dev_from_sport(struct airoha_eth *eth, u32 sport,
 		return 0;
 	default:
 		dev_info_ratelimited(eth->dev,
-				     "EN751627 RX unexpected sport %#x, using GDM1\n",
+				     "RX unexpected sport %#x, using GDM1\n",
 				     sport);
 		*port = AIROHA_GDM1_IDX - 1;
 		return 0;
@@ -6767,7 +6801,21 @@ static const struct airoha_eth_soc_data en751627_soc_data = {
 	.ppe_dram_entries = 16 * 1024,
 	.foe_version = AIROHA_FOE_VERSION_V1,
 	.ops = {
-		.get_dev_from_sport = airoha_en751627_get_dev_from_sport,
+		.get_dev_from_sport = airoha_legacy_qdma_get_dev_from_sport,
+	},
+};
+
+static const struct airoha_eth_soc_data en7528_soc_data = {
+	.version = 0x7528,
+	.fe_irq_mask = FE_INT_ERROR_MASK,
+	.num_ppe = 0,
+	.rx_ring = 16,
+	.tx_ring = 2,
+	.tx_irq = 1,
+	.irq_banks = 4,
+	.max_gdm_ports = 2,
+	.ops = {
+		.get_dev_from_sport = airoha_legacy_qdma_get_dev_from_sport,
 	},
 };
 
@@ -6877,6 +6925,7 @@ static const struct airoha_eth_soc_data an7583_soc_data = {
 static const struct of_device_id of_airoha_match[] = {
 	{ .compatible = "airoha,an7552-eth", .data = &an7552_soc_data },
 	{ .compatible = "econet,en751627-eth", .data = &en751627_soc_data },
+	{ .compatible = "econet,en7528-eth", .data = &en7528_soc_data },
 	{ .compatible = "econet,en7580-eth", .data = &en7580_soc_data },
 	{ .compatible = "airoha,en7523-eth", .data = &en7523_soc_data },
 	{ .compatible = "airoha,en7581-eth", .data = &en7581_soc_data },
