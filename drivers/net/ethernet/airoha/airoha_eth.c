@@ -1708,7 +1708,7 @@ static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 	struct page *page;
 	dma_addr_t dma_addr;
 	u32 ctrl, msg1, hash;
-	u8 sport;
+	u8 sport, reason;
 	int len;
 
 	ctrl = airoha_desc_read(eth, &rdesc->ctrl);
@@ -1738,11 +1738,23 @@ static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 	skb_record_rx_queue(skb, q - &qdma->q_rx[0]);
 
 	hash = FIELD_GET(ECONET_QDMA_ETH_RXMSG_PPE_ENTRY_MASK, msg1);
+	reason = FIELD_GET(ECONET_QDMA_ETH_RXMSG_CRSN_MASK, msg1);
 	sport = FIELD_GET(EN751627_QDMA_ETH_RXMSG_SPORT_MASK, msg1);
 	port = airoha_qdma_get_gdm_dev(eth, sport);
 
+	/* The PPE already forwarded the original frame; drop its keepalive copy. */
+	if (unlikely(eth->soc->foe_version == AIROHA_FOE_VERSION_V1 &&
+		     reason == AIROHA_PPE_CPU_REASON_KEEPALIVE_DUP_OLD_HDR)) {
+		airoha_ppe_v1_check_skb(eth->ppe, skb, hash, reason);
+		dev_kfree_skb(skb);
+		return;
+	}
+
 	if (hash != ECONET_QDMA_ETH_RXMSG_PPE_ENTRY_MASK)
 		skb_set_hash(skb, jhash_1word(hash, 0), PKT_HASH_TYPE_L4);
+
+	if (eth->soc->foe_version == AIROHA_FOE_VERSION_V1)
+		airoha_ppe_v1_check_skb(eth->ppe, skb, hash, reason);
 
 	if (IS_ERR(port)) {
 		dev_kfree_skb(skb);
@@ -2874,7 +2886,9 @@ static int econet_qdma_hw_init(struct airoha_qdma *qdma)
 	       GLOBAL_CFG_PAYLOAD_BYTE_SWAP_MASK | GLOBAL_CFG_IRQ0_EN_MASK |
 	       GLOBAL_CFG_TX_WB_DONE_MASK |
 	       FIELD_PREP(GLOBAL_CFG_MAX_ISSUE_NUM_MASK, 3) |
-	       GLOBAL_CFG_DSCP_BYTE_SWAP_MASK | GLOBAL_CFG_RX_2B_OFFSET_MASK;
+	       GLOBAL_CFG_RX_2B_OFFSET_MASK;
+	if (airoha_is_751627(qdma->eth))
+		qcfg |= GLOBAL_CFG_DSCP_BYTE_SWAP_MASK;
 	if (qdma->id == 0)
 		qcfg |= ECONET_GLOBAL_CFG_TX_IMMEDIATE_DONE;
 	airoha_qdma_wr(qdma, REG_QDMA_GLOBAL_CFG, qcfg);
@@ -4695,7 +4709,6 @@ static int airoha_qdma_tx_prepare_legacy(struct airoha_gdm_dev *dev,
 					 struct net_device *netdev,
 					 u32 *msg0_out, u32 *msg1_out)
 {
-	struct airoha_qdma_skb_meta skb_meta;
 	int qid = skb_get_queue_mapping(skb);
 	u32 msg0, msg1;
 	u8 channel;
@@ -4707,14 +4720,18 @@ static int airoha_qdma_tx_prepare_legacy(struct airoha_gdm_dev *dev,
 	if (skb_linearize(skb))
 		return -ENOMEM;
 
-	/* Keep the MediaTek DSA special tag in-band and derive the TX channel
-	 * from the destination-port mask.
+	/* Keep the MediaTek DSA special tag in-band and derive the EN751627 TX
+	 * channel from the destination-port mask.
 	 */
-	airoha_qdma_skb_get_mtk_meta(skb, netdev, AIROHA_MTK_TAG_IN_SKB,
-				     &skb_meta);
-	if (skb_meta.has_mtk_tag &&
-	    skb_meta.channel != AIROHA_MTK_INVALID_CHANNEL)
-		channel = skb_meta.channel;
+	if (airoha_is_751627(dev->eth)) {
+		struct airoha_qdma_skb_meta skb_meta;
+
+		airoha_qdma_skb_get_mtk_meta(skb, netdev, AIROHA_MTK_TAG_IN_SKB,
+					     &skb_meta);
+		if (skb_meta.has_mtk_tag &&
+		    skb_meta.channel != AIROHA_MTK_INVALID_CHANNEL)
+			channel = skb_meta.channel;
+	}
 
 	msg0 |= FIELD_PREP(ECONET_QDMA_ETH_TXMSG_CHAN_MASK, channel);
 
@@ -5749,6 +5766,11 @@ static int airoha_tc_setup_qdisc_htb(struct net_device *netdev,
 static int airoha_dev_tc_setup(struct net_device *dev,
 			       enum tc_setup_type type, void *type_data)
 {
+	struct airoha_gdm_dev *gdm = netdev_priv(dev);
+
+	if (gdm->eth->soc->foe_version == AIROHA_FOE_VERSION_V1)
+		return airoha_ppe_setup_tc(gdm->eth->ppe, dev, type, type_data);
+
 	switch (type) {
 	case TC_SETUP_QDISC_ETS:
 		return airoha_tc_setup_qdisc_ets(dev, type_data);
@@ -6699,8 +6721,8 @@ static int airoha_an7552_get_dev_from_sport(struct airoha_eth *eth, u32 sport,
 	return 0;
 }
 
-static int airoha_en751627_get_dev_from_sport(struct airoha_eth *eth, u32 sport,
-					      u16 *port, u16 *dev)
+static int airoha_legacy_qdma_get_dev_from_sport(struct airoha_eth *eth,
+						 u32 sport, u16 *port, u16 *dev)
 {
 	*dev = 0;
 
@@ -6748,14 +6770,16 @@ static int airoha_en7580_get_dev_from_sport(struct airoha_eth *eth, u32 sport,
 
 static const struct airoha_eth_soc_data en751627_soc_data = {
 	.version = 0x751627,
-	.num_ppe = 0,
+	.num_ppe = 1,
 	.rx_ring = 16,
 	.tx_ring = 2,
 	.tx_irq = 1,
 	.irq_banks = 4,
 	.max_gdm_ports = 2,
+	.ppe_dram_entries = 16 * 1024,
+	.foe_version = AIROHA_FOE_VERSION_V1,
 	.ops = {
-		.get_dev_from_sport = airoha_en751627_get_dev_from_sport,
+		.get_dev_from_sport = airoha_legacy_qdma_get_dev_from_sport,
 	},
 };
 
