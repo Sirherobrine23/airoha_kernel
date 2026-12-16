@@ -64,17 +64,25 @@
 	 (_n) == 14 ? 16 :		\
 	 (_n) == 15 ? 128 : 6)
 
-#define AIROHA_LRO_PAGE_ORDER		get_order(SZ_16K)
-#define AIROHA_MAX_NUM_LRO_QUEUES	8
-#define AIROHA_RXQ_LRO_EN_MASK		GENMASK(31, 24)
-#define AIROHA_RXQ_LRO_MAX_AGG_COUNT	64
-#define AIROHA_RXQ_LRO_MAX_AGG_TIME	100
-#define AIROHA_RXQ_LRO_MAX_AGE_TIME	2000
+#define AIROHA_LRO_PAGE_ORDER			get_order(SZ_16K)
+#define AIROHA_MAX_NUM_LRO_QUEUES		8
+#define AIROHA_RXQ_LRO_EN_MASK			GENMASK(31, 24)
+#define AIROHA_RXQ_LRO_MAX_AGG_COUNT		64
+#define AIROHA_RXQ_LRO_MAX_AGG_TIME		100
+#define AIROHA_RXQ_LRO_MAX_AGE_TIME		2000
 
+#define EN7523_AIROHA_LRO_PAGE_ORDER		4
+#define EN7523_AIROHA_MAX_NUM_LRO_QUEUES	4
+#define EN7523_AIROHA_RXQ_LRO_EN_MASK		GENMASK(14, 11)
+#define EN7523_AIROHA_RXQ_LRO_MAX_AGG_COUNT	30
+#define EN7523_AIROHA_RXQ_LRO_MAX_AGG_SIZE	44000
+
+#define AIROHA_ETH_HW_FEATURES			\
+	(NETIF_F_IP_CSUM | NETIF_F_RXCSUM | NETIF_F_IPV6_CSUM)
+#define AIROHA_QDMA_TSO_HW_FEATURES		\
+	(NETIF_F_SG | NETIF_F_TSO | NETIF_F_TSO6)
 #define AIROHA_HW_FEATURES			\
-	(NETIF_F_IP_CSUM | NETIF_F_RXCSUM |	\
-	 NETIF_F_TSO6 | NETIF_F_IPV6_CSUM |	\
-	 NETIF_F_SG | NETIF_F_TSO | NETIF_F_HW_TC)
+	(AIROHA_ETH_HW_FEATURES | AIROHA_QDMA_TSO_HW_FEATURES | NETIF_F_HW_TC)
 
 #define PSE_RSV_PAGES			128
 #define PSE_QUEUE_RSV_PAGES		64
@@ -86,8 +94,22 @@
 #define AIROHA_FOE_ENTRY_WORDS		(AIROHA_FOE_ENTRY_SIZE / sizeof(u32))
 
 #define MTK_HDR_LEN			4
+#define AIROHA_MTK_INVALID_CHANNEL	7
+#define AIROHA_MTK_STAG_PORT_MASK	GENMASK(5, 0)
 #define MTK_HDR_XMIT_TAGGED_TPID_8100	1
 #define MTK_HDR_XMIT_TAGGED_TPID_88A8	2
+
+enum airoha_mtk_tag_mode {
+	AIROHA_MTK_TAG_IN_SKB,
+	AIROHA_MTK_TAG_TO_DESC,
+};
+
+struct airoha_qdma_skb_meta {
+	u16 mtk_tag;
+	u8 port_mask;
+	u8 channel;
+	bool has_mtk_tag;
+};
 
 enum {
 	QDMA_INT_REG_IDX0,
@@ -96,6 +118,13 @@ enum {
 	QDMA_INT_REG_IDX3,
 	QDMA_INT_REG_IDX4,
 	QDMA_INT_REG_MAX
+};
+
+enum {
+	HSGMII_LAN_7523_PCIE0_SRCPORT	= 0x16,
+	HSGMII_LAN_7523_PCIE1_SRCPORT,
+	HSGMII_LAN_7523_USB_SRCPORT,
+	HSGMII_LAN_7523_ETH_SRCPORT	= 0xffff,
 };
 
 enum {
@@ -474,14 +503,51 @@ struct airoha_foe_ipv6 {
 		u32 ports;
 	};
 
-	u32 data;
+	union {
+		struct {
+			u32 data;
 
-	u32 ib2;
+			u32 ib2;
 
-	struct airoha_foe_mac_info_common l2;
+			struct airoha_foe_mac_info_common l2;
 
-	u32 meter;
+			u32 meter;
+		};
+		/* EN7523 keeps three 6RD words before data and stores
+		 * the full source MAC address instead of an SMAC index.
+		 */
+		struct {
+			u32 rsv[3];
+			u32 data;
+			u32 ib2;
+			struct airoha_foe_mac_info_common l2;
+			u16 pppoe_id;
+			u16 src_mac_lo;
+		} v2;
+	};
 };
+
+/* Field access for IPv6 entries of the V2 format, see airoha_foe_ipv6.
+ * data and ib2 are lvalues, l2 is a struct airoha_foe_mac_info_common pointer.
+ */
+#define airoha_foe_ipv6_data(_eth, _e)					\
+	(*({								\
+		typeof(_e) __foe = (_e);				\
+		airoha_is_7523(_eth) ? &__foe->ipv6.v2.data :		\
+				       &__foe->ipv6.data;		\
+	}))
+#define airoha_foe_ipv6_ib2(_eth, _e)					\
+	(*({								\
+		typeof(_e) __foe = (_e);				\
+		airoha_is_7523(_eth) ? &__foe->ipv6.v2.ib2 :		\
+				       &__foe->ipv6.ib2;		\
+	}))
+#define airoha_foe_ipv6_l2(_eth, _e)					\
+	({								\
+		typeof(_e) __foe = (_e);				\
+		airoha_is_7523(_eth) ? &__foe->ipv6.v2.l2 :		\
+				       &__foe->ipv6.l2;			\
+	})
 
 struct airoha_foe_entry {
 	union {
@@ -651,8 +717,16 @@ struct airoha_gdm_port {
 	struct metadata_dst *dsa_meta[AIROHA_MAX_DSA_PORTS];
 };
 
-#define AIROHA_RXD4_PPE_CPU_REASON	GENMASK(20, 16)
-#define AIROHA_RXD4_FOE_ENTRY		GENMASK(15, 0)
+#define AIROHA_RXD4_PPE_CPU_REASON		GENMASK(20, 16)
+#define AIROHA_RXD4_FOE_ENTRY			GENMASK(15, 0)
+#define EN7523_AIROHA_RXD4_FOE_ENTRY_INVALID	0x7fff
+#define AN7581_AIROHA_RXD4_FOE_ENTRY_INVALID	0xffff
+
+struct airoha_ppe_lro_entry {
+	struct airoha_foe_entry entry;
+	u16 hash;
+	bool valid;
+};
 
 struct airoha_ppe {
 	struct airoha_ppe_dev dev;
@@ -662,6 +736,7 @@ struct airoha_ppe {
 	dma_addr_t foe_dma;
 
 	struct rhashtable l2_flows;
+	struct hlist_head pending_flows;
 
 	struct hlist_head *foe_flow;
 	u16 *foe_check_time;
@@ -669,6 +744,10 @@ struct airoha_ppe {
 	struct airoha_foe_stats *foe_stats;
 	dma_addr_t foe_stats_dma;
 	bool offload_setup_done;
+
+	/* Protected by ppe_lock; one TCP connection per LRO queue. */
+	struct airoha_ppe_lro_entry
+		lro[AIROHA_MAX_NUM_QDMA][EN7523_AIROHA_MAX_NUM_LRO_QUEUES];
 
 	struct dentry *debugfs_dir;
 };
@@ -702,6 +781,7 @@ struct airoha_eth {
 
 	unsigned long state;
 	void __iomem *fe_regs;
+	void __iomem *gdmp_regs;
 
 	struct airoha_npu __rcu *npu;
 
@@ -760,32 +840,39 @@ static inline bool airoha_is_lan_gdm_dev(struct airoha_gdm_dev *dev)
 	return !test_bit(AIROHA_DEV_F_WAN, &dev->flags);
 }
 
-static inline bool airoha_is_7581(struct airoha_eth *eth)
+static inline bool airoha_is_7523(const struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x7523;
+}
+
+static inline bool airoha_is_7581(const struct airoha_eth *eth)
 {
 	return eth->soc->version == 0x7581;
 }
 
-static inline bool airoha_is_7583(struct airoha_eth *eth)
+static inline bool airoha_is_7583(const struct airoha_eth *eth)
 {
 	return eth->soc->version == 0x7583;
 }
 
-static inline bool airoha_has_lro(struct airoha_eth *eth)
+static inline bool airoha_has_lro(const struct airoha_eth *eth)
 {
-	return airoha_is_7581(eth) || airoha_is_7583(eth);
+	return airoha_is_7523(eth) || airoha_is_7581(eth) ||
+	       airoha_is_7583(eth);
 }
 
-static inline int airoha_lro_rxq_offset(struct airoha_eth *eth)
+static inline int airoha_lro_rxq_offset(const struct airoha_eth *eth)
 {
-	return 24;
+	return airoha_is_7523(eth) ? 11 : 24;
 }
 
-static inline int airoha_lro_num_rxqs(struct airoha_eth *eth)
+static inline int airoha_lro_num_rxqs(const struct airoha_eth *eth)
 {
-	return AIROHA_MAX_NUM_LRO_QUEUES;
+	return airoha_is_7523(eth) ? EN7523_AIROHA_MAX_NUM_LRO_QUEUES :
+				     AIROHA_MAX_NUM_LRO_QUEUES;
 }
 
-static inline bool airoha_lro_is_rxq(struct airoha_eth *eth, int qid)
+static inline bool airoha_lro_is_rxq(const struct airoha_eth *eth, int qid)
 {
 	int off = airoha_lro_rxq_offset(eth);
 
@@ -798,9 +885,16 @@ static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
 	struct airoha_qdma *qdma = q->qdma;
 	int qid = q - &qdma->q_rx[0];
 
+	/* EN7523 supports 4 LRO rx queues (11-14). */
+	BUILD_BUG_ON(hweight32(EN7523_AIROHA_RXQ_LRO_EN_MASK) >
+		     EN7523_AIROHA_MAX_NUM_LRO_QUEUES);
+
 	/* EN7581 SoC supports at most 8 LRO rx queues */
 	BUILD_BUG_ON(hweight32(AIROHA_RXQ_LRO_EN_MASK) >
 		     AIROHA_MAX_NUM_LRO_QUEUES);
+
+	if (airoha_is_7523(qdma->eth))
+		return !!(EN7523_AIROHA_RXQ_LRO_EN_MASK & BIT(qid));
 
 	return airoha_lro_is_rxq(qdma->eth, qid);
 }
@@ -831,6 +925,9 @@ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
 u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe);
 void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
 				    struct airoha_foe_stats64 *stats);
+void airoha_ppe_lro_flush(struct airoha_eth *eth, unsigned int qdma_id);
+void airoha_ppe_check_lro(struct airoha_qdma *qdma, struct sk_buff *skb,
+			  u16 hash);
 
 #ifdef CONFIG_DEBUG_FS
 struct airoha_ppe_flow_snapshot {
