@@ -460,12 +460,45 @@ struct airoha_foe_mac_info {
 #define AIROHA_FOE_METER_GRP3			GENMASK(8, 5)
 #define AIROHA_FOE_METER_GRP2			GENMASK(4, 0)
 
+#define AIROHA_FOE_PORTS_SPORT			GENMASK(31, 16)
+#define AIROHA_FOE_PORTS_DPORT			GENMASK(15, 0)
 #define AIROHA_FOE_L2_ETYPE			GENMASK(31, 16)
 #define AIROHA_FOE_L2_VLAN1			GENMASK(15, 0)
 #define AIROHA_FOE_L2_DMAC_LO			GENMASK(31, 16)
 #define AIROHA_FOE_L2_VLAN2			GENMASK(15, 0)
 #define AIROHA_FOE_L2_SMAC_LO			GENMASK(31, 16)
 #define AIROHA_FOE_L2_PPPOE_ID			GENMASK(15, 0)
+
+/* FoE v1 (EcoNet EN751627 and EN7528). */
+#define AIROHA_FOE_V1_INVALID_HASH		0xffff
+#define AIROHA_FOE_V1_FP_QDMA_LAN		3
+
+#define AIROHA_FOE_V1_IPV4_IB2_WORD		4
+#define AIROHA_FOE_V1_IPV4_DATA_WORD		10
+#define AIROHA_FOE_V1_IPV4_L2_WORD		11
+#define AIROHA_FOE_V1_IPV6_DATA_WORD		13
+#define AIROHA_FOE_V1_IPV6_IB2_WORD		14
+#define AIROHA_FOE_V1_IPV6_L2_WORD		15
+
+#define AIROHA_FOE_V1_IB1_BIND_VLAN_LAYER	GENMASK(18, 16)
+#define AIROHA_FOE_V1_IB1_BIND_PPPOE		BIT(19)
+#define AIROHA_FOE_V1_IB1_BIND_VLAN_TAG		BIT(20)
+#define AIROHA_FOE_V1_IB1_BIND_CACHE		BIT(22)
+
+#define AIROHA_FOE_V1_IB2_QID			GENMASK(3, 0)
+#define AIROHA_FOE_V1_IB2_PSE_QOS		BIT(4)
+#define AIROHA_FOE_V1_IB2_PSE_PORT		GENMASK(7, 5)
+#define AIROHA_FOE_V1_IB2_MULTICAST		BIT(8)
+#define AIROHA_FOE_V1_IB2_PCP			BIT(9)
+#define AIROHA_FOE_V1_IB2_PORT_MG		GENMASK(17, 12)
+#define AIROHA_FOE_V1_IB2_PORT_AG		GENMASK(23, 18)
+
+#define AIROHA_FOE_V1_ACTDP			GENMASK(31, 24)
+#define AIROHA_FOE_V1_SHAPER_ID			GENMASK(23, 16)
+#define AIROHA_FOE_V1_CHANNEL			GENMASK(15, 8)
+
+#define AIROHA_PPE_V1_L2_MAX_SUBFLOWS		256
+#define AIROHA_PPE_V1_L2_SUBFLOW_IDLE		(30 * HZ)
 
 struct airoha_foe_bridge {
 	u32 dest_mac_hi;
@@ -573,6 +606,12 @@ struct airoha_foe_ipv6 {
 
 			u32 meter;
 		};
+		struct {
+			u32 rsv[3];
+			u32 data;
+			u32 ib2;
+			u32 l2[5];
+		} v1;
 		/* EN7523 keeps three 6RD words before data and stores
 		 * the full source MAC address instead of an SMAC index.
 		 */
@@ -626,6 +665,59 @@ struct airoha_foe_entry {
 		u8 data[AIROHA_FOE_ENTRY_SIZE];
 	};
 };
+
+static inline bool
+airoha_foe_v1_is_ipv6_5t(const struct airoha_foe_entry *entry)
+{
+	return FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1) ==
+	       PPE_PKT_TYPE_IPV6_ROUTE_5T;
+}
+
+static inline unsigned int
+airoha_foe_v1_ib2_word(const struct airoha_foe_entry *entry)
+{
+	return airoha_foe_v1_is_ipv6_5t(entry) ? AIROHA_FOE_V1_IPV6_IB2_WORD :
+						 AIROHA_FOE_V1_IPV4_IB2_WORD;
+}
+
+static inline unsigned int
+airoha_foe_v1_data_word(const struct airoha_foe_entry *entry)
+{
+	return airoha_foe_v1_is_ipv6_5t(entry) ? AIROHA_FOE_V1_IPV6_DATA_WORD :
+						 AIROHA_FOE_V1_IPV4_DATA_WORD;
+}
+
+static inline unsigned int
+airoha_foe_v1_l2_word(const struct airoha_foe_entry *entry)
+{
+	return airoha_foe_v1_is_ipv6_5t(entry) ? AIROHA_FOE_V1_IPV6_L2_WORD :
+						 AIROHA_FOE_V1_IPV4_L2_WORD;
+}
+
+static inline u32 *airoha_foe_v1_ib2(struct airoha_foe_entry *entry)
+{
+	return &entry->words[airoha_foe_v1_ib2_word(entry)];
+}
+
+static inline u32 *airoha_foe_v1_data(struct airoha_foe_entry *entry)
+{
+	return &entry->words[airoha_foe_v1_data_word(entry)];
+}
+
+static inline u32 *airoha_foe_v1_l2(struct airoha_foe_entry *entry)
+{
+	return &entry->words[airoha_foe_v1_l2_word(entry)];
+}
+
+static __always_inline void
+airoha_foe_v1_l2_set(struct airoha_foe_entry *entry,
+		     unsigned int word, u32 mask, u32 val)
+{
+	u32 *l2 = airoha_foe_v1_l2(entry);
+
+	l2[word] &= ~mask;
+	l2[word] |= FIELD_PREP(mask, val);
+}
 
 struct airoha_foe_stats64 {
 	u64 bytes;
@@ -686,6 +778,29 @@ struct airoha_flow_table_entry {
 
 	struct rhash_head node;
 	unsigned long cookie;
+
+	/* FoE v1 bind-on-RX state */
+	struct hlist_node v1_list;
+	unsigned long v1_lastused;
+	const void *v1_owner;
+	u16 addr_type;
+	u16 src_port;
+	u16 dest_port;
+	union {
+		struct {
+			u32 src_ip;
+			u32 dest_ip;
+		};
+		struct {
+			struct in6_addr src_ip6;
+			struct in6_addr dest_ip6;
+		};
+	};
+	struct airoha_flow_table_entry *v1_parent;
+	u8 v1_l2_smac[ETH_ALEN];
+	u8 v1_l2_dmac[ETH_ALEN];
+	u16 v1_l2_vlan;
+	u16 v1_children;
 
 	/* Must be last --ends in a flexible-array member. */
 	struct airoha_foe_entry data;
@@ -811,12 +926,30 @@ struct airoha_ppe_lro_entry {
 	bool valid;
 };
 
+#define AIROHA_PPE_CPU_REASON_NO_FLOW			0x07
+#define AIROHA_PPE_CPU_REASON_HIT_UNBIND		0x0e
+#define AIROHA_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED	0x0f
+#define AIROHA_PPE_CPU_REASON_KEEPALIVE_DUP_OLD_HDR	0x15
+
+struct airoha_ppe_v1 {
+	/* Bridged IP traffic binds dynamically as L3 subflows under @l2_flows. */
+	struct hlist_head l2_flows;
+	u32 l2_subflows;
+	u32 l2_subflow_full;
+	u32 l2_lookups;
+	u32 l2_misses;
+	u32 rx_multicast_skip;
+	u32 rx_keepalive;
+};
+
 struct airoha_ppe {
 	struct airoha_ppe_dev dev;
 	struct airoha_eth *eth;
 
 	void *foe;
 	dma_addr_t foe_dma;
+
+	struct list_head block_cb_list;
 
 	struct rhashtable l2_flows;
 	struct hlist_head pending_flows;
@@ -831,6 +964,8 @@ struct airoha_ppe {
 	/* Protected by ppe_lock; one TCP connection per LRO queue. */
 	struct airoha_ppe_lro_entry
 		lro[AIROHA_MAX_NUM_QDMA][EN7523_AIROHA_MAX_NUM_LRO_QUEUES];
+
+	struct airoha_ppe_v1 v1;
 
 	struct dentry *debugfs_dir;
 };
@@ -1035,6 +1170,10 @@ void airoha_ppe_set_cpu_port(struct airoha_gdm_dev *dev, u8 ppe_id, u8 fport);
 bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index);
 void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
 			  u16 hash, bool rx_wlan);
+void airoha_ppe_v1_check_skb(struct airoha_ppe *ppe, struct sk_buff *skb,
+			     u16 hash, u8 reason);
+int airoha_ppe_setup_tc(struct airoha_ppe *ppe, struct net_device *dev,
+			enum tc_setup_type type, void *type_data);
 int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data);
 int airoha_ppe_init(struct airoha_eth *eth);
 void airoha_ppe_deinit(struct airoha_eth *eth);
