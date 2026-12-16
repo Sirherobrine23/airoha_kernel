@@ -3783,7 +3783,18 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 	if (err)
 		return err;
 
-	err = of_get_ethdev_address(np, netdev);
+	if (port->id == AIROHA_GDM2_IDX &&
+	    of_device_is_compatible(np, "airoha,eth-port") &&
+	    !of_property_present(np, "mac-address") &&
+	    !of_property_present(np, "local-mac-address") &&
+	    !of_property_present(np, "nvmem-cells")) {
+		struct device_node *parent = of_get_parent(np);
+
+		err = of_get_ethdev_address(parent, netdev);
+		of_node_put(parent);
+	} else {
+		err = of_get_ethdev_address(np, netdev);
+	}
 	if (err) {
 		if (err == -EPROBE_DEFER)
 			return err;
@@ -3859,6 +3870,44 @@ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
 
 	/* Default nbq value to ensure backward compatibility */
 	nbq = id == AIROHA_GDM3_IDX && airoha_is_7581(eth) ? 4 : 0;
+
+	if (id == AIROHA_GDM2_IDX) {
+		struct device_node *gdm2_node = NULL;
+		bool has_children = false;
+		int enableds = 0;
+
+		for_each_child_of_node(np, node) {
+			if (!of_device_is_compatible(node, "airoha,eth-port"))
+				continue;
+
+			has_children = true;
+			if (!of_device_is_available(node))
+				continue;
+
+			enableds++;
+			if (!gdm2_node)
+				gdm2_node = of_node_get(node);
+		}
+
+		if (enableds > 1) {
+			dev_err(eth->dev,
+				"more than one node enabled on GDM2 (%d)\n",
+				enableds);
+			of_node_put(gdm2_node);
+			return -EINVAL;
+		}
+
+		if (gdm2_node) {
+			err = airoha_alloc_gdm_device(eth, port, 0, gdm2_node);
+			of_node_put(gdm2_node);
+			return err;
+		}
+
+		if (has_children)
+			return 0;
+
+		return airoha_alloc_gdm_device(eth, port, 0, np);
+	}
 
 	for_each_child_of_node(np, node) {
 		/* Multiple external serdes connected to the FE GDM port via an
@@ -4130,6 +4179,8 @@ static int airoha_en7581_get_sport(struct airoha_gdm_port *port, int nbq)
 static u32 airoha_en7581_get_vip_port(struct airoha_gdm_port *port, int nbq)
 {
 	switch (port->id) {
+	case AIROHA_GDM2_IDX:
+		return BIT(AIROHA_GDM2_IDX);
 	case AIROHA_GDM3_IDX:
 		if (nbq == 4)
 			return XSI_PCIE0_VIP_PORT_MASK;
@@ -4214,6 +4265,8 @@ static int airoha_an7583_get_sport(struct airoha_gdm_port *port, int nbq)
 static u32 airoha_an7583_get_vip_port(struct airoha_gdm_port *port, int nbq)
 {
 	switch (port->id) {
+	case AIROHA_GDM2_IDX:
+		return BIT(AIROHA_GDM2_IDX);
 	case AIROHA_GDM3_IDX:
 		if (!nbq)
 			return XSI_ETH_VIP_PORT_MASK;
