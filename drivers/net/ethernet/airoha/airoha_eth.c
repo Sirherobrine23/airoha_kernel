@@ -4,6 +4,7 @@
  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
  */
 #include <linux/bitops.h>
+#include <linux/cleanup.h>
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/of.h>
@@ -42,10 +43,18 @@ u32 airoha_rmw(void __iomem *base, u32 offset, u32 mask, u32 val)
 	return val;
 }
 
+static int airoha_qdma_irq_reg_count(struct airoha_qdma *qdma)
+{
+	/* AN7552 use two status/enable words per IRQ bank. */
+	return (airoha_is_7552(qdma->eth)) ?
+	       2 : QDMA_INT_REG_MAX;
+}
+
 static u32 airoha_qdma_rx_irq_mask(struct airoha_qdma *qdma, int bank)
 {
-	/* EN7523 routes RX10..14 through the second IRQ bank. */
-	if (airoha_is_7523(qdma->eth) && bank == 1)
+	/* 16-ring QDMA routes RX10..14 through the second IRQ bank. */
+	if ((airoha_is_7523(qdma->eth) ||airoha_is_7552(qdma->eth))
+	    && bank == 1)
 		return GENMASK(14, 10);
 
 	return RX_IRQ_BANK_PIN_MASK(bank);
@@ -58,7 +67,7 @@ static void airoha_qdma_set_irqmask(struct airoha_irq_bank *irq_bank,
 	int bank = irq_bank - &qdma->irq_banks[0];
 	unsigned long flags;
 
-	if (WARN_ON_ONCE(index >= ARRAY_SIZE(irq_bank->irqmask)))
+	if (WARN_ON_ONCE(index >= airoha_qdma_irq_reg_count(qdma)))
 		return;
 
 	spin_lock_irqsave(&irq_bank->irq_lock, flags);
@@ -518,7 +527,7 @@ static void airoha_fe_lro_rxq_enable(struct airoha_eth *eth, int qdma_id,
 				     int lro_queue_index, int qid,
 				     int buf_size)
 {
-	u32 agg_count = airoha_is_7523(eth) ?
+	u32 agg_count = (airoha_is_7523(eth) || airoha_is_7552(eth)) ?
 			EN7523_AIROHA_RXQ_LRO_MAX_AGG_COUNT :
 			AIROHA_RXQ_LRO_MAX_AGG_COUNT;
 	int id = qdma_id + 1;
@@ -558,6 +567,14 @@ static void airoha_fe_lro_disable(struct airoha_eth *eth, int qdma_id)
 				EN7523_LRO_RXQ_EN_MASK |
 				EN7523_LRO_ALL_RXQ_MASK);
 		airoha_ppe_lro_flush(eth, qdma_id);
+	} else if (airoha_is_7552(eth)) {
+		/* Four-queue LRO uses only the first RXQ mapping register. */
+		airoha_fe_clear(eth, REG_CDM_LRO_EN(id),
+				AN7552_LRO_RXQ_EN_MASK);
+		airoha_ppe_lro_flush(eth, qdma_id);
+		for (i = 0; i < EN7523_AIROHA_MAX_NUM_LRO_QUEUES; i++)
+			airoha_fe_clear(eth, REG_CDM_LRO_RXQ(id, i),
+					LRO_RXQ_MASK(i));
 	} else {
 		airoha_fe_clear(eth, REG_CDM_LRO_EN(id), LRO_RXQ_EN_MASK);
 		for (i = 0; i < AIROHA_MAX_NUM_LRO_QUEUES; i++)
@@ -575,6 +592,9 @@ static bool airoha_fe_lro_is_enabled(struct airoha_eth *eth, int qdma_id)
 	if (airoha_is_7523(eth))
 		return airoha_fe_get(eth, REG_CDM_LRO_EN(qdma_id + 1),
 				     EN7523_LRO_RXQ_EN_MASK);
+	if (airoha_is_7552(eth))
+		return airoha_fe_get(eth, REG_CDM_LRO_EN(qdma_id + 1),
+				     AN7552_LRO_RXQ_EN_MASK);
 
 	return airoha_fe_get(eth, REG_CDM_LRO_EN(qdma_id + 1),
 			     LRO_RXQ_EN_MASK);
@@ -601,7 +621,7 @@ static void airoha_dev_lro_enable(struct airoha_gdm_dev *dev)
 			continue;
 
 		size = SKB_WITH_OVERHEAD(AIROHA_RX_LEN(q->buf_size));
-		if (airoha_is_7523(eth))
+		if (airoha_is_7523(eth) || airoha_is_7552(eth))
 			size = min_t(u32, size,
 				     EN7523_AIROHA_RXQ_LRO_MAX_AGG_SIZE);
 		size = min_t(u32, size, AIROHA_MAX_RX_SIZE);
@@ -709,6 +729,39 @@ static void airoha_fe_irq_cleanup(struct airoha_eth *eth)
 	eth->fe_irq = 0;
 }
 
+static void airoha_fe_pse_init(struct airoha_eth *eth)
+{
+	u32 reset = FE_RST_CORE_MASK;
+
+	/* EN7523 and AN7552 extend the PSE pool with GDMP SRAM. */
+	if (airoha_is_7523(eth) || airoha_is_7552(eth)) {
+		airoha_wr(eth->gdmp_regs, 0x74, 3);
+		if (airoha_is_7523(eth))
+			airoha_fe_wr(eth, PSE_FQ_CFG, 0x500);
+		else
+			airoha_fe_wr(eth, AN7552_PSE_FQ_CFG, 0x500);
+	}
+
+	if (!airoha_is_7552(eth))
+		reset |= FE_RST_GDM3_MBI_ARB_MASK | FE_RST_GDM4_MBI_ARB_MASK;
+	airoha_fe_wr(eth, REG_FE_RST_GLO_CFG, reset);
+	usleep_range(1000, 2000);
+
+	/* AN7552 uses a fixed threshold and keeps silicon OQ reservations. */
+	if (airoha_is_7552(eth))
+		airoha_fe_wr(eth, AN7552_PSE_SHARE_USED_THD, 0x01e001f4);
+}
+
+static void airoha_fe_pse_iq_init(struct airoha_eth *eth)
+{
+	airoha_fe_rmw(eth, REG_PSE_IQ_REV1, PSE_IQ_RES1_P2_MASK,
+		      FIELD_PREP(PSE_IQ_RES1_P2_MASK, 0x10));
+	airoha_fe_rmw(eth, REG_PSE_IQ_REV2,
+		      PSE_IQ_RES2_P5_MASK | PSE_IQ_RES2_P4_MASK,
+		      FIELD_PREP(PSE_IQ_RES2_P5_MASK, 0x40) |
+		      FIELD_PREP(PSE_IQ_RES2_P4_MASK, 0x34));
+}
+
 static int airoha_fe_init(struct airoha_eth *eth)
 {
 	/* No FE event may be unmasked before airoha_fe_irq_init(). */
@@ -717,16 +770,21 @@ static int airoha_fe_init(struct airoha_eth *eth)
 
 	airoha_fe_maccr_init(eth);
 
-	/* PSE IQ reserve */
-	airoha_fe_rmw(eth, REG_PSE_IQ_REV1, PSE_IQ_RES1_P2_MASK,
-		      FIELD_PREP(PSE_IQ_RES1_P2_MASK, 0x10));
-	airoha_fe_rmw(eth, REG_PSE_IQ_REV2,
-		      PSE_IQ_RES2_P5_MASK | PSE_IQ_RES2_P4_MASK,
-		      FIELD_PREP(PSE_IQ_RES2_P5_MASK, 0x40) |
-		      FIELD_PREP(PSE_IQ_RES2_P4_MASK, 0x34));
+	if (airoha_is_7552(eth)) {
+		/* Program 32-byte L2 space in 128-byte PSE pages before reset. */
+		airoha_fe_rmw(eth, REG_FE_DMA_GLO_CFG,
+			      FE_DMA_GLO_L2_SPACE_MASK | FE_DMA_GLO_PG_SZ_MASK,
+			      FIELD_PREP(FE_DMA_GLO_L2_SPACE_MASK, 2) |
+			      FE_DMA_GLO_PG_SZ_MASK);
+		airoha_fe_pse_init(eth);
+	} else {
+		airoha_fe_pse_iq_init(eth);
+	}
 
 	/* enable FE copy engine for KA/DPI */
-	airoha_fe_wr(eth, REG_FE_PCE_CFG, PCE_DPI_EN_MASK | PCE_KA_EN_MASK);
+	airoha_fe_wr(eth, REG_FE_PCE_CFG,
+		     airoha_is_7552(eth) ? 0 :
+					   PCE_DPI_EN_MASK | PCE_KA_EN_MASK);
 	/* set vip queue selection to ring 1 */
 	airoha_fe_rmw(eth, REG_CDM_FWD_CFG(1),
 		      airoha_is_7523(eth) ? EN7523_CDM_VIP_QSEL_MASK :
@@ -740,46 +798,41 @@ static int airoha_fe_init(struct airoha_eth *eth)
 		      airoha_is_7523(eth) ?
 		      FIELD_PREP(EN7523_CDM_VIP_QSEL_MASK, 0x4) :
 		      FIELD_PREP(CDM_VIP_QSEL_MASK, 0x4));
-	/* set GDM4 source interface offset to 8 */
-	if (!airoha_is_7523(eth))
-		airoha_fe_rmw(eth, REG_GDM_SRC_PORT_SET(4),
-			      GDM_SPORT_OFF2_MASK |
-			      GDM_SPORT_OFF1_MASK |
-			      GDM_SPORT_OFF0_MASK,
-			      FIELD_PREP(GDM_SPORT_OFF2_MASK, 8) |
-			      FIELD_PREP(GDM_SPORT_OFF1_MASK, 8) |
-			      FIELD_PREP(GDM_SPORT_OFF0_MASK, 8));
+	if (!airoha_is_7552(eth)) {
+		/* set GDM4 source interface offset to 8 */
+		if (!airoha_is_7523(eth))
+			airoha_fe_rmw(eth, REG_GDM_SRC_PORT_SET(4),
+				      GDM_SPORT_OFF2_MASK |
+				      GDM_SPORT_OFF1_MASK |
+				      GDM_SPORT_OFF0_MASK,
+				      FIELD_PREP(GDM_SPORT_OFF2_MASK, 8) |
+				      FIELD_PREP(GDM_SPORT_OFF1_MASK, 8) |
+				      FIELD_PREP(GDM_SPORT_OFF0_MASK, 8));
 
-	/* set PSE Page as 128B */
-	airoha_fe_rmw(eth, REG_FE_DMA_GLO_CFG,
-		      FE_DMA_GLO_L2_SPACE_MASK | FE_DMA_GLO_PG_SZ_MASK,
-		      FIELD_PREP(FE_DMA_GLO_L2_SPACE_MASK,
-				 airoha_is_7523(eth) ? 3 : 2) |
-		      FE_DMA_GLO_PG_SZ_MASK);
-	/* Extend the PSE pool with GDMP SRAM on EN7523 before soft reset. */
-	if (airoha_is_7523(eth)) {
-		airoha_wr(eth->gdmp_regs, 0x74, 3);
-		airoha_fe_wr(eth, EN7523_PSE_FQ_CFG, 0x500);
+		/* set PSE Page as 128B */
+		airoha_fe_rmw(eth, REG_FE_DMA_GLO_CFG,
+			      FE_DMA_GLO_L2_SPACE_MASK | FE_DMA_GLO_PG_SZ_MASK,
+			      FIELD_PREP(FE_DMA_GLO_L2_SPACE_MASK,
+					 airoha_is_7523(eth) ? 3 : 2) |
+			      FE_DMA_GLO_PG_SZ_MASK);
+		airoha_fe_pse_init(eth);
+
+		/* connect RxRing1 and RxRing15 to PSE Port0 OQ-1
+		 * connect other rings to PSE Port0 OQ-0
+		 */
+		airoha_fe_wr(eth, REG_FE_CDM1_OQ_MAP0, BIT(4));
+		airoha_fe_wr(eth, REG_FE_CDM1_OQ_MAP1, BIT(28));
+		airoha_fe_wr(eth, REG_FE_CDM1_OQ_MAP2, BIT(4));
+		airoha_fe_wr(eth, REG_FE_CDM1_OQ_MAP3, BIT(28));
 	}
-	airoha_fe_wr(eth, REG_FE_RST_GLO_CFG,
-		     FE_RST_CORE_MASK | FE_RST_GDM3_MBI_ARB_MASK |
-		     FE_RST_GDM4_MBI_ARB_MASK);
-	usleep_range(1000, 2000);
-
-	/* connect RxRing1 and RxRing15 to PSE Port0 OQ-1
-	 * connect other rings to PSE Port0 OQ-0
-	 */
-	airoha_fe_wr(eth, REG_FE_CDM1_OQ_MAP0, BIT(4));
-	airoha_fe_wr(eth, REG_FE_CDM1_OQ_MAP1, BIT(28));
-	airoha_fe_wr(eth, REG_FE_CDM1_OQ_MAP2, BIT(4));
-	airoha_fe_wr(eth, REG_FE_CDM1_OQ_MAP3, BIT(28));
 
 	airoha_fe_vip_setup(eth);
 	/* EN7581 TDMA flow control uses the PSE shared buffer. */
 	if (airoha_is_7581(eth))
 		airoha_fe_clear(eth, REG_PSE_FC_CFG,
 				EN7581_PSE_TDMA_SHARE_DIS_MASK);
-	airoha_fe_pse_ports_init(eth);
+	if (!airoha_is_7552(eth))
+		airoha_fe_pse_ports_init(eth);
 
 	if (airoha_is_7581(eth) || airoha_is_7583(eth))
 		airoha_fe_set(eth, REG_GDM_MISC_CFG,
@@ -811,25 +864,31 @@ static int airoha_fe_init(struct airoha_eth *eth)
 			      FIELD_PREP(IP_ASSEMBLE_NBQ_MASK, 22));
 	}
 
-	if (airoha_is_7523(eth)) {
-		airoha_fe_set(eth, REG_GDM_FWD_CFG(AIROHA_GDM3_IDX),
-			      GDM_PAD_EN_MASK | GDM_STRIP_CRC_MASK);
-	} else {
-		airoha_fe_set(eth, REG_GDM_FWD_CFG(AIROHA_GDM3_IDX),
-			      GDM_PAD_EN_MASK);
-		airoha_fe_set(eth, REG_GDM_FWD_CFG(AIROHA_GDM4_IDX),
-			      GDM_PAD_EN_MASK);
+	if (!airoha_is_7552(eth)) {
+		if (airoha_is_7523(eth)) {
+			airoha_fe_set(eth, REG_GDM_FWD_CFG(AIROHA_GDM3_IDX),
+				      GDM_PAD_EN_MASK | GDM_STRIP_CRC_MASK);
+		} else {
+			airoha_fe_set(eth, REG_GDM_FWD_CFG(AIROHA_GDM3_IDX),
+				      GDM_PAD_EN_MASK);
+			airoha_fe_set(eth, REG_GDM_FWD_CFG(AIROHA_GDM4_IDX),
+				      GDM_PAD_EN_MASK);
+		}
+
+		/* Enable split for MIB counters for GDM3 and GDM4 */
+		airoha_fe_set(eth, REG_FE_GDM_MIB_CFG(AIROHA_GDM3_IDX),
+			      FE_GDM_TX_MIB_SPLIT_EN_MASK |
+			      FE_GDM_RX_MIB_SPLIT_EN_MASK);
+		airoha_fe_set(eth, REG_FE_GDM_MIB_CFG(AIROHA_GDM4_IDX),
+			      FE_GDM_TX_MIB_SPLIT_EN_MASK |
+			      FE_GDM_RX_MIB_SPLIT_EN_MASK);
 	}
 
-	/* Enable split for MIB counters for GDM3 and GDM4 */
-	airoha_fe_set(eth, REG_FE_GDM_MIB_CFG(AIROHA_GDM3_IDX),
-		      FE_GDM_TX_MIB_SPLIT_EN_MASK |
-		      FE_GDM_RX_MIB_SPLIT_EN_MASK);
-	airoha_fe_set(eth, REG_FE_GDM_MIB_CFG(AIROHA_GDM4_IDX),
-		      FE_GDM_TX_MIB_SPLIT_EN_MASK |
-		      FE_GDM_RX_MIB_SPLIT_EN_MASK);
-
 	airoha_fe_crsn_qsel_init(eth);
+
+	/* AN7552 QDMA2 flow control uses PSE port 2, OQs 10 and 11. */
+	if (airoha_is_7552(eth))
+		airoha_fe_wr(eth, AN7552_QDMA2_FC_MAPPING5, 0x004b004a);
 
 	if (airoha_is_7523(eth)) {
 		int i;
@@ -863,10 +922,11 @@ static int airoha_fe_init(struct airoha_eth *eth)
 	}
 
 	/* default aging mode for mbi unlock issue */
-	airoha_fe_rmw(eth, REG_GDM_CHN_RLS(2),
-		      MBI_RX_AGE_SEL_MASK | MBI_TX_AGE_SEL_MASK,
-		      FIELD_PREP(MBI_RX_AGE_SEL_MASK, 3) |
-		      FIELD_PREP(MBI_TX_AGE_SEL_MASK, 3));
+	if (!airoha_is_7552(eth))
+		airoha_fe_rmw(eth, REG_GDM_CHN_RLS(2),
+			      MBI_RX_AGE_SEL_MASK | MBI_TX_AGE_SEL_MASK,
+			      FIELD_PREP(MBI_RX_AGE_SEL_MASK, 3) |
+			      FIELD_PREP(MBI_TX_AGE_SEL_MASK, 3));
 
 	/* disable IFC by default */
 	airoha_fe_clear(eth, REG_FE_CSR_IFC_CFG, FE_IFC_EN_MASK);
@@ -876,6 +936,16 @@ static int airoha_fe_init(struct airoha_eth *eth)
 		airoha_fe_set(eth, REG_GDM_INGRESS_CFG(AIROHA_GDM1_IDX),
 			      CPORT_TX_STAG_EN | CPORT_RX_STAG_EN |
 			      GDM1_RX_LAN_SPORT);
+
+	if (airoha_is_7552(eth)) {
+		airoha_set_gdm_port_fwd_cfg(eth,
+					    REG_GDM_FWD_CFG(AIROHA_GDM1_IDX),
+					    FE_PSE_PORT_CDM1);
+		airoha_set_gdm_port_fwd_cfg(eth,
+					    REG_GDM_FWD_CFG(AIROHA_GDM2_IDX),
+					    FE_PSE_PORT_DROP);
+		return 0;
+	}
 
 	/* enable 1:N vlan action, init vlan table */
 	airoha_fe_set(eth, REG_MC_VLAN_EN, MC_VLAN_EN_MASK);
@@ -1177,7 +1247,7 @@ static bool airoha_qdma_should_check_ppe_skb(struct airoha_eth *eth,
 	if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
 		return true;
 
-	if (!airoha_is_7523(eth))
+	if (!airoha_is_7523(eth) && !airoha_is_7552(eth))
 		return false;
 
 	return reason == PPE_CPU_REASON_HIT_UNBIND ||
@@ -1295,8 +1365,11 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 		}
 
 		if (airoha_qdma_foe_entry_is_valid(eth, hash)) {
-			if (airoha_is_7523(eth) && eth->ppe &&
-			    airoha_qdma_should_check_ppe_skb(eth, reason))
+			if (eth->ppe &&
+			    ((airoha_is_7523(eth) &&
+			      airoha_qdma_should_check_ppe_skb(eth, reason)) ||
+			     (airoha_is_7552(eth) &&
+			      reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)))
 				airoha_ppe_check_lro(q->qdma, q->skb, hash);
 
 			skb_set_hash(q->skb, jhash_1word(hash, 0),
@@ -1382,7 +1455,7 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
 		return -ENOMEM;
 
 	if (lro_q)
-		pp_params.order = airoha_is_7523(eth) ?
+		pp_params.order = (airoha_is_7523(eth) || airoha_is_7552(eth)) ?
 				  EN7523_AIROHA_LRO_PAGE_ORDER :
 				  AIROHA_LRO_PAGE_ORDER;
 	else
@@ -1399,6 +1472,9 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
 
 	if (lro_q && airoha_is_7523(eth))
 		q->buf_size = SKB_HEAD_ALIGN(EN7523_AIROHA_RXQ_LRO_MAX_AGG_SIZE);
+	else if (lro_q && airoha_is_7552(eth))
+		q->buf_size = SKB_HEAD_ALIGN(EN7523_AIROHA_RXQ_LRO_MAX_AGG_SIZE +
+					     sizeof(struct skb_shared_info));
 	else
 		q->buf_size = lro_q ? pp_params.max_len : pp_params.max_len / 2;
 	q->ndesc = ndesc;
@@ -1979,11 +2055,13 @@ static int airoha_qdma_init_hfwd_queues(struct airoha_qdma *qdma)
 			FIELD_PREP(HW_FWD_DSCP_PAYLOAD_SIZE_MASK, !!id));
 	airoha_qdma_rmw(qdma, REG_FWD_DSCP_LOW_THR, FWD_DSCP_LOW_THR_MASK,
 			FIELD_PREP(FWD_DSCP_LOW_THR_MASK, 128));
+	/* AN7552 clears LMGR_SRAM_MODE_MASK to use DRAM mode. */
 	airoha_qdma_rmw(qdma, REG_LMGR_INIT_CFG,
 			LMGR_INIT_START | LMGR_SRAM_MODE_MASK |
 			HW_FWD_DESC_NUM_MASK,
 			FIELD_PREP(HW_FWD_DESC_NUM_MASK, num_desc) |
-			LMGR_INIT_START | LMGR_SRAM_MODE_MASK);
+			LMGR_INIT_START |
+			(airoha_is_7552(eth) ? 0 : LMGR_SRAM_MODE_MASK));
 
 	return read_poll_timeout(airoha_qdma_rr, status,
 				 !(status & LMGR_INIT_START), USEC_PER_MSEC,
@@ -2094,18 +2172,27 @@ static void airoha_qdma_set_rx_coalesce(struct airoha_qdma *qdma)
 
 static int airoha_qdma_hw_init(struct airoha_qdma *qdma)
 {
+	bool compact_irq = airoha_qdma_irq_reg_count(qdma) == 2;
 	int i;
+
+	if (compact_irq) {
+		for (i = 0; i < airoha_qdma_irq_reg_count(qdma); i++)
+			airoha_qdma_wr(qdma, REG_INT_STATUS(i), 0xffffffff);
+	}
 
 	for (i = 0; i < qdma->eth->soc->irq_banks; i++) {
 		u32 mask = airoha_qdma_rx_irq_mask(qdma, i);
 
-		/* clear pending irqs */
-		airoha_qdma_wr(qdma, REG_INT_STATUS(i), 0xffffffff);
+		if (!compact_irq)
+			airoha_qdma_wr(qdma, REG_INT_STATUS(i), 0xffffffff);
 		/* setup rx irqs */
 		airoha_qdma_irq_enable(&qdma->irq_banks[i], QDMA_INT_REG_IDX0,
 				       INT_RX0_MASK(mask));
 		airoha_qdma_irq_enable(&qdma->irq_banks[i], QDMA_INT_REG_IDX1,
 				       INT_RX1_MASK(mask));
+		if (compact_irq)
+			continue;
+
 		airoha_qdma_irq_enable(&qdma->irq_banks[i], QDMA_INT_REG_IDX2,
 				       INT_RX2_MASK(RX_IRQ_BANK_PIN_MASK(i)));
 		airoha_qdma_irq_enable(&qdma->irq_banks[i], QDMA_INT_REG_IDX3,
@@ -2114,8 +2201,9 @@ static int airoha_qdma_hw_init(struct airoha_qdma *qdma)
 	/* setup tx irqs */
 	airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX0,
 			       TX_COHERENT_LOW_INT_MASK | INT_TX_MASK);
-	airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX4,
-			       TX_COHERENT_HIGH_INT_MASK);
+	if (!compact_irq)
+		airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX4,
+				       TX_COHERENT_HIGH_INT_MASK);
 
 	/* setup irq binding */
 	for (i = 0; i < qdma->eth->soc->tx_ring; i++) {
@@ -2170,12 +2258,12 @@ static irqreturn_t airoha_irq_handler(int irq, void *dev_instance)
 {
 	struct airoha_irq_bank *irq_bank = dev_instance;
 	struct airoha_qdma *qdma = irq_bank->qdma;
+	u32 intr[ARRAY_SIZE(irq_bank->irqmask)] = {};
 	u32 rx_intr_mask = 0, rx_intr1, rx_intr2;
-	u32 intr[ARRAY_SIZE(irq_bank->irqmask)];
 	u32 pending = 0;
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(intr); i++) {
+	for (i = 0; i < airoha_qdma_irq_reg_count(qdma); i++) {
 		intr[i] = airoha_qdma_rr(qdma, REG_INT_STATUS(i));
 		intr[i] &= irq_bank->irqmask[i];
 		airoha_qdma_wr(qdma, REG_INT_STATUS(i), intr[i]);
@@ -2253,6 +2341,13 @@ static int airoha_qdma_init_irq_banks(struct platform_device *pdev,
 					     "failed to get QDMA%d IRQ bank %d (%s)\n",
 					     id, i, irq_name);
 
+		if (airoha_is_7552(eth)) {
+			int j;
+
+			for (j = 0; j < airoha_qdma_irq_reg_count(qdma); j++)
+				airoha_qdma_wr(qdma, REG_INT_ENABLE(i, j), 0);
+		}
+
 		name = devm_kasprintf(eth->dev, GFP_KERNEL,
 				      KBUILD_MODNAME ".%d", irq_index);
 		if (!name)
@@ -2284,6 +2379,9 @@ static int airoha_qdma_init(struct platform_device *pdev,
 	if (IS_ERR(qdma->regs))
 		return dev_err_probe(eth->dev, PTR_ERR(qdma->regs),
 				     "failed to iomap qdma%d regs\n", id);
+
+	if (airoha_is_7552(eth))
+		airoha_qdma_wr(qdma, REG_QDMA_GLOBAL_CFG, 0);
 
 	qdma->q_tx = devm_kcalloc(eth->dev, eth->soc->tx_ring,
 				  sizeof(*qdma->q_tx), GFP_KERNEL);
@@ -2322,7 +2420,7 @@ static void airoha_qdma_cleanup(struct airoha_eth *eth,
 	if (!qdma->eth)
 		return;
 
-	if (airoha_is_7523(eth)) {
+	if (airoha_is_7523(eth) || airoha_is_7552(eth)) {
 		if (!IS_ERR_OR_NULL(qdma->regs))
 			airoha_qdma_wr(qdma, REG_QDMA_GLOBAL_CFG, 0);
 		if (qdma->irq_banks) {
@@ -2333,7 +2431,7 @@ static void airoha_qdma_cleanup(struct airoha_eth *eth,
 				if (!bank->qdma)
 					continue;
 
-				for (j = 0; j < ARRAY_SIZE(bank->irqmask); j++)
+				for (j = 0; j < airoha_qdma_irq_reg_count(qdma); j++)
 					airoha_qdma_irq_disable(bank, j,
 								U32_MAX);
 				if (bank->irq > 0)
@@ -3312,7 +3410,7 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
 	airoha_qdma_skb_get_mtk_meta(skb, netdev, AIROHA_MTK_TAG_TO_DESC,
 				     &skb_meta);
 
-	if (airoha_is_7523(qdma->eth))
+	if (airoha_is_7523(qdma->eth) || airoha_is_7552(qdma->eth))
 		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK, skb_meta.channel) |
 		       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK,
 				  skb_meta.mtk_tag | 0x8000);
@@ -3346,6 +3444,9 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
 	msg1 = FIELD_PREP(QDMA_ETH_TXMSG_NBOQ_MASK, dev->nbq) |
 	       FIELD_PREP(QDMA_ETH_TXMSG_FPORT_MASK, fport) |
 	       FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f);
+	if (airoha_is_7552(qdma->eth))
+		msg1 |= QDMA_ETH_TXMSG_ACNT_G1_MASK |
+			QDMA_ETH_TXMSG_ACNT_G0_MASK;
 
 	q = &qdma->q_tx[qid];
 	if (WARN_ON_ONCE(!q->ndesc))
@@ -4755,10 +4856,12 @@ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
 
 		/* Verify the provided nbq parameter is valid */
 		nbq = be32_to_cpup(nbq_ptr);
-		err = eth->soc->ops.get_sport(port, nbq);
-		if (err < 0) {
-			of_node_put(node);
-			return err;
+		if (eth->soc->ops.get_sport) {
+			err = eth->soc->ops.get_sport(port, nbq);
+			if (err < 0) {
+				of_node_put(node);
+				return err;
+			}
 		}
 
 		err = airoha_alloc_gdm_device(eth, port, nbq, node, false);
@@ -4887,7 +4990,7 @@ static int airoha_probe(struct platform_device *pdev)
 		goto error;
 	}
 
-	if (airoha_is_7523(eth)) {
+	if (airoha_is_7523(eth) || airoha_is_7552(eth)) {
 		eth->gdmp_regs =
 			devm_platform_ioremap_resource_byname(pdev, "gdmp");
 		if (IS_ERR(eth->gdmp_regs)) {
@@ -5240,6 +5343,27 @@ static int airoha_en7523_get_dev_from_sport(struct airoha_eth *eth, u32 sport,
 	return 0;
 }
 
+static int airoha_an7552_get_dev_from_sport(struct airoha_eth *eth, u32 sport,
+					    u16 *port, u16 *dev)
+{
+	*dev = 0;
+	switch (sport) {
+	case 0x0:
+	case 0x1:
+	case 0x10 ... 0x14:
+		*port = AIROHA_GDM1_IDX - 1;
+		break;
+	case 0x2:
+	case 0x5:
+		*port = AIROHA_GDM2_IDX - 1;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
 static const struct airoha_eth_soc_data en7523_soc_data = {
 	.version = 0x7523,
 	.xsi_rsts_names = en7523_xsi_rsts_names,
@@ -5257,6 +5381,26 @@ static const struct airoha_eth_soc_data en7523_soc_data = {
 		.get_sport = airoha_en7523_get_sport,
 		.get_vip_port = airoha_en7523_get_vip_port,
 		.get_dev_from_sport = airoha_en7523_get_dev_from_sport,
+	},
+};
+
+static const struct airoha_eth_soc_data an7552_soc_data = {
+	.version = 0x7552,
+	.xsi_rsts_names = NULL,
+	.num_xsi_rsts = 0,
+	.num_ppe = 1,
+	.rx_ring = 16,
+	.tx_ring = 8,
+	.tx_irq = 2,
+	.irq_banks = 4,
+	.max_gdm_ports = 4,
+	.ppe_sram_entries = 512,
+	.ppe_dram_entries = 16 * 1024,
+	.foe_version = AIROHA_FOE_VERSION_V2_TUNNEL,
+	.ops = {
+		.get_sport = airoha_en7523_get_sport,
+		.get_vip_port = airoha_en7523_get_vip_port,
+		.get_dev_from_sport = airoha_an7552_get_dev_from_sport,
 	},
 };
 
@@ -5304,6 +5448,7 @@ static const struct airoha_eth_soc_data an7583_soc_data = {
 
 static const struct of_device_id of_airoha_match[] = {
 	{ .compatible = "airoha,en7523-eth", .data = &en7523_soc_data },
+	{ .compatible = "airoha,an7552-eth", .data = &an7552_soc_data },
 	{ .compatible = "airoha,en7581-eth", .data = &en7581_soc_data },
 	{ .compatible = "airoha,an7583-eth", .data = &an7583_soc_data },
 	{ /* sentinel */ }
