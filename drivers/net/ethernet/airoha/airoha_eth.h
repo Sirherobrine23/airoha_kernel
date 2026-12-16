@@ -376,6 +376,11 @@ enum airoha_foe_version {
 	AIROHA_FOE_VERSION_V2_TUNNEL,
 };
 
+enum airoha_tso_version {
+	AIROHA_TSO_NONE,
+	AIROHA_TSO_V1,
+};
+
 enum {
 	AIROHA_FOE_STATE_INVALID,
 	AIROHA_FOE_STATE_UNBIND,
