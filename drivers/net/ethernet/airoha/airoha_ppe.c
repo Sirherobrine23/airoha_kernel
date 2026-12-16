@@ -884,10 +884,19 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 			airoha_foe_v1_entry_set_queue(hwe, 0);
 			*v1_data &= ~(AIROHA_FOE_V1_SHAPER_ID |
 				      AIROHA_FOE_V1_CHANNEL);
-			return 0;
+		} else {
+			airoha_foe_v1_entry_set_pse_port(hwe, port->id);
 		}
 
-		airoha_foe_v1_entry_set_pse_port(hwe, port->id);
+		/* Route EN7528 wired GDM1 PPE egress strictly on channel 1. */
+		if (airoha_is_7528(eth) && port->id == FE_PSE_PORT_GDM1) {
+			u32 *v1_data = airoha_foe_v1_data(hwe);
+
+			*v1_data &= ~(AIROHA_FOE_V1_SHAPER_ID |
+				      AIROHA_FOE_V1_CHANNEL);
+			*v1_data |= FIELD_PREP(AIROHA_FOE_V1_CHANNEL, 1);
+		}
+
 		return 0;
 	}
 

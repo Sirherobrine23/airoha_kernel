@@ -6808,12 +6808,14 @@ static const struct airoha_eth_soc_data en751627_soc_data = {
 static const struct airoha_eth_soc_data en7528_soc_data = {
 	.version = 0x7528,
 	.fe_irq_mask = FE_INT_ERROR_MASK,
-	.num_ppe = 0,
+	.num_ppe = 1,
 	.rx_ring = 16,
 	.tx_ring = 2,
 	.tx_irq = 1,
 	.irq_banks = 4,
 	.max_gdm_ports = 2,
+	.ppe_dram_entries = 16 * 1024,
+	.foe_version = AIROHA_FOE_VERSION_V1,
 	.ops = {
 		.get_dev_from_sport = airoha_legacy_qdma_get_dev_from_sport,
 	},
