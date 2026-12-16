@@ -49,6 +49,7 @@
 #define GDM2_TX_INTR2_MASK		BIT(18)
 #define GDM2_TX_INTR1_MASK		BIT(17)
 #define GDM2_TX_INTR0_MASK		BIT(16)
+#define FE_INT_TSO_MASK			GENMASK(15, 12)
 #define PSE_FQ_EMPTY_MASK		BIT(8)
 #define FE_INT_ERROR_MASK		(GDM2_RX_INTR3_MASK | \
 					 GDM2_RX_INTR2_MASK | \
@@ -101,6 +102,20 @@
 #define AN7552_QDMA2_FC_MAPPING5	0x21c4
 #define PSE_FQ_CFG			0x008c
 #define PSE_FQ_LIMIT_MASK		GENMASK(14, 0)
+
+/* PDMA TSO v2 registers in FE register space */
+#define AIROHA_TSO_RINGS		2
+#define AIROHA_TSO_DESCS		1024
+#define AIROHA_TSO_RING_BASE(_n)	(0x0800 + (_n) * 0x10)
+#define AIROHA_TSO_RING_SIZE(_n)	(0x0804 + (_n) * 0x10)
+#define AIROHA_TSO_RING_CPU(_n)		(0x0808 + (_n) * 0x10)
+#define AIROHA_TSO_RING_DMA(_n)		(0x080c + (_n) * 0x10)
+#define AIROHA_TSO_GLO_CFG		0x0a04
+#define AIROHA_TSO_TX_ENABLE		BIT(0)
+#define AIROHA_TSO_DELAY_INT		0x0a0c
+#define AIROHA_TSO_INT_STATUS		0x0a20
+#define AIROHA_TSO_INT_MASK		0x0a28
+#define AIROHA_TSO_TX_DONE		GENMASK(1, 0)
 
 /* EN7528 legacy FE/PSE registers. */
 #define REG_EN7528_PSE_FQFC_CFG		(PSE_BASE + 0x00)
