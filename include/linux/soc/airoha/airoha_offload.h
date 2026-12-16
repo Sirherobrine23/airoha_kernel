@@ -6,8 +6,10 @@
 #ifndef AIROHA_OFFLOAD_H
 #define AIROHA_OFFLOAD_H
 
+#include <linux/io.h>
 #include <linux/skbuff.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/workqueue.h>
 
 enum {
@@ -163,6 +165,11 @@ enum airoha_npu_wlan_get_cmd {
 	WLAN_FUNC_GET_WAIT_NPU_VERSION,
 };
 
+struct airoha_foe_stats {
+	u32 bytes;
+	u32 packets;
+};
+
 struct airoha_npu {
 #if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
 	struct device *dev;
@@ -211,6 +218,36 @@ struct airoha_npu {
 #if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
 struct airoha_npu *airoha_npu_get(struct device *dev);
 void airoha_npu_put(struct airoha_npu *npu);
+
+static inline int airoha_npu_ppe_setup(struct airoha_npu *npu)
+{
+	return npu->ops.ppe_init(npu);
+}
+
+static inline int airoha_npu_ppe_teardown(struct airoha_npu *npu)
+{
+	return npu->ops.ppe_deinit(npu);
+}
+
+static inline int airoha_npu_ppe_setup_stats(struct airoha_npu *npu,
+					     dma_addr_t addr,
+					     u32 num_stats_entries)
+{
+	return npu->ops.ppe_init_stats(npu, addr, num_stats_entries);
+}
+
+static inline void
+airoha_npu_ppe_reset_stats(struct airoha_npu *npu, u32 index)
+{
+	memset_io(&npu->stats[index], 0, sizeof(*npu->stats));
+}
+
+static inline void
+airoha_npu_ppe_get_stats(struct airoha_npu *npu, u32 index,
+			 struct airoha_foe_stats *stats)
+{
+	memcpy_fromio(stats, &npu->stats[index], sizeof(*npu->stats));
+}
 
 static inline int airoha_npu_wlan_init_reserved_memory(struct airoha_npu *npu)
 {
@@ -266,6 +303,35 @@ static inline struct airoha_npu *airoha_npu_get(struct device *dev)
 
 static inline void airoha_npu_put(struct airoha_npu *npu)
 {
+}
+
+static inline int airoha_npu_ppe_setup(struct airoha_npu *npu)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int airoha_npu_ppe_teardown(struct airoha_npu *npu)
+{
+	return 0;
+}
+
+static inline int airoha_npu_ppe_setup_stats(struct airoha_npu *npu,
+					     dma_addr_t addr,
+					     u32 num_stats_entries)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void
+airoha_npu_ppe_reset_stats(struct airoha_npu *npu, u32 index)
+{
+}
+
+static inline void
+airoha_npu_ppe_get_stats(struct airoha_npu *npu, u32 index,
+			 struct airoha_foe_stats *stats)
+{
+	memset(stats, 0, sizeof(*stats));
 }
 
 static inline int airoha_npu_wlan_init_reserved_memory(struct airoha_npu *npu)

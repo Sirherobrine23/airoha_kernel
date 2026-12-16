@@ -92,11 +92,8 @@ static inline u32 airoha_rx_dscp_num(int q)
 #define QDMA_METER_IDX(_n)		((_n) & 0xff)
 #define QDMA_METER_GROUP(_n)		(((_n) >> 8) & 0x3)
 
-#define PPE_SRAM_NUM_ENTRIES		(8 * 1024)
-#define PPE_STATS_NUM_ENTRIES		(4 * 1024)
-#define PPE_DRAM_NUM_ENTRIES		(16 * 1024)
-#define PPE_ENTRY_SIZE			80
-#define PPE_RAM_NUM_ENTRIES_SHIFT(_n)	(__ffs((_n) >> 10))
+#define AIROHA_FOE_ENTRY_SIZE		80
+#define AIROHA_FOE_ENTRY_WORDS		(AIROHA_FOE_ENTRY_SIZE / sizeof(u32))
 
 #define MTK_HDR_LEN			4
 #define MTK_HDR_XMIT_TAGGED_TPID_8100	1
@@ -320,6 +317,12 @@ struct airoha_hw_stats {
 	} mib_prev;
 };
 
+enum airoha_foe_version {
+	AIROHA_FOE_VERSION_V1,
+	AIROHA_FOE_VERSION_V2,
+	AIROHA_FOE_VERSION_V2_TUNNEL,
+};
+
 enum {
 	AIROHA_FOE_STATE_INVALID,
 	AIROHA_FOE_STATE_UNBIND,
@@ -502,13 +505,9 @@ struct airoha_foe_entry {
 				DECLARE_FLEX_ARRAY(u32, d);
 			};
 		};
-		u8 data[PPE_ENTRY_SIZE];
+		u32 words[AIROHA_FOE_ENTRY_WORDS];
+		u8 data[AIROHA_FOE_ENTRY_SIZE];
 	};
-};
-
-struct airoha_foe_stats {
-	u32 bytes;
-	u32 packets;
 };
 
 struct airoha_foe_stats64 {
@@ -679,6 +678,7 @@ struct airoha_ppe {
 
 	struct airoha_foe_stats *foe_stats;
 	dma_addr_t foe_stats_dma;
+	bool offload_setup_done;
 
 	struct dentry *debugfs_dir;
 };
@@ -694,6 +694,10 @@ struct airoha_eth_soc_data {
 	u8 irq_banks;
 	u8 max_gdm_ports;
 	u32 fe_irq_mask;
+	u32 ppe_stats_entries;
+	u32 ppe_sram_entries;
+	u32 ppe_dram_entries;
+	enum airoha_foe_version foe_version;
 	struct {
 		int (*get_sport)(struct airoha_gdm_port *port, int nbq);
 		u32 (*get_vip_port)(struct airoha_gdm_port *port, int nbq);
@@ -836,12 +840,22 @@ int airoha_ppe_init(struct airoha_eth *eth);
 void airoha_ppe_deinit(struct airoha_eth *eth);
 void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
 u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe);
-struct airoha_foe_entry *airoha_ppe_foe_get_entry(struct airoha_ppe *ppe,
-						  u32 hash);
 void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
 				    struct airoha_foe_stats64 *stats);
 
 #ifdef CONFIG_DEBUG_FS
+struct airoha_ppe_flow_snapshot {
+	unsigned long cookie;
+	u32 hash;
+	enum airoha_flow_entry_type type;
+	struct airoha_foe_entry data;
+};
+
+int airoha_ppe_debugfs_read_entry(struct airoha_ppe *ppe, u32 index,
+				  struct airoha_foe_entry *entry);
+int airoha_ppe_debugfs_get_flows(struct airoha_ppe *ppe,
+				 struct airoha_ppe_flow_snapshot **snapshot,
+				 u32 *count);
 int airoha_ppe_debugfs_init(struct airoha_ppe *ppe);
 #else
 static inline int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
