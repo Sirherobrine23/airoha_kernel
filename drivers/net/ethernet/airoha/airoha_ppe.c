@@ -95,6 +95,10 @@ static int airoha_ppe_hw_to_sw_idx(struct airoha_ppe *ppe, u32 hw_idx,
 	u32 dram_num_entries = ppe->eth->soc->ppe_dram_entries;
 	u32 ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
 
+	if ((airoha_is_7523(ppe->eth) || airoha_is_7580(ppe->eth)) &&
+	    hw_idx == EN7523_AIROHA_RXD4_FOE_ENTRY_INVALID)
+		return -ERANGE;
+
 	if (!airoha_is_7523(ppe->eth)) {
 		if (hw_idx >= ppe_num_entries)
 			return -ERANGE;
@@ -102,9 +106,6 @@ static int airoha_ppe_hw_to_sw_idx(struct airoha_ppe *ppe, u32 hw_idx,
 		*sw_idx = hw_idx;
 		return 0;
 	}
-
-	if (hw_idx == EN7523_AIROHA_RXD4_FOE_ENTRY_INVALID)
-		return -ERANGE;
 
 	if (hw_idx < sram_num_entries) {
 		*sw_idx = hw_idx;
@@ -484,6 +485,10 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 			fport = airoha_get_fe_port(dev);
 			airoha_ppe_set_cpu_port(dev, ppe_id, fport);
 			airoha_ppe_set_xmit_frame_size(dev);
+			if (airoha_is_7580(eth))
+				airoha_set_gdm_port_fwd_cfg(eth,
+							    REG_GDM_FWD_CFG(port->id),
+							    FE_PSE_PORT_PPE1);
 		}
 	}
 }
@@ -491,17 +496,30 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 static void airoha_ppe_flow_mangle_eth(const struct flow_action_entry *act, void *eth)
 {
 	void *dest = eth + act->mangle.offset;
-	const void *src = &act->mangle.val;
+	u16 val16;
 
 	if (act->mangle.offset > 8)
 		return;
 
-	if (act->mangle.mask == 0xffff) {
-		src += 2;
-		dest += 2;
+	/* nf_flow_table encodes 16-bit partial rewrites as host-endian masks.
+	 * Shift the scalar value instead of offsetting &mangle.val so big-endian
+	 * CPUs copy the intended bytes.
+	 */
+	switch (act->mangle.mask) {
+	case 0:
+		memcpy(dest, &act->mangle.val, sizeof(act->mangle.val));
+		break;
+	case 0x0000ffff:
+		val16 = act->mangle.val >> 16;
+		memcpy(dest + 2, &val16, sizeof(val16));
+		break;
+	case 0xffff0000:
+		val16 = act->mangle.val;
+		memcpy(dest, &val16, sizeof(val16));
+		break;
+	default:
+		break;
 	}
-
-	memcpy(dest, src, act->mangle.mask ? 2 : 4);
 }
 
 static int airoha_ppe_flow_mangle_ports(const struct flow_action_entry *act,
@@ -695,7 +713,9 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 	}
 
 	if (is_multicast_ether_addr(data->eth.h_dest))
-		val |= AIROHA_FOE_IB2_MULTICAST;
+		val |= airoha_is_7580(eth) ?
+		       EN7580_AIROHA_FOE_IB2_MULTICAST :
+		       AIROHA_FOE_IB2_MULTICAST;
 
 	ports_pad = 0xa5a5a500 | (l4proto & 0xff);
 	if (type == PPE_PKT_TYPE_IPV4_ROUTE)

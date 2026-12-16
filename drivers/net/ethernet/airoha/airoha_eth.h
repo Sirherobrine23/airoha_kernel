@@ -13,6 +13,7 @@
 #include <linux/etherdevice.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
@@ -280,8 +281,6 @@ struct airoha_queue {
 	spinlock_t lock;
 	struct airoha_queue_entry *entry;
 	struct airoha_qdma_desc *desc;
-	u16 head;
-	u16 tail;
 
 	int queued;
 	int ndesc;
@@ -289,14 +288,26 @@ struct airoha_queue {
 	int buf_size;
 	bool txq_stopped;
 	bool flushing;
+	struct net_device *stopped_dev;
 
 	struct napi_struct napi;
 	struct page_pool *page_pool;
-	struct sk_buff *skb;
-	__le32 rx_ctrl;
-	__le32 rx_msg[4];
-
 	struct list_head tx_list;
+
+	union {
+		struct {
+			u16 head;
+			u16 tail;
+			struct sk_buff *skb;
+			__le32 rx_ctrl;
+			__le32 rx_msg[4];
+		};
+		struct {
+			/* Last RX descriptor returned to DMA, and next to consume. */
+			u16 cpu_i;
+			u16 next_i;
+		} legacy;
+	};
 };
 
 struct airoha_tx_irq_queue {
@@ -430,6 +441,7 @@ struct airoha_foe_mac_info {
 #define AIROHA_FOE_IB2_PORT_AG			GENMASK(23, 13)
 #define AIROHA_FOE_IB2_PCP			BIT(12)
 #define AIROHA_FOE_IB2_MULTICAST		BIT(11)
+#define EN7580_AIROHA_FOE_IB2_MULTICAST		BIT(10)
 #define AIROHA_FOE_IB2_FAST_PATH		BIT(10)
 #define AIROHA_FOE_IB2_PSE_QOS			BIT(9)
 #define AIROHA_FOE_IB2_PSE_PORT			GENMASK(8, 5)
@@ -697,18 +709,32 @@ struct airoha_wdma_info {
 	 ((_n) == 1) ? RX_IRQ1_BANK_PIN_MASK :	\
 	 RX_IRQ0_BANK_PIN_MASK)
 
+#define ECONET_NUM_QUEUES		8
+#define ECONET_NUM_CHANNELS		32
+#define ECONET_MAX_QDMA_IRQS		4
+#define ECONET_QDMA_IRQ_REGS		3
+
+#define EN751627_QDMA_INT_STATUS1_OFFSET	0x700
+#define EN751627_QDMA_INT_STATUS2_OFFSET	0x704
+#define EN751627_QDMA_INT_ENABLE_BASE		0x704
+#define EN751627_QDMA_INT_ENABLE_STRIDE		0x0c
+
 struct airoha_irq_bank {
 	struct airoha_qdma *qdma;
 
 	/* protect concurrent irqmask accesses */
 	spinlock_t irq_lock;
 	u32 irqmask[QDMA_INT_REG_MAX];
+	u32 __iomem *mask_reg[QDMA_INT_REG_MAX];
+	u32 __iomem *status_reg[QDMA_INT_REG_MAX];
 	int irq;
 };
 
 struct airoha_qdma {
 	struct airoha_eth *eth;
 	void __iomem *regs;
+	u8 id;
+	u8 num_channels;
 
 	int users;
 
@@ -721,7 +747,11 @@ struct airoha_qdma {
 
 	DECLARE_BITMAP(qos_channel_map, AIROHA_NUM_QOS_CHANNELS);
 
+	/* Legacy DMA start/stop serialization. */
+	struct mutex legacy_lock;
 	struct reserved_mem *fwd_mem;
+	int num_fwd_descs;
+	u32 fwd_buf_size;
 	u8 rx_coal_frames;
 	u8 rx_coal_ticks;
 };
@@ -904,6 +934,11 @@ static inline bool airoha_is_7552(const struct airoha_eth *eth)
 	return eth->soc->version == 0x7552;
 }
 
+static inline bool airoha_is_751627(const struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x751627;
+}
+
 static inline bool airoha_is_7580(const struct airoha_eth *eth)
 {
 	return eth->soc->version == 0x7580;
@@ -911,7 +946,12 @@ static inline bool airoha_is_7580(const struct airoha_eth *eth)
 
 static inline bool airoha_is_econet(const struct airoha_eth *eth)
 {
-	return airoha_is_7580(eth);
+	return airoha_is_751627(eth) || airoha_is_7580(eth);
+}
+
+static inline bool airoha_shared_irq(const struct airoha_eth *eth)
+{
+	return airoha_is_751627(eth);
 }
 
 static inline bool airoha_is_en7580_xsi(struct airoha_gdm_dev *dev)
@@ -976,6 +1016,7 @@ static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
 }
 
 int airoha_get_fe_port(struct airoha_gdm_dev *dev);
+void airoha_set_gdm_port_fwd_cfg(struct airoha_eth *eth, u32 addr, u32 val);
 bool airoha_is_valid_gdm_dev(struct airoha_eth *eth,
 			     struct airoha_gdm_dev *dev);
 
