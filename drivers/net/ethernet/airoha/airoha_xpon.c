@@ -2470,8 +2470,12 @@ static int airoha_mac_set_omcc(struct xpon_device *xpon, u16 gem_port_id,
 				return -EINVAL;
 			}
 			ret = gpon_set_tcont_hw(p, 0, onu_id, true);
+			/* keep an OMCC encryption the OLT already announced */
 			if (!ret)
-				ret = gpon_set_gem_hw(p, gem_port_id, true, false);
+				ret = gpon_set_gem_hw(p, gem_port_id, true,
+						      gem_port_id < GPON_MAX_GEM_ID &&
+						      test_bit(gem_port_id,
+							       p->encrypted_gems));
 			if (!ret) {
 				gpon_wr(p, GPON_OMCI_ID,
 					OMCI_PORT_VLD | (gem_port_id & OMCI_GPID_MASK));
@@ -2509,7 +2513,7 @@ static int airoha_mac_set_port_crypto(struct xpon_device *xpon,
 	bool enc = (cfg->status == XPON_UAPI_CRYPTO_ACTIVE);
 	int ret = 0;
 
-	/* G.984.3 §12.2: OMCC (GEM 0) is never encrypted even if OLT announces it. */
+	/* Port-ID 0 is never encrypted, even if the OLT announces it. */
 	if (p->mode.tech == XPON_TECH_GPON && !cfg->port_id)
 		enc = false;
 

@@ -933,8 +933,13 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 
 		if (msg->onu_id != p->onu_id || p->state != GPON_O5_OPERATION)
 			break;
-		/* G.984.3 §12.2: OMCC is never encrypted */
-		if (!port_id || (p->omcc_valid && port_id == p->omcc_gem_port))
+		/*
+		 * Port-ID 0 stays clear (an ALCL OLT announces it with its
+		 * service ports). The OMCC is honoured: a Huawei OLT with OMCC
+		 * encryption on sends every OMCI message after the key switch
+		 * encrypted. Left clear, each one fails CRC and goes unanswered.
+		 */
+		if (!port_id)
 			encrypted = false;
 
 		ci = (struct xpon_crypto_port_info){
