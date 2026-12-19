@@ -6123,7 +6123,9 @@ static int airoha_ppe_v1_engine_arm(struct airoha_ppe *ppe)
 static void airoha_ppe_v1_engine_disarm(struct airoha_ppe *ppe)
 {
 	u32 val;
-	if (!ppe || !READ_ONCE(ppe->offload_setup_done))
+	/* V2 also sets offload_setup_done, but must not use the v1 teardown. */
+	if (!ppe || !(ppe->eth->soc->ppe_version & AIROHA_FOE_V1) ||
+	    !READ_ONCE(ppe->offload_setup_done))
 		return;
 
 	/* Restore the CPU ingress paths while preserving STAG/UNTAG state. */
