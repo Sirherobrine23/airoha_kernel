@@ -2,7 +2,6 @@
 /*
  * Copyright (c) 2024 AIROHA Inc
  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
- * Author: Caleb James DeLisle <cjd@cjdns.fr>
  * Author: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
  */
 
@@ -9632,6 +9631,5 @@ module_platform_driver(airoha_eth_driver);
 
 MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("Lorenzo Bianconi <lorenzo@kernel.org>");
-MODULE_AUTHOR("Caleb James DeLisle <cjd@cjdns.fr>");
 MODULE_AUTHOR("Matheus Sampaio Queiroga <srherobrine20@gmail.com>");
 MODULE_DESCRIPTION("Airoha and EcoNet frame-engine Ethernet driver");
