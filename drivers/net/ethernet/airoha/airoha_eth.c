@@ -968,7 +968,7 @@ static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
 	 * duplicate keepalive copy through the network stack a second time.
 	 * Process it first so the PPE can invalidate a changed ingress GEM.
 	 */
-	if (unlikely(eth->soc->foe_version == AIROHA_FOE_VERSION_V1 &&
+	if (unlikely((eth->soc->ppe_version & AIROHA_FOE_V1) &&
 		     reason == AIROHA_PPE_CPU_REASON_KEEPALIVE_DUP_OLD_HDR)) {
 		airoha_ppe_dev_check_skb_reason(eth->ppe_dev, skb, hash,
 						reason, ingress_gem);
@@ -5274,12 +5274,13 @@ static irqreturn_t airoha_fe_irq_handler(int irq, void *data)
 static int airoha_fe_irq_init(struct platform_device *pdev,
 			      struct airoha_eth *eth)
 {
-	u32 mask = eth->soc->fe_irq_mask;
 	int irq, err;
+	u32 mask = FE_INT_ERROR_MASK;
 
-	/* Keep generations with unverified event maps disabled. */
-	if (!mask)
+	if (airoha_is(eth, 751221))
 		return 0;
+	else if (airoha_is(eth, 7552))
+		mask |= FE_INT_PSE_EXCEPTION;
 
 	irq = platform_get_irq_byname_optional(pdev, "fe-error");
 	if (irq == -ENXIO) {
@@ -5326,7 +5327,7 @@ static void airoha_fe_irq_cleanup(struct airoha_eth *eth)
 static int airoha_fe_init(struct airoha_eth *eth)
 {
 	/* No FE event may be unmasked before airoha_fe_irq_init(). */
-	if (eth->soc->fe_irq_mask) {
+	if (!airoha_is(eth, 751221)) {
 		airoha_fe_wr(eth, REG_FE_INT_ENABLE, 0);
 		airoha_fe_rr(eth, REG_FE_INT_ENABLE);
 	}
@@ -8956,7 +8957,7 @@ airoha_en751221_get_dev_from_sport(struct airoha_eth *eth, u32 sport,
 	}
 }
 
-static int airoha_en7528_get_dev_from_sport(struct airoha_eth *eth, u32 sport,
+static int airoha_econet_get_dev_from_sport(struct airoha_eth *eth, u32 sport,
 					    u16 *port, u16 *dev)
 {
 	*dev = 0;
@@ -9275,8 +9276,7 @@ const struct airoha_eth_soc_data econet_en751221_soc_data = {
 	.tx_irq = 1,
 	.irq_banks = 1,
 	.max_gdm_ports = 2,
-	.ppe_dram_entries = 16 * 1024,
-	.foe_version = AIROHA_FOE_VERSION_V1,
+	.ppe_version = AIROHA_FOE_V1,
 	.ops = {
 		.get_dev_from_sport = airoha_en751221_get_dev_from_sport,
 	},
@@ -9284,103 +9284,20 @@ const struct airoha_eth_soc_data econet_en751221_soc_data = {
 
 const struct airoha_eth_soc_data econet_en751627_soc_data = {
 	.version = 0x751627,
-	.fe_irq_mask = FE_INT_ERROR_MASK,
 	.num_ppe = 1,
 	.rx_ring = 16,
 	.tx_ring = 2,
 	.tx_irq = 1,
 	.irq_banks = 4,
 	.max_gdm_ports = 2,
-	.ppe_dram_entries = 16 * 1024,
-	.foe_version = AIROHA_FOE_VERSION_V1,
+	.ppe_version = AIROHA_FOE_V1,
 	.ops = {
-		.get_dev_from_sport = airoha_en7528_get_dev_from_sport,
-	},
-};
-const struct airoha_eth_soc_data econet_en7528_soc_data = {
-	.version = 0x7528,
-	.fe_irq_mask = FE_INT_ERROR_MASK,
-	.num_ppe = 1,
-	.rx_ring = 16,
-	.tx_ring = 2,
-	.tx_irq = 1,
-	.irq_banks = 4,
-	.max_gdm_ports = 2,
-	.ppe_dram_entries = 16 * 1024,
-	.foe_version = AIROHA_FOE_VERSION_V1,
-	.ops = {
-		.get_dev_from_sport = airoha_en7528_get_dev_from_sport,
-	},
-};
-
-const struct airoha_eth_soc_data econet_en7580_soc_data = {
-	.version = 0x7580,
-	.fe_irq_mask = FE_INT_ERROR_MASK,
-	.gpon_metadata = true,
-	.num_ppe = 1,
-	.tx_ring = 8,
-	.tx_irq = 2,
-	.rx_ring = 16,
-	.irq_banks = 4,
-	.max_gdm_ports = 3,
-	.ppe_stats_entries = 0,
-	.ppe_sram_entries = 16 * 1024,
-	.ppe_dram_entries = 16 * 1024,
-	.foe_version = AIROHA_FOE_VERSION_V2,
-	.ops = {
-		.get_dev_from_sport = airoha_en7580_get_dev_from_sport,
-	},
-};
-
-const struct airoha_eth_soc_data airoha_en7581_soc_data = {
-	.version = 0x7581,
-	.gpon_metadata = true,
-	.fe_irq_mask = FE_INT_ERROR_MASK,
-	.xsi_rsts_names = en7581_xsi_rsts_names,
-	.num_xsi_rsts = ARRAY_SIZE(en7581_xsi_rsts_names),
-	.num_ppe = 2,
-	.rx_ring = 32,
-	.tx_ring = 32,
-	.tx_irq = 2,
-	.irq_banks = 4,
-	.max_gdm_ports = 4,
-	.ppe_stats_entries = 4 * 1024,
-	.ppe_sram_entries = 8 * 1024,
-	.ppe_dram_entries = 16 * 1024,
-	.foe_version = AIROHA_FOE_VERSION_V2_TUNNEL,
-	.ops = {
-		.get_sport = airoha_en7581_get_sport,
-		.get_vip_port = airoha_en7581_get_vip_port,
-		.get_dev_from_sport = airoha_en7581_get_dev_from_sport,
-	},
-};
-
-const struct airoha_eth_soc_data airoha_an7583_soc_data = {
-	.version = 0x7583,
-	.gpon_metadata = true,
-	.fe_irq_mask = FE_INT_ERROR_MASK,
-	.xsi_rsts_names = an7583_xsi_rsts_names,
-	.num_xsi_rsts = ARRAY_SIZE(an7583_xsi_rsts_names),
-	.num_ppe = 1,
-	.rx_ring = 32,
-	.tx_ring = 32,
-	.tx_irq = 2,
-	.irq_banks = 4,
-	.max_gdm_ports = 4,
-	.ppe_stats_entries = 4 * 1024,
-	.ppe_sram_entries = 8 * 1024,
-	.ppe_dram_entries = 16 * 1024,
-	.foe_version = AIROHA_FOE_VERSION_V2_TUNNEL,
-	.ops = {
-		.get_sport = airoha_an7583_get_sport,
-		.get_vip_port = airoha_an7583_get_vip_port,
-		.get_dev_from_sport = airoha_an7583_get_dev_from_sport,
+		.get_dev_from_sport = airoha_econet_get_dev_from_sport,
 	},
 };
 
 const struct airoha_eth_soc_data airoha_en7523_soc_data = {
 	.version = 0x7523,
-	.fe_irq_mask = FE_INT_ERROR_MASK,
 	.gpon_metadata = true,
 	.xsi_rsts_names = en7523_xsi_rsts_names,
 	.num_xsi_rsts = ARRAY_SIZE(en7523_xsi_rsts_names),
@@ -9392,8 +9309,7 @@ const struct airoha_eth_soc_data airoha_en7523_soc_data = {
 	.max_gdm_ports = 3,
 	.ppe_stats_entries = 0,
 	.ppe_sram_entries = 512,
-	.ppe_dram_entries = 16 * 1024,
-	.foe_version = AIROHA_FOE_VERSION_V2,
+	.ppe_version = AIROHA_FOE_V2 | AIROHA_FOE_NPU,
 	.ops = {
 		.get_sport = airoha_en7523_get_sport,
 		.get_vip_port = airoha_en7523_get_vip_port,
@@ -9401,9 +9317,22 @@ const struct airoha_eth_soc_data airoha_en7523_soc_data = {
 	},
 };
 
+const struct airoha_eth_soc_data econet_en7528_soc_data = {
+	.version = 0x7528,
+	.num_ppe = 1,
+	.rx_ring = 16,
+	.tx_ring = 2,
+	.tx_irq = 1,
+	.irq_banks = 4,
+	.max_gdm_ports = 2,
+	.ppe_version = AIROHA_FOE_V1,
+	.ops = {
+		.get_dev_from_sport = airoha_econet_get_dev_from_sport,
+	},
+};
+
 static const struct airoha_eth_soc_data airoha_an7552_soc_data = {
 	.version = 0x7552,
-	.fe_irq_mask = FE_INT_ERROR_MASK | FE_INT_PSE_EXCEPTION,
 	.gpon_metadata = true,
 	.xsi_rsts_names = en7523_xsi_rsts_names,
 	.rx_ring = 16,
@@ -9414,12 +9343,70 @@ static const struct airoha_eth_soc_data airoha_an7552_soc_data = {
 	.max_gdm_ports = 4,
 	.ppe_stats_entries = 0,
 	.ppe_sram_entries = 512,
-	.ppe_dram_entries = 16 * 1024,
-	.foe_version = AIROHA_FOE_VERSION_V2_TUNNEL,
+	.ppe_version = AIROHA_FOE_V2 | AIROHA_FOE_NPU | AIROHA_FOE_TUNNELS,
 	.ops = {
 		.get_sport = airoha_en7523_get_sport,
 		.get_vip_port = airoha_en7523_get_vip_port,
 		.get_dev_from_sport = an7552_get_dev_from_sport,
+	},
+};
+
+const struct airoha_eth_soc_data econet_en7580_soc_data = {
+	.version = 0x7580,
+	.gpon_metadata = true,
+	.num_ppe = 1,
+	.tx_ring = 8,
+	.tx_irq = 2,
+	.rx_ring = 16,
+	.irq_banks = 4,
+	.max_gdm_ports = 3,
+	.ppe_stats_entries = 0,
+	.ppe_sram_entries = 16 * 1024,
+	.ppe_version = AIROHA_FOE_V2,
+	.ops = {
+		.get_dev_from_sport = airoha_en7580_get_dev_from_sport,
+	},
+};
+
+const struct airoha_eth_soc_data airoha_en7581_soc_data = {
+	.version = 0x7581,
+	.gpon_metadata = true,
+	.xsi_rsts_names = en7581_xsi_rsts_names,
+	.num_xsi_rsts = ARRAY_SIZE(en7581_xsi_rsts_names),
+	.num_ppe = 2,
+	.rx_ring = 32,
+	.tx_ring = 32,
+	.tx_irq = 2,
+	.irq_banks = 4,
+	.max_gdm_ports = 4,
+	.ppe_stats_entries = 4 * 1024,
+	.ppe_sram_entries = 8 * 1024,
+	.ppe_version = AIROHA_FOE_V2 | AIROHA_FOE_NPU | AIROHA_FOE_TUNNELS,
+	.ops = {
+		.get_sport = airoha_en7581_get_sport,
+		.get_vip_port = airoha_en7581_get_vip_port,
+		.get_dev_from_sport = airoha_en7581_get_dev_from_sport,
+	},
+};
+
+const struct airoha_eth_soc_data airoha_an7583_soc_data = {
+	.version = 0x7583,
+	.gpon_metadata = true,
+	.xsi_rsts_names = an7583_xsi_rsts_names,
+	.num_xsi_rsts = ARRAY_SIZE(an7583_xsi_rsts_names),
+	.num_ppe = 1,
+	.rx_ring = 32,
+	.tx_ring = 32,
+	.tx_irq = 2,
+	.irq_banks = 4,
+	.max_gdm_ports = 4,
+	.ppe_stats_entries = 4 * 1024,
+	.ppe_sram_entries = 8 * 1024,
+	.ppe_version = AIROHA_FOE_V2 | AIROHA_FOE_NPU | AIROHA_FOE_TUNNELS,
+	.ops = {
+		.get_sport = airoha_an7583_get_sport,
+		.get_vip_port = airoha_an7583_get_vip_port,
+		.get_dev_from_sport = airoha_an7583_get_dev_from_sport,
 	},
 };
 

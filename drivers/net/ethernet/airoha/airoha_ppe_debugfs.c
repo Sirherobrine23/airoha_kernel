@@ -195,7 +195,7 @@ static int airoha_ppe_debugfs_foe_show(struct seq_file *m, void *private,
 				       bool bind)
 {
 	struct airoha_ppe *ppe = m->private;
-	bool v1 = ppe->eth->soc->foe_version == AIROHA_FOE_VERSION_V1;
+	bool v1 = !!(ppe->eth->soc->ppe_version & AIROHA_FOE_V1);
 	u32 ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
 	u32 i;
 
@@ -322,7 +322,7 @@ static int airoha_ppe_debugfs_flows_show(struct seq_file *m, void *private)
 	u32 count, i;
 	int err;
 
-	if (ppe->eth->soc->foe_version == AIROHA_FOE_VERSION_V1) {
+	if (!!(ppe->eth->soc->ppe_version & AIROHA_FOE_V1)) {
 		struct airoha_flow_table_entry *flow;
 		struct {
 			struct airoha_foe_entry data;
@@ -456,7 +456,7 @@ static int airoha_ppe_debugfs_regs_show(struct seq_file *m, void *private)
 	};
 	struct airoha_ppe *ppe = m->private;
 	struct airoha_eth *eth = ppe->eth;
-	bool v1 = eth->soc->foe_version == AIROHA_FOE_VERSION_V1;
+	bool v1 = !!(eth->soc->ppe_version & AIROHA_FOE_V1);
 	unsigned int i, j;
 
 	if (v1) {
@@ -520,7 +520,6 @@ static int airoha_ppe_debugfs_regs_show(struct seq_file *m, void *private)
 		seq_printf(m, "ppe_count=%u\n", eth->soc->num_ppe);
 		seq_printf(m, "sram_entries_per_ppe=%u\n",
 			   eth->soc->ppe_sram_entries);
-		seq_printf(m, "dram_entries=%u\n", eth->soc->ppe_dram_entries);
 	}
 
 	for (i = 0; i < eth->soc->num_ppe; i++) {
@@ -592,7 +591,7 @@ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
 			    &airoha_ppe_debugfs_foe_all_fops);
 	debugfs_create_file("bind", 0444, dir, priv,
 			    &airoha_ppe_debugfs_foe_bind_fops);
-	if (ppe->eth->soc->foe_version == AIROHA_FOE_VERSION_V1)
+	if (!!(ppe->eth->soc->ppe_version & AIROHA_FOE_V1))
 		debugfs_create_bool("diag", 0600, dir, &ppe->v1.diag_enabled);
 	debugfs_create_file("raw", 0444, dir, priv,
 			    &airoha_ppe_debugfs_foe_raw_fops);

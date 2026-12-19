@@ -204,9 +204,10 @@ void airoha_eth_get_drvinfo(struct net_device *netdev,
 #define QDMA_METER_IDX(_n)			((_n) & 0xff)
 #define QDMA_METER_GROUP(_n)			(((_n) >> 8) & 0x3)
 
-#define AIROHA_FOE_ENTRY_SIZE			80
-#define AIROHA_FOE_ENTRY_WORDS			(AIROHA_FOE_ENTRY_SIZE / sizeof(u32))
-#define PPE_RAM_NUM_ENTRIES_SHIFT(_n)		((_n) == 512 ? 7 : __ffs((_n) >> 10))
+#define PPE_DRAM_NUM_ENTRIES		(16 * 1024)
+#define PPE_ENTRY_SIZE			80
+#define PPE_RAM_NUM_ENTRIES_SHIFT(_n)	((_n) == 512 ? 7 : __ffs((_n) >> 10))
+#define AIROHA_FOE_ENTRY_WORDS		(PPE_ENTRY_SIZE / sizeof(u32))
 
 /* for en7580, en7523, an7581, an7583 and an7552 */
 #define OFFLOAD_FAST_TXRING_IDX			7
@@ -457,11 +458,10 @@ enum {
 	AIROHA_FOE_STATE_FIN
 };
 
-enum airoha_foe_version {
-	AIROHA_FOE_VERSION_V1,
-	AIROHA_FOE_VERSION_V2,
-	AIROHA_FOE_VERSION_V2_TUNNEL,
-};
+#define AIROHA_FOE_V1		BIT(0)
+#define AIROHA_FOE_V2		BIT(1)
+#define AIROHA_FOE_NPU		BIT(2)
+#define AIROHA_FOE_TUNNELS	BIT(3)
 
 enum {
 	PPE_PKT_TYPE_IPV4_HNAPT = 0,
@@ -723,7 +723,7 @@ struct airoha_foe_entry {
 			};
 		};
 		u32 words[AIROHA_FOE_ENTRY_WORDS];
-		u8 data[AIROHA_FOE_ENTRY_SIZE];
+		u8 data[PPE_ENTRY_SIZE];
 	};
 };
 
@@ -1523,11 +1523,9 @@ struct airoha_eth_soc_data {
 	int max_gdm_ports;
 	/* GPON word 0 metadata; word 1 retains the SoC-specific RX layout. */
 	bool gpon_metadata;
-	u32 fe_irq_mask;
 	u32 ppe_stats_entries;
 	u32 ppe_sram_entries;
-	u32 ppe_dram_entries;
-	enum airoha_foe_version foe_version;
+	u32 ppe_version;
 	struct {
 		int (*get_sport)(struct airoha_gdm_port *port, int nbq);
 		u32 (*get_vip_port)(struct airoha_gdm_port *port, int nbq);
