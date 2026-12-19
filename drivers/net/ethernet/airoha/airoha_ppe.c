@@ -888,6 +888,15 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 			airoha_foe_v1_entry_set_pse_port(hwe, port->id);
 		}
 
+		/* Route EN7528 wired GDM1 PPE egress strictly on channel 1. */
+		if (airoha_is_7528(eth) && port->id == FE_PSE_PORT_GDM1) {
+			u32 *v1_data = airoha_foe_v1_data(hwe);
+
+			*v1_data &= ~(AIROHA_FOE_V1_SHAPER_ID |
+				      AIROHA_FOE_V1_CHANNEL);
+			*v1_data |= FIELD_PREP(AIROHA_FOE_V1_CHANNEL, 1);
+		}
+
 		return 0;
 	}
 
@@ -3983,7 +3992,7 @@ int airoha_ppe_init(struct airoha_eth *eth)
 	}
 
 	if (v1 || airoha_is_7552(eth)) {
-		/* EN751627 v1 PPE runs persistently from init; AN7552
+		/* EN751627/EN7528 v1 PPE runs persistently from init; AN7552
 		 * learns CPU-local LRO flows without TC rules.
 		 */
 		airoha_ppe_hw_init(ppe);

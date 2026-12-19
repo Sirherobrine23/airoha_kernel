@@ -328,6 +328,12 @@ enum airoha_foe_version {
 	AIROHA_FOE_VERSION_V2_TUNNEL,
 };
 
+enum airoha_tso_version {
+	AIROHA_TSO_NONE,
+	AIROHA_TSO_V1,
+	AIROHA_TSO_V2,
+};
+
 enum {
 	AIROHA_FOE_STATE_INVALID,
 	AIROHA_FOE_STATE_UNBIND,
@@ -421,7 +427,7 @@ struct airoha_foe_mac_info {
 #define AIROHA_FOE_L2_SMAC_LO			GENMASK(31, 16)
 #define AIROHA_FOE_L2_PPPOE_ID			GENMASK(15, 0)
 
-/* FoE v1 (EcoNet EN751627). */
+/* FoE v1 (EcoNet EN751627 and EN7528). */
 #define AIROHA_FOE_V1_INVALID_HASH		0xffff
 #define AIROHA_FOE_V1_FP_QDMA_LAN		3
 
@@ -944,6 +950,8 @@ struct airoha_eth_soc_data {
 	} ops;
 };
 
+struct airoha_tso;
+
 struct airoha_eth {
 	struct device *dev;
 
@@ -962,6 +970,7 @@ struct airoha_eth {
 	struct reset_control_bulk_data *xsi_rsts;
 
 	struct net_device *napi_dev;
+	struct airoha_tso *tso;
 	int fe_irq;
 	u32 fe_irq_mask;
 	atomic64_t fe_irq_stats[32];
@@ -1025,6 +1034,11 @@ static inline bool airoha_is_751627(const struct airoha_eth *eth)
 	return eth->soc->version == 0x751627;
 }
 
+static inline bool airoha_is_7528(const struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x7528;
+}
+
 static inline bool airoha_is_7580(const struct airoha_eth *eth)
 {
 	return eth->soc->version == 0x7580;
@@ -1032,12 +1046,13 @@ static inline bool airoha_is_7580(const struct airoha_eth *eth)
 
 static inline bool airoha_is_econet(const struct airoha_eth *eth)
 {
-	return airoha_is_751627(eth) || airoha_is_7580(eth);
+	return airoha_is_751627(eth) || airoha_is_7528(eth) ||
+	       airoha_is_7580(eth);
 }
 
 static inline bool airoha_shared_irq(const struct airoha_eth *eth)
 {
-	return airoha_is_751627(eth);
+	return airoha_is_751627(eth) || airoha_is_7528(eth);
 }
 
 static inline bool airoha_is_en7580_xsi(struct airoha_gdm_dev *dev)
