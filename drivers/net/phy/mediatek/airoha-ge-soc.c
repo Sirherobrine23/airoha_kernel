@@ -2909,7 +2909,11 @@ static void en7523_phy_apply_normal_init(struct phy_device *phydev)
 	__phy_write(phydev, 0x14, 0x3a18);
 	phy_restore_page(phydev, MTK_PHY_PAGE_STANDARD, 0);
 
-	phy_write(phydev, 0x9, 0x1e00);
+	/* 1000BASE-T advertised, master/slave by negotiation preferring
+	 * master (multi-port device). The SDK's 0x1e00 forces master, so two
+	 * of these boxes cabled together never link at 1 Gbps.
+	 */
+	phy_write(phydev, MII_CTRL1000, ADVERTISE_1000FULL | CTL1000_PREFER_MASTER);
 }
 
 static int en7580_phy_set_calibration_gating(struct phy_device *phydev, bool enable)
@@ -3212,7 +3216,11 @@ static int an7581_phy_config_init(struct phy_device *phydev)
 	__phy_write(phydev, 0x14, 0x3a18);
 	phy_restore_page(phydev, MTK_PHY_PAGE_STANDARD, 0);
 
-	phy_write(phydev, 0x9, 0x1e00);
+	/* 1000BASE-T advertised, master/slave by negotiation preferring
+	 * master (multi-port device). The SDK's 0x1e00 forces master, so two
+	 * of these boxes cabled together never link at 1 Gbps.
+	 */
+	phy_write(phydev, MII_CTRL1000, ADVERTISE_1000FULL | CTL1000_PREFER_MASTER);
 
 	phy_write_mmd(phydev, MDIO_MMD_VEND2, 0x269, 0x2114);
 	phy_write_mmd(phydev, MDIO_MMD_VEND2, 0x26a, 0x1113);
