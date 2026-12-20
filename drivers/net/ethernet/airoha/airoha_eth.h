@@ -333,6 +333,7 @@ struct airoha_hw_stats {
 enum airoha_tso_version {
 	AIROHA_TSO_NONE,
 	AIROHA_TSO_V1,
+	AIROHA_TSO_V2,
 };
 
 enum {
@@ -950,6 +951,8 @@ struct airoha_eth_soc_data {
 	} ops;
 };
 
+struct airoha_tso;
+
 struct airoha_eth {
 	struct device *dev;
 
@@ -968,6 +971,7 @@ struct airoha_eth {
 	struct reset_control_bulk_data *xsi_rsts;
 
 	struct net_device *napi_dev;
+	struct airoha_tso *tso;
 	int fe_irq;
 	u32 fe_irq_mask;
 	atomic64_t fe_irq_stats[32];

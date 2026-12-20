@@ -904,6 +904,8 @@ static int airoha_fe_irq_init(struct platform_device *pdev,
 
 	if (airoha_is_7552(eth))
 		fe_error_mask |= FE_INT_PSE_EXCEPTION;
+	if (eth->tso)
+		fe_error_mask |= FE_INT_TSO_MASK;
 
 	irq = platform_get_irq_byname_optional(pdev, "fe-error");
 	if (irq == -ENXIO) {
@@ -4030,6 +4032,7 @@ static int airoha_dev_stop(struct net_device *netdev)
 		cancel_delayed_work_sync(&port->stats_work);
 
 	netif_tx_disable(netdev);
+	airoha_tso_flush(dev->eth, netdev);
 	if (airoha_is_econet(dev->eth)) {
 		struct airoha_qdma *qdma = airoha_qdma_deref(dev);
 
@@ -4516,7 +4519,9 @@ int airoha_get_fe_port(struct airoha_gdm_dev *dev)
 
 static bool airoha_gdm2_needs_linear_tx(const struct airoha_gdm_dev *dev)
 {
-	return airoha_is_7523(dev->eth) && dev->port->id == AIROHA_GDM2_IDX;
+	return airoha_is_7523(dev->eth) &&
+	       dev->port->id == AIROHA_GDM2_IDX &&
+	       !dev->eth->tso;
 }
 
 static netdev_features_t airoha_dev_fix_features(struct net_device *netdev,
@@ -4707,7 +4712,7 @@ static int airoha_qdma_tx_enqueue(struct airoha_qdma *qdma, struct sk_buff *skb,
 	dma_wmb();
 	if (shared_irq) {
 		airoha_qdma_wr(qdma, REG_ECONET_TX_CPU_IDX(qid), index);
-	} else if (netif_xmit_stopped(txq) || !netdev_xmit_more()) {
+	} else if (netif_xmit_stopped(txq) || !netdev_xmit_more() || eth->tso) {
 		airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(qid),
 				TX_RING_CPU_IDX_MASK,
 				FIELD_PREP(TX_RING_CPU_IDX_MASK, index));
@@ -4880,6 +4885,16 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
 			if (airoha_is_7552(qdma->eth))
 				msg1 |= QDMA_ETH_TXMSG_ACNT_G1_MASK |
 					QDMA_ETH_TXMSG_ACNT_G0_MASK;
+		}
+
+		if (dev->eth->tso &&
+		    (skb_is_nonlinear(skb) || skb_is_gso(skb))) {
+			netdev_tx_t tso_ret;
+
+			tso_ret = airoha_tso_xmit(skb, netdev, qdma->id,
+						  msg0, msg1);
+			rcu_read_unlock();
+			return tso_ret;
 		}
 	}
 
@@ -5869,7 +5884,8 @@ static int airoha_get_sset_count(struct net_device *netdev, int sset)
 	if (sset != ETH_SS_STATS)
 		return -EOPNOTSUPP;
 
-	return hweight32(dev->eth->fe_irq_mask);
+	return hweight32(dev->eth->fe_irq_mask) +
+	       airoha_tso_get_sset_count(dev->eth);
 }
 
 static void airoha_get_strings(struct net_device *netdev, u32 sset, u8 *data)
@@ -5883,6 +5899,8 @@ static void airoha_get_strings(struct net_device *netdev, u32 sset, u8 *data)
 	for (i = 0; i < ARRAY_SIZE(airoha_fe_irq_names); i++)
 		if (dev->eth->fe_irq_mask & BIT(i))
 			ethtool_puts(&data, airoha_fe_irq_names[i]);
+
+	airoha_tso_get_strings(dev->eth, &data);
 }
 
 static void airoha_get_ethtool_stats(struct net_device *netdev,
@@ -5894,6 +5912,8 @@ static void airoha_get_ethtool_stats(struct net_device *netdev,
 	for (i = 0; i < ARRAY_SIZE(airoha_fe_irq_names); i++)
 		if (dev->eth->fe_irq_mask & BIT(i))
 			*data++ = atomic64_read(&dev->eth->fe_irq_stats[i]);
+
+	airoha_tso_get_stats(dev->eth, data);
 }
 
 static int airoha_ethtool_get_coalesce(struct net_device *netdev,
@@ -6078,7 +6098,7 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 			netdev->vlan_features &= ~NETIF_F_HW_TC;
 		}
 	}
-	if (airoha_tso_is_v1(eth)) {
+	if (airoha_tso_version(eth) != AIROHA_TSO_NONE) {
 		unsigned int tso_max = U16_MAX;
 
 		/* Keep legacy QDMA TSO v1 bursts within the PSE SRAM budget. */
@@ -6153,13 +6173,6 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 			set_bit(AIROHA_DEV_F_WAN, &dev->flags);
 	}
 	port->devs[index] = dev;
-
-	/* EN7523 GDM2 stalls with SG chains submitted to the WAN QDMA. */
-	if (airoha_gdm2_needs_linear_tx(dev)) {
-		netdev->hw_features &= ~AIROHA_QDMA_TSO_HW_FEATURES;
-		netdev->features &= ~AIROHA_QDMA_TSO_HW_FEATURES;
-		netdev->vlan_features &= ~AIROHA_QDMA_TSO_HW_FEATURES;
-	}
 
 	return 0;
 }
@@ -6301,12 +6314,21 @@ static int airoha_register_gdm_devices(struct airoha_eth *eth)
 
 		for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
 			struct airoha_gdm_dev *dev = port->devs[j];
+			struct net_device *netdev;
 			int err;
 
 			if (!dev)
 				continue;
 
-			err = register_netdev(netdev_from_priv(dev));
+			netdev = netdev_from_priv(dev);
+			/* EN7523 GDM2 stalls with SG chains submitted to WAN QDMA. */
+			if (airoha_gdm2_needs_linear_tx(dev)) {
+				netdev->hw_features &= ~AIROHA_QDMA_TSO_HW_FEATURES;
+				netdev->features &= ~AIROHA_QDMA_TSO_HW_FEATURES;
+				netdev->vlan_features &= ~AIROHA_QDMA_TSO_HW_FEATURES;
+			}
+
+			err = register_netdev(netdev);
 			if (err)
 				return err;
 
@@ -6375,6 +6397,7 @@ static void airoha_eth_cleanup(struct airoha_eth *eth)
 		}
 	}
 
+	airoha_tso_cleanup(eth);
 	if (test_bit(DEV_STATE_INITIALIZED, &eth->state))
 		airoha_hw_cleanup(eth);
 
@@ -6494,6 +6517,10 @@ static int airoha_probe(struct platform_device *pdev)
 	}
 
 	err = airoha_hw_init(pdev, eth);
+	if (err)
+		goto error;
+
+	err = airoha_tso_init(eth);
 	if (err)
 		goto error;
 
