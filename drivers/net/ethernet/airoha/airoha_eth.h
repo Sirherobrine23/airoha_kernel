@@ -423,7 +423,7 @@ struct airoha_foe_mac_info {
 #define AIROHA_FOE_L2_SMAC_LO			GENMASK(31, 16)
 #define AIROHA_FOE_L2_PPPOE_ID			GENMASK(15, 0)
 
-/* FoE v1 (EcoNet EN751627). */
+/* FoE v1 (EcoNet EN751627 and EN7528). */
 #define AIROHA_FOE_V1_INVALID_HASH		0xffff
 #define AIROHA_FOE_V1_FP_QDMA_LAN		3
 
@@ -1026,6 +1026,11 @@ static inline bool airoha_is_751627(const struct airoha_eth *eth)
 	return eth->soc->version == 0x751627;
 }
 
+static inline bool airoha_is_7528(const struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x7528;
+}
+
 static inline bool airoha_is_7580(const struct airoha_eth *eth)
 {
 	return eth->soc->version == 0x7580;
@@ -1033,12 +1038,13 @@ static inline bool airoha_is_7580(const struct airoha_eth *eth)
 
 static inline bool airoha_is_econet(const struct airoha_eth *eth)
 {
-	return airoha_is_751627(eth) || airoha_is_7580(eth);
+	return airoha_is_751627(eth) || airoha_is_7528(eth) ||
+	       airoha_is_7580(eth);
 }
 
 static inline bool airoha_shared_irq(const struct airoha_eth *eth)
 {
-	return airoha_is_751627(eth);
+	return airoha_is_751627(eth) || airoha_is_7528(eth);
 }
 
 static inline bool airoha_is_en7580_xsi(struct airoha_gdm_dev *dev)
