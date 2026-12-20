@@ -24,6 +24,7 @@
 
 #include "airoha_regs.h"
 #include "airoha_eth.h"
+#include "airoha_tso.h"
 
 static unsigned int airoha_qdma_num_channels(struct airoha_eth *eth)
 {
@@ -2364,7 +2365,10 @@ static int airoha_qdma_init_tx_queue(struct airoha_queue *q,
 	q->qdma = qdma;
 	q->txq_stopped = false;
 	q->stopped_dev = NULL;
-	q->free_thr = shared_irq ? 2 : 1 + MAX_SKB_FRAGS;
+	if (shared_irq)
+		q->free_thr = airoha_tso_is_v1(eth) ? MAX_SKB_FRAGS + 2 : 2;
+	else
+		q->free_thr = 1 + MAX_SKB_FRAGS;
 	INIT_LIST_HEAD(&q->tx_list);
 
 	q->entry = devm_kzalloc(eth->dev, size * sizeof(*q->entry),
@@ -4637,7 +4641,7 @@ static int airoha_qdma_tx_enqueue(struct airoha_qdma *qdma, struct sk_buff *skb,
 		return -ENODEV;
 	if (!skb_headlen(skb) || skb_has_frag_list(skb))
 		return -EINVAL;
-	if (shared_irq && nr_frags > 1)
+	if (shared_irq && nr_frags > 1 && !airoha_tso_is_v1(eth))
 		return -EOPNOTSUPP;
 
 	guard(spinlock_bh)(&q->lock);
@@ -4747,8 +4751,19 @@ static int airoha_qdma_tx_prepare_legacy(struct airoha_gdm_dev *dev,
 	msg0 = FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK, qid % ECONET_NUM_QUEUES);
 	msg1 = FIELD_PREP(ECONET_QDMA_ETH_TXMSG_FPORT_MASK, dev->fport);
 
-	if (skb_linearize(skb))
+	if ((!airoha_tso_is_v1(dev->eth) || skb_has_frag_list(skb)) &&
+	    skb_linearize(skb))
 		return -ENOMEM;
+
+	if (skb_is_gso(skb)) {
+		if (!airoha_tso_is_v1(dev->eth) || airoha_tso_prepare(skb))
+			return -EINVAL;
+
+		/* EN751627/EN7528 QDMA TSO v1 uses TXMSG1 bit 28. */
+		msg1 |= EN7528_QDMA_ETH_TXMSG_TSO_MASK |
+			ECONET_QDMA_ETH_TXMSG_TCO_MASK |
+			ECONET_QDMA_ETH_TXMSG_ICO_MASK;
+	}
 
 	/* Keep the MediaTek DSA special tag in-band and derive the EN751627 TX
 	 * channel from the destination-port mask.
@@ -4765,7 +4780,7 @@ static int airoha_qdma_tx_prepare_legacy(struct airoha_gdm_dev *dev,
 
 	msg0 |= FIELD_PREP(ECONET_QDMA_ETH_TXMSG_CHAN_MASK, channel);
 
-	if (skb->ip_summed == CHECKSUM_PARTIAL)
+	if (!skb_is_gso(skb) && skb->ip_summed == CHECKSUM_PARTIAL)
 		msg1 |= ECONET_QDMA_ETH_TXMSG_ICO_MASK |
 			ECONET_QDMA_ETH_TXMSG_UCO_MASK |
 			ECONET_QDMA_ETH_TXMSG_TCO_MASK;
@@ -4832,7 +4847,8 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
 
 		/* TSO: fill MSS info in tcp checksum field */
 		if (skb_is_gso(skb)) {
-			if (skb_cow_head(skb, 0))
+			if (airoha_tso_version(dev->eth) != AIROHA_TSO_NONE ?
+			    airoha_tso_prepare(skb) : skb_cow_head(skb, 0))
 				goto error;
 
 			if (skb_shinfo(skb)->gso_type & (SKB_GSO_TCPV4 |
@@ -5821,6 +5837,7 @@ static const struct net_device_ops airoha_netdev_ops = {
 	.ndo_change_mtu		= airoha_dev_change_mtu,
 	.ndo_select_queue	= airoha_dev_select_queue,
 	.ndo_fix_features	= airoha_dev_fix_features,
+	.ndo_features_check	= airoha_tso_features_check,
 	.ndo_set_features	= airoha_dev_set_features,
 	.ndo_start_xmit		= airoha_dev_xmit,
 	.ndo_get_stats64        = airoha_dev_get_stats64,
@@ -6060,6 +6077,20 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 			netdev->features &= ~NETIF_F_HW_TC;
 			netdev->vlan_features &= ~NETIF_F_HW_TC;
 		}
+	}
+	if (airoha_tso_is_v1(eth)) {
+		unsigned int tso_max = U16_MAX;
+
+		/* Keep legacy QDMA TSO v1 bursts within the PSE SRAM budget. */
+		if (airoha_is_751627(eth))
+			tso_max = SZ_16K;
+		else if (airoha_is_7528(eth))
+			tso_max = SZ_32K;
+
+		netdev->hw_features |= AIROHA_QDMA_TSO_HW_FEATURES;
+		netdev->features |= AIROHA_QDMA_TSO_HW_FEATURES;
+		netdev->vlan_features |= AIROHA_QDMA_TSO_HW_FEATURES;
+		netif_set_tso_max_size(netdev, tso_max);
 	}
 	SET_NETDEV_DEV(netdev, eth->dev);
 

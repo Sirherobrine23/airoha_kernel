@@ -330,6 +330,11 @@ struct airoha_hw_stats {
 #define AIROHA_FOE_NPU			BIT(2)
 #define AIROHA_FOE_TUNNELS		BIT(3)
 
+enum airoha_tso_version {
+	AIROHA_TSO_NONE,
+	AIROHA_TSO_V1,
+};
+
 enum {
 	AIROHA_FOE_STATE_INVALID,
 	AIROHA_FOE_STATE_UNBIND,
