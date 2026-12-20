@@ -97,6 +97,8 @@ static inline u16 airoha_tx_dscp_num(int q)
 #define PPE_ENTRY_SIZE			80
 #define AIROHA_FOE_ENTRY_WORDS		(PPE_ENTRY_SIZE / sizeof(u32))
 
+#define OFFLOAD_FAST_TXRING_IDX		7
+
 #define MTK_HDR_LEN			4
 #define AIROHA_MTK_INVALID_CHANNEL	7
 #define AIROHA_MTK_STAG_PORT_MASK	GENMASK(5, 0)
@@ -410,6 +412,7 @@ struct airoha_foe_mac_info {
 #define AIROHA_FOE_IB2_PORT_AG			GENMASK(23, 13)
 #define AIROHA_FOE_IB2_PCP			BIT(12)
 #define AIROHA_FOE_IB2_MULTICAST		BIT(11)
+#define EN7580_AIROHA_FOE_IB2_MULTICAST		BIT(10)
 #define AIROHA_FOE_IB2_FAST_PATH		BIT(10)
 #define AIROHA_FOE_IB2_PSE_QOS			BIT(9)
 #define AIROHA_FOE_IB2_PSE_PORT			GENMASK(8, 5)
@@ -718,6 +721,8 @@ struct airoha_gdm_dev {
 
 	/* QDMA and TX completion paths can complete the same queue. */
 	spinlock_t tx_complete_lock;
+	/* protect concurrent EcoNet GDM and CDM register updates */
+	spinlock_t reg_lock;
 
 	DECLARE_BITMAP(qos_sq_bmap, AIROHA_NUM_QOS_CHANNELS);
 	struct {
@@ -727,6 +732,8 @@ struct airoha_gdm_dev {
 
 	unsigned long flags;
 	int nbq;
+	u8 fport;
+	bool g2_stats;
 
 	struct airoha_hw_stats stats;
 };
@@ -878,6 +885,23 @@ static inline bool airoha_is_7552(const struct airoha_eth *eth)
 	return eth->soc->version == 0x7552;
 }
 
+static inline bool airoha_is_7580(const struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x7580;
+}
+
+static inline bool airoha_is_econet(const struct airoha_eth *eth)
+{
+	return airoha_is_7580(eth);
+}
+
+static inline bool airoha_is_en7580_xsi(struct airoha_gdm_dev *dev)
+{
+	return airoha_is_7580(dev->eth) &&
+	       dev->port->id == AIROHA_GDM3_IDX &&
+	       !netdev_uses_dsa(netdev_from_priv(dev));
+}
+
 static inline bool airoha_is_7581(const struct airoha_eth *eth)
 {
 	return eth->soc->version == 0x7581;
@@ -933,6 +957,7 @@ static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
 }
 
 int airoha_get_fe_port(struct airoha_gdm_dev *dev);
+void airoha_set_gdm_port_fwd_cfg(struct airoha_eth *eth, u32 addr, u32 val);
 bool airoha_is_valid_gdm_dev(struct airoha_eth *eth,
 			     struct airoha_gdm_dev *dev);
 
