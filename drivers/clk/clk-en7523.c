@@ -10,17 +10,21 @@
 #include <linux/clk-provider.h>
 #include <linux/io.h>
 #include <linux/irqflags.h>
+#include <linux/limits.h>
 #include <linux/mfd/syscon.h>
+#include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/phy.h>
 #include <linux/phy/phy.h>
 #include <linux/property.h>
+#include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/reset-controller.h>
 #include <linux/spinlock.h>
 #include <linux/soc/airoha/pkgids.h>
+#include <linux/soc/airoha/pllrg.h>
 #include <linux/stop_machine.h>
 #include <linux/string.h>
 #include <dt-bindings/clock/en7523-clk.h>
@@ -44,17 +48,26 @@
 #define EN7523_CPU_MIN_RATE		500000000UL
 #define EN7523_CPU_MAX_RATE		1400000000UL
 #define EN7523_CPU_RATE_STEP		50000000UL
+#define AN7552_CPU_MAX_RATE		1000000000UL
+#define AN7552_CPU_XTAL_RATE		50000000UL
 
 #define EN7523_CPUPLL_CLK_MUX		0x1e0
 #define EN7523_SCU_XTAL_SELECT		0x254
 #define EN7523_PLLRG_PROTECT		0x264
+#define AN7552_PLLRG_PROTECT		0x268
 #define EN7523_PLLRG_PROTECT_MASK	GENMASK(7, 0)
 #define EN7523_PLLRG_PROTECT_KEY	0x80
 #define EN7523_SYSPLL_PCW_25M		0x2a8
 #define EN7523_SYSPLL_PCW_20M		0x2ac
 #define EN7523_SYSPLL_DISABLE		0x2b0
+#define AN7552_CPUPLL_SDM_PCW		0x2ac
+#define AN7552_CPUPLL_SDM_PCW_CHG	0x2b0
+#define AN7552_CPUPLL_SDM_SSC_PRD	0x2b8
+#define AN7552_CPU_PLL_PCW_MASK		GENMASK(31, 24)
+#define AN7552_CPU_PLL_POSDIV_MASK	GENMASK(20, 18)
+#define AN7552_CPU_PLL_CHANGE_BIT	BIT(0)
 #define AIROHA_CPU_PLL_PCW_MASK		GENMASK(30, 24)
-#define AIROHA_CPU_PLL_CHANGE_BIT		BIT(3)
+#define AIROHA_CPU_PLL_CHANGE_BIT	BIT(3)
 
 #define EN7523_MCUCFG_CK_SWITCH_UNLOCK	0x640
 #define EN7523_MCUCFG_CK_SOURCE_SEL	0x7c0
@@ -264,12 +277,34 @@ struct en_clk {
 	struct clk_hw hw;
 };
 
+struct airoha_cpu_pll_desc;
+
 struct en7523_cpu_clk {
 	struct clk_hw hw;
+	struct notifier_block reboot_nb;
 	void __iomem *chip_scu;
 	void __iomem *mcucfg;
+	const struct airoha_cpu_pll_desc *pll;
+	unsigned long max_rate;
+	unsigned long boot_rate;
+	enum airoha_pkg soc_family;
 	bool use_smc;
+	bool shutting_down;
 };
+
+static DEFINE_MUTEX(airoha_pllrg_mutex);
+
+void airoha_pllrg_lock(void)
+{
+	mutex_lock(&airoha_pllrg_mutex);
+}
+EXPORT_SYMBOL_GPL(airoha_pllrg_lock);
+
+void airoha_pllrg_unlock(void)
+{
+	mutex_unlock(&airoha_pllrg_mutex);
+}
+EXPORT_SYMBOL_GPL(airoha_pllrg_unlock);
 
 static void en7523_cpu_iounmap(void *base)
 {
@@ -365,6 +400,7 @@ struct airoha_cpu_pll_desc {
 	u16 pcw_reg;
 	u16 pcw_reg_20m;
 	u16 change_reg;
+	u16 posdiv_reg;
 	u32 protect_mask;
 	u32 unlock_key;
 	unsigned int settle_us;
@@ -378,6 +414,16 @@ static const struct airoha_cpu_pll_desc en7523_cpu_pll = {
 	.protect_mask = EN7523_PLLRG_PROTECT_MASK,
 	.unlock_key = EN7523_PLLRG_PROTECT_KEY,
 	.settle_us = 20,
+};
+
+static const struct airoha_cpu_pll_desc an7552_cpu_pll = {
+	.protect_reg = AN7552_PLLRG_PROTECT,
+	.pcw_reg = AN7552_CPUPLL_SDM_PCW,
+	.change_reg = AN7552_CPUPLL_SDM_PCW_CHG,
+	.posdiv_reg = AN7552_CPUPLL_SDM_SSC_PRD,
+	.protect_mask = EN7523_PLLRG_PROTECT_MASK,
+	.unlock_key = EN7523_PLLRG_PROTECT_KEY,
+	.settle_us = 50,
 };
 
 static const struct airoha_cpu_pll_desc en7580_cpu_pll = {
@@ -1788,9 +1834,10 @@ static bool en7523_cpu_smc_available(void)
 	return !!en7523_cpu_smc_get_rate();
 }
 
-static int en7523_cpu_rate_to_state(unsigned long rate, unsigned int *state)
+static int en7523_cpu_rate_to_state(const struct en7523_cpu_clk *cpu_clk,
+				    unsigned long rate, unsigned int *state)
 {
-	if (rate < EN7523_CPU_MIN_RATE || rate > EN7523_CPU_MAX_RATE)
+	if (rate < EN7523_CPU_MIN_RATE || rate > cpu_clk->max_rate)
 		return -EINVAL;
 
 	if ((rate - EN7523_CPU_MIN_RATE) % EN7523_CPU_RATE_STEP)
@@ -1801,15 +1848,9 @@ static int en7523_cpu_rate_to_state(unsigned long rate, unsigned int *state)
 }
 
 #if defined(CONFIG_ARM) || defined(CONFIG_ARM64)
-static int en7523_cpu_smc_set_rate(unsigned long rate)
+static int en7523_cpu_smc_set_rate(unsigned int state)
 {
 	struct arm_smccc_res res;
-	unsigned int state;
-	int ret;
-
-	ret = en7523_cpu_rate_to_state(rate, &state);
-	if (ret)
-		return ret;
 
 	arm_smccc_1_1_invoke(AIROHA_SIP_AVS_HANDLE,
 			     AIROHA_AVS_OP_FREQ_DYN_ADJ,
@@ -1818,7 +1859,7 @@ static int en7523_cpu_smc_set_rate(unsigned long rate)
 	return res.a0 & BIT(0) ? -EINVAL : 0;
 }
 #else
-static int en7523_cpu_smc_set_rate(unsigned long rate)
+static int en7523_cpu_smc_set_rate(unsigned int state)
 {
 	return -EOPNOTSUPP;
 }
@@ -1852,26 +1893,190 @@ static unsigned long en7523_cpu_pll_get_rate(struct en7523_cpu_clk *cpu_clk)
 	return airoha_cpu_pll_rate(pcw, xtal * 1000000UL);
 }
 
-static void en7523_cpu_clock_switch(struct en7523_cpu_clk *cpu_clk,
-				    unsigned int sel)
+static unsigned long an7552_cpu_pll_get_rate(struct en7523_cpu_clk *cpu_clk)
+{
+	const struct airoha_cpu_pll_desc *pll = cpu_clk->pll;
+	u32 pcw, posdiv;
+	u64 rate;
+
+	pcw = FIELD_GET(AN7552_CPU_PLL_PCW_MASK,
+			readl(cpu_clk->chip_scu + pll->pcw_reg));
+	posdiv = FIELD_GET(AN7552_CPU_PLL_POSDIV_MASK,
+			   readl(cpu_clk->chip_scu + pll->posdiv_reg));
+	if (posdiv > 1)
+		return 0;
+
+	rate = ((u64)pcw * AN7552_CPU_XTAL_RATE) >> posdiv;
+
+	return rate > ULONG_MAX ? 0 : (unsigned long)rate;
+}
+
+static int an7552_cpu_pll_apply(void __iomem *base,
+				const struct airoha_cpu_pll_desc *pll,
+				u32 old_pcw, u32 old_posdiv,
+				u32 pcw, u32 posdiv)
+{
+	u32 pcw_val, posdiv_val, control;
+
+	if (pcw > FIELD_MAX(AN7552_CPU_PLL_PCW_MASK) ||
+	    posdiv > FIELD_MAX(AN7552_CPU_PLL_POSDIV_MASK))
+		return -EINVAL;
+
+	pcw_val = (old_pcw & ~AN7552_CPU_PLL_PCW_MASK) |
+		  FIELD_PREP(AN7552_CPU_PLL_PCW_MASK, pcw);
+	writel(pcw_val, base + pll->pcw_reg);
+	if (readl(base + pll->pcw_reg) != pcw_val)
+		return -EIO;
+
+	posdiv_val = (old_posdiv & ~AN7552_CPU_PLL_POSDIV_MASK) |
+		     FIELD_PREP(AN7552_CPU_PLL_POSDIV_MASK, posdiv);
+	writel(posdiv_val, base + pll->posdiv_reg);
+	if (readl(base + pll->posdiv_reg) != posdiv_val)
+		return -EIO;
+
+	control = readl(base + pll->change_reg) ^ AN7552_CPU_PLL_CHANGE_BIT;
+	writel(control, base + pll->change_reg);
+	readl(base + pll->change_reg);
+	/* A settling delay and register readback do not establish PLL lock. */
+	udelay(pll->settle_us);
+	if (readl(base + pll->pcw_reg) != pcw_val ||
+	    readl(base + pll->posdiv_reg) != posdiv_val ||
+	    readl(base + pll->change_reg) != control ||
+	    (readl(base + pll->protect_reg) & pll->protect_mask) != pll->unlock_key)
+		return -EIO;
+
+	return 0;
+}
+
+static int an7552_cpu_pll_rollback(void __iomem *base,
+				   const struct airoha_cpu_pll_desc *pll,
+				   u32 old_pcw, u32 old_posdiv,
+				   u32 old_control)
+{
+	u32 pcw = FIELD_GET(AN7552_CPU_PLL_PCW_MASK, old_pcw);
+	u32 posdiv = FIELD_GET(AN7552_CPU_PLL_POSDIV_MASK, old_posdiv);
+	int ret;
+
+	ret = an7552_cpu_pll_apply(base, pll, old_pcw, old_posdiv, pcw, posdiv);
+	if (ret)
+		return ret;
+	if (readl(base + pll->change_reg) != old_control) {
+		writel(old_control, base + pll->change_reg);
+		readl(base + pll->change_reg);
+		udelay(pll->settle_us);
+	}
+
+	return readl(base + pll->pcw_reg) == old_pcw &&
+	       readl(base + pll->posdiv_reg) == old_posdiv &&
+	       readl(base + pll->change_reg) == old_control ? 0 : -EIO;
+}
+
+static int en7523_cpu_clock_switch(struct en7523_cpu_clk *cpu_clk,
+				   unsigned int sel)
 {
 	u32 val;
+
+	val = readl(cpu_clk->mcucfg + EN7523_MCUCFG_CK_SOURCE_SEL);
+	if (FIELD_GET(EN7523_MCUCFG_CK_SEL_MASK, val) == sel)
+		return 0;
 
 	if (sel) {
 		val = readl(cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
 		writel(val | BIT(sel - 1),
 		       cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
+		readl(cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
 	}
 
 	val = readl(cpu_clk->mcucfg + EN7523_MCUCFG_CK_SWITCH_UNLOCK);
 	writel((val & ~0x1f) | EN7523_MCUCFG_CK_UNLOCK_KEY,
 	       cpu_clk->mcucfg + EN7523_MCUCFG_CK_SWITCH_UNLOCK);
+	readl(cpu_clk->mcucfg + EN7523_MCUCFG_CK_SWITCH_UNLOCK);
 	udelay(1);
 
 	val = readl(cpu_clk->mcucfg + EN7523_MCUCFG_CK_SOURCE_SEL);
 	val &= ~EN7523_MCUCFG_CK_SEL_MASK;
 	val |= FIELD_PREP(EN7523_MCUCFG_CK_SEL_MASK, sel);
 	writel(val, cpu_clk->mcucfg + EN7523_MCUCFG_CK_SOURCE_SEL);
+
+	val = readl(cpu_clk->mcucfg + EN7523_MCUCFG_CK_SOURCE_SEL);
+	if (FIELD_GET(EN7523_MCUCFG_CK_SEL_MASK, val) != sel)
+		return -EIO;
+
+	return 0;
+}
+
+static int an7552_cpu_pll_set_rate(struct en7523_cpu_clk *cpu_clk,
+				   unsigned long rate)
+{
+	const struct airoha_cpu_pll_desc *pll = cpu_clk->pll;
+	unsigned long flags;
+	unsigned int state;
+	u32 pcw, posdiv, saved, old_pcw, old_posdiv, old_control, val;
+	bool rollback_failed = false;
+	int ret, switch_ret = 0, restore_ret = 0;
+
+	ret = en7523_cpu_rate_to_state(cpu_clk, rate, &state);
+	if (ret)
+		return ret;
+
+	if (rate < AN7552_CPU_MAX_RATE) {
+		posdiv = 1;
+		pcw = rate / (AN7552_CPU_XTAL_RATE / 2);
+	} else {
+		posdiv = 0;
+		pcw = rate / AN7552_CPU_XTAL_RATE;
+	}
+
+	old_pcw = readl(cpu_clk->chip_scu + pll->pcw_reg);
+	old_posdiv = readl(cpu_clk->chip_scu + pll->posdiv_reg);
+	if (FIELD_GET(AN7552_CPU_PLL_PCW_MASK, old_pcw) == pcw &&
+	    FIELD_GET(AN7552_CPU_PLL_POSDIV_MASK, old_posdiv) == posdiv)
+		return 0;
+
+	local_irq_save(flags);
+
+	ret = en7523_cpu_clock_switch(cpu_clk, EN7523_MCUCFG_CK_SEL_PLL2);
+	if (ret) {
+		val = readl(cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
+		writel(val & ~BIT(2), cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
+		readl(cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
+		local_irq_restore(flags);
+		return ret;
+	}
+
+	saved = readl(cpu_clk->chip_scu + pll->protect_reg);
+	ret = airoha_cpu_pll_unlock(cpu_clk->chip_scu, pll, saved);
+	if (!ret) {
+		old_pcw = readl(cpu_clk->chip_scu + pll->pcw_reg);
+		old_posdiv = readl(cpu_clk->chip_scu + pll->posdiv_reg);
+		old_control = readl(cpu_clk->chip_scu + pll->change_reg);
+		ret = an7552_cpu_pll_apply(cpu_clk->chip_scu, pll,
+					   old_pcw, old_posdiv, pcw, posdiv);
+		if (ret && an7552_cpu_pll_rollback(cpu_clk->chip_scu, pll,
+						   old_pcw, old_posdiv,
+						   old_control))
+			rollback_failed = true;
+	}
+
+	if (!rollback_failed) {
+		switch_ret = en7523_cpu_clock_switch(cpu_clk,
+						     EN7523_MCUCFG_CK_SEL_ARMPLL);
+		if (!switch_ret) {
+			val = readl(cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
+			writel(val & ~BIT(2),
+			       cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
+			readl(cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
+		}
+	}
+
+	restore_ret = airoha_cpu_pll_restore(cpu_clk->chip_scu, pll, saved);
+
+	local_irq_restore(flags);
+
+	if (rollback_failed)
+		pr_err("AN7552 CPU PLL rollback failed; staying on backup PLL2\n");
+
+	return ret ? ret : (switch_ret ? switch_ret : restore_ret);
 }
 
 static int en7523_cpu_pll_set_rate(struct en7523_cpu_clk *cpu_clk,
@@ -1880,9 +2085,10 @@ static int en7523_cpu_pll_set_rate(struct en7523_cpu_clk *cpu_clk,
 	unsigned long flags;
 	unsigned int state;
 	u32 pcw_int, pcw_reg, saved, param, control, val, xtal;
-	int ret, restore_ret;
+	bool rollback_failed = false;
+	int ret, switch_ret = 0, restore_ret = 0;
 
-	ret = en7523_cpu_rate_to_state(rate, &state);
+	ret = en7523_cpu_rate_to_state(cpu_clk, rate, &state);
 	if (ret)
 		return ret;
 
@@ -1895,9 +2101,20 @@ static int en7523_cpu_pll_set_rate(struct en7523_cpu_clk *cpu_clk,
 		return ret;
 	pcw_reg = en7523_cpu_pcw_reg(cpu_clk);
 
+	param = readl(cpu_clk->chip_scu + pcw_reg);
+	if (FIELD_GET(AIROHA_CPU_PLL_PCW_MASK, param) == pcw_int)
+		return 0;
+
 	local_irq_save(flags);
 
-	en7523_cpu_clock_switch(cpu_clk, EN7523_MCUCFG_CK_SEL_PLL2);
+	ret = en7523_cpu_clock_switch(cpu_clk, EN7523_MCUCFG_CK_SEL_PLL2);
+	if (ret) {
+		val = readl(cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
+		writel(val & ~BIT(2), cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
+		readl(cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
+		local_irq_restore(flags);
+		return ret;
+	}
 
 	saved = readl(cpu_clk->chip_scu + en7523_cpu_pll.protect_reg);
 	ret = airoha_cpu_pll_unlock(cpu_clk->chip_scu, &en7523_cpu_pll, saved);
@@ -1909,19 +2126,29 @@ static int en7523_cpu_pll_set_rate(struct en7523_cpu_clk *cpu_clk,
 		if (ret && airoha_cpu_pll_rollback(cpu_clk->chip_scu,
 						   &en7523_cpu_pll, pcw_reg,
 						   param, control))
-			pr_err("EN7523 CPU PLL rollback failed\n");
+			rollback_failed = true;
 	}
 
-	en7523_cpu_clock_switch(cpu_clk, EN7523_MCUCFG_CK_SEL_ARMPLL);
-
-	val = readl(cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
-	writel(val & ~BIT(2), cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
+	if (!rollback_failed) {
+		switch_ret = en7523_cpu_clock_switch(cpu_clk,
+						     EN7523_MCUCFG_CK_SEL_ARMPLL);
+		if (!switch_ret) {
+			val = readl(cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
+			writel(val & ~BIT(2),
+			       cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
+			readl(cpu_clk->chip_scu + EN7523_CPUPLL_CLK_MUX);
+		}
+	}
 
 	restore_ret = airoha_cpu_pll_restore(cpu_clk->chip_scu,
 					     &en7523_cpu_pll, saved);
 
 	local_irq_restore(flags);
-	return ret ? ret : restore_ret;
+
+	if (rollback_failed)
+		pr_err("EN7523 CPU PLL rollback failed; staying on backup PLL2\n");
+
+	return ret ? ret : (switch_ret ? switch_ret : restore_ret);
 }
 
 static unsigned long en7523_cpu_clk_recalc_rate(struct clk_hw *hw,
@@ -1935,6 +2162,9 @@ static unsigned long en7523_cpu_clk_recalc_rate(struct clk_hw *hw,
 	if (!cpu_clk->chip_scu)
 		return 0;
 
+	if (cpu_clk->soc_family == AN7552_PKG)
+		return an7552_cpu_pll_get_rate(cpu_clk);
+
 	return en7523_cpu_pll_get_rate(cpu_clk);
 }
 
@@ -1942,12 +2172,12 @@ static long en7523_cpu_clk_round_rate(struct clk_hw *hw, unsigned long rate,
 				      unsigned long *parent_rate)
 {
 	struct en7523_cpu_clk *cpu_clk = to_en7523_cpu_clk(hw);
-	unsigned long max_rate = EN7523_CPU_MAX_RATE;
+	unsigned long max_rate = cpu_clk->max_rate;
 
-	if (!cpu_clk->use_smc) {
+	if (!cpu_clk->use_smc && cpu_clk->soc_family != AN7552_PKG) {
 		max_rate = FIELD_MAX(AIROHA_CPU_PLL_PCW_MASK) *
 			   (en7523_cpu_xtal_mhz(cpu_clk) * 1000000UL / 2);
-		max_rate = min(max_rate, EN7523_CPU_MAX_RATE);
+		max_rate = min(max_rate, cpu_clk->max_rate);
 		max_rate -= (max_rate - EN7523_CPU_MIN_RATE) %
 			    EN7523_CPU_RATE_STEP;
 	}
@@ -1959,21 +2189,54 @@ static long en7523_cpu_clk_round_rate(struct clk_hw *hw, unsigned long rate,
 	return rate + EN7523_CPU_MIN_RATE;
 }
 
-static int en7523_cpu_clk_set_rate(struct clk_hw *hw, unsigned long rate,
-				   unsigned long parent_rate)
+static int en7523_cpu_clk_apply_rate_locked(struct en7523_cpu_clk *cpu_clk,
+					    unsigned long rate)
 {
-	struct en7523_cpu_clk *cpu_clk = to_en7523_cpu_clk(hw);
 	unsigned int state;
 	int ret;
 
-	ret = en7523_cpu_rate_to_state(rate, &state);
+	ret = en7523_cpu_rate_to_state(cpu_clk, rate, &state);
 	if (ret)
 		return ret;
 
 	if (cpu_clk->use_smc)
-		return en7523_cpu_smc_set_rate(rate);
+		return en7523_cpu_smc_set_rate(state);
+
+	if (cpu_clk->soc_family == AN7552_PKG)
+		return an7552_cpu_pll_set_rate(cpu_clk, rate);
 
 	return en7523_cpu_pll_set_rate(cpu_clk, rate);
+}
+
+static int en7523_cpu_clk_set_rate(struct clk_hw *hw, unsigned long rate,
+				   unsigned long parent_rate)
+{
+	struct en7523_cpu_clk *cpu_clk = to_en7523_cpu_clk(hw);
+	int ret = 0;
+
+	airoha_pllrg_lock();
+	if (!cpu_clk->shutting_down)
+		ret = en7523_cpu_clk_apply_rate_locked(cpu_clk, rate);
+	airoha_pllrg_unlock();
+
+	return ret;
+}
+
+static int en7523_cpu_clk_reboot_notify(struct notifier_block *nb,
+					unsigned long action, void *data)
+{
+	struct en7523_cpu_clk *cpu_clk =
+		container_of(nb, struct en7523_cpu_clk, reboot_nb);
+
+	if (action != SYS_RESTART || !cpu_clk->boot_rate)
+		return NOTIFY_DONE;
+
+	airoha_pllrg_lock();
+	cpu_clk->shutting_down = true;
+	en7523_cpu_clk_apply_rate_locked(cpu_clk, cpu_clk->boot_rate);
+	airoha_pllrg_unlock();
+
+	return NOTIFY_DONE;
 }
 
 static int en7523_cpu_clk_is_enabled(struct clk_hw *hw)
@@ -1989,8 +2252,7 @@ static const struct clk_ops en7523_cpu_clk_ops = {
 };
 
 static struct clk_hw *en7523_register_cpu_clk(struct device *dev,
-				      void __iomem *chip_scu,
-				      void __iomem *mcucfg)
+					      struct airoha_clk_priv *priv)
 {
 	struct clk_init_data init = {
 		.name = "cpu",
@@ -1998,22 +2260,65 @@ static struct clk_hw *en7523_register_cpu_clk(struct device *dev,
 		.flags = CLK_GET_RATE_NOCACHE | CLK_IS_CRITICAL,
 	};
 	struct en7523_cpu_clk *cpu_clk;
+	unsigned long boot_rate;
 	int ret;
 
 	cpu_clk = devm_kzalloc(dev, sizeof(*cpu_clk), GFP_KERNEL);
 	if (!cpu_clk)
 		return ERR_PTR(-ENOMEM);
 
-	cpu_clk->chip_scu = chip_scu;
-	cpu_clk->mcucfg = mcucfg;
-	cpu_clk->use_smc = en7523_cpu_smc_available();
-	if (!cpu_clk->use_smc && (!chip_scu || !mcucfg))
+	cpu_clk->soc_family = priv->soc_family;
+	cpu_clk->chip_scu = priv->chip_scu_base;
+	cpu_clk->mcucfg = priv->mcucfg;
+	if (priv->soc_family == AN7552_PKG) {
+		cpu_clk->pll = &an7552_cpu_pll;
+		cpu_clk->max_rate = AN7552_CPU_MAX_RATE;
+	} else {
+		cpu_clk->pll = &en7523_cpu_pll;
+		cpu_clk->max_rate = EN7523_CPU_MAX_RATE;
+	}
+
+	/*
+	 * Stock AN7552 ATF BL31 waits only 1 us after reprogramming ARMPLL
+	 * (including POSDIV changes) before switching the CPU cluster back
+	 * from PLL2. Prefer direct PLL programming with a safe settle delay
+	 * whenever chip-SCU and MCUCFG are available.
+	 */
+	if (priv->soc_family == AN7552_PKG &&
+	    cpu_clk->chip_scu && cpu_clk->mcucfg)
+		cpu_clk->use_smc = false;
+	else
+		cpu_clk->use_smc = en7523_cpu_smc_available();
+
+	if (!cpu_clk->use_smc && (!cpu_clk->chip_scu || !cpu_clk->mcucfg))
 		return ERR_PTR(-EOPNOTSUPP);
 	cpu_clk->hw.init = &init;
 
 	ret = devm_clk_hw_register(dev, &cpu_clk->hw);
 	if (ret)
 		return ERR_PTR(ret);
+
+	/*
+	 * Vendor AN7552 BL22 switches directly to ARMPLL on warm reboot
+	 * without reprogramming it, expecting the cold-boot frequency
+	 * (1000 MHz). Restore boot_rate before restart so warm reboots
+	 * always hand off ARMPLL in the expected state.
+	 */
+	if (priv->soc_family == AN7552_PKG) {
+		boot_rate = en7523_cpu_clk_recalc_rate(&cpu_clk->hw, 0);
+		if (boot_rate >= EN7523_CPU_MIN_RATE &&
+		    boot_rate <= cpu_clk->max_rate) {
+			cpu_clk->boot_rate = boot_rate;
+			cpu_clk->reboot_nb.notifier_call =
+				en7523_cpu_clk_reboot_notify;
+			ret = devm_register_reboot_notifier(dev,
+							    &cpu_clk->reboot_nb);
+			if (ret)
+				dev_warn(dev,
+					 "failed to register CPU reboot notifier: %d\n",
+					 ret);
+		}
+	}
 
 	dev_info(dev, "CPU clock control using %s\n",
 		 cpu_clk->use_smc ? "ATF SMC" : "direct PLL programming");
@@ -2126,8 +2431,7 @@ static int en7523_clk_hw_init(struct platform_device *pdev,
 	if (err)
 		return err;
 
-	hw = en7523_register_cpu_clk(dev, priv->chip_scu_base,
-				     priv->mcucfg);
+	hw = en7523_register_cpu_clk(dev, priv);
 	if (IS_ERR(hw)) {
 		if (PTR_ERR(hw) != -EOPNOTSUPP)
 			return PTR_ERR(hw);
@@ -2528,9 +2832,10 @@ static unsigned long airoha_xtal_rate(struct airoha_clk_priv *priv)
 	u32 strap, value;
 
 	switch (priv->soc_family) {
+	case AN7552_PKG:
 	case AN7583_PKG:
 	case EN7581_PKG:
-		/* AN7581 and AN7583 is fixed in 50 MHz */
+		/* AN7552, AN7581 and AN7583 are fixed in 50 MHz */
 		return 50000000UL;
 	case EN7523_PKG:
 		strap = readl(priv->chip_scu_base + EN7523_SCU_XTAL_SELECT);

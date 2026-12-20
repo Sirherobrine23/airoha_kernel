@@ -247,6 +247,19 @@ static const struct airoha_hw_clocks airoha_en7523_hw_clocks[] = {
 	{ EN7529ITM, AIROHA_CPU_HW_I },
 };
 
+static const struct airoha_hw_clocks airoha_an7552_hw_clocks[] = {
+	{ AN7552CT, AIROHA_CPU_HW_C },
+	{ AN7552ST, AIROHA_CPU_HW_C },
+	{ AN7552FT, AIROHA_CPU_HW_C },
+	{ AN7563CT, AIROHA_CPU_HW_C },
+	{ AN7563PT, AIROHA_CPU_HW_C },
+};
+
+static const struct airoha_hw_data airoha_an7552 = {
+	.clocks = airoha_an7552_hw_clocks,
+	.clocks_size = ARRAY_SIZE(airoha_an7552_hw_clocks),
+};
+
 static const struct airoha_hw_data airoha_en7523 = {
 	.clocks = airoha_en7523_hw_clocks,
 	.clocks_size = ARRAY_SIZE(airoha_en7523_hw_clocks),
@@ -257,6 +270,8 @@ static const struct airoha_hw_data airoha_an7581 = {
 };
 
 static const struct of_device_id airoha_cpufreq_match_list[] __initconst = {
+	{ .compatible = "airoha,an7552", .data = &airoha_an7552 },
+	{ .compatible = "airoha,an7563", .data = &airoha_an7552 },
 	{ .compatible = "airoha,an7581", .data = &airoha_an7581 },
 	{ .compatible = "airoha,an7583", .data = &airoha_an7581 },
 	{ .compatible = "airoha,en7581", .data = &airoha_an7581 },

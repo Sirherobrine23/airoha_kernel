@@ -5,12 +5,15 @@
 #include <linux/clk-provider.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/limits.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/slab.h>
+#include <linux/soc/airoha/pkgids.h>
+#include <linux/soc/airoha/pllrg.h>
 
 /* ATF SMC interface for CPU frequency control */
 #define AIROHA_SIP_AVS_HANDLE		0x82000301
@@ -59,19 +62,14 @@
 #define MCUCFG_CK_SEL_ARMPLL			1
 #define MCUCFG_CK_SEL_PLL2			3
 
-enum airoha_soc {
-	SOC_EN7523,
-	SOC_AN7581,
-	SOC_AN7583,
-};
-
 struct airoha_cpu_pmdomain_scu {
-	enum airoha_soc soc;
+	enum airoha_pkg soc;
 	int pllrg_protect;
 	int pllrg_protect_key;
 	int cpupll_pcw_chg;
 	int cpupll_ssc_prd;
 	u32 chg_bit;
+	unsigned int max_state;
 };
 
 struct airoha_cpu_pmdomain_priv {
@@ -116,13 +114,14 @@ static u32 airoha_xtal_clock(struct airoha_cpu_pmdomain_priv *priv)
 {
 	u32 val;
 	switch (priv->scu_data->soc) {
-	case SOC_EN7523:
+	case EN7523_PKG:
 		val = readl(priv->chip_scu + SCU_XTAL_SELECT);
 		if (val & BIT(19))
 			return 25; /* 25 MHz */
 		return 20; /* 20 MHz */
-	case SOC_AN7581:
-	case SOC_AN7583:
+	case AN7552_PKG:
+	case EN7581_PKG:
+	case AN7583_PKG:
 		return 50; /* 50 MHz */
 	default:
 		return 0;
@@ -132,13 +131,14 @@ static u32 airoha_xtal_clock(struct airoha_cpu_pmdomain_priv *priv)
 static u32 airoha_cpupll_pcw_reg(struct airoha_cpu_pmdomain_priv *priv)
 {
 	switch (priv->scu_data->soc) {
-	case SOC_EN7523:
+	case EN7523_PKG:
 		if (airoha_xtal_clock(priv) == 25)
 			return SYSPLL_PCW_25M_EN7523;
 		return SYSPLL_PCW_20M_EN7523;
-	case SOC_AN7581:
+	case EN7581_PKG:
 		return CPUPLL_SDM_PCW_AN7581;
-	case SOC_AN7583:
+	case AN7552_PKG:
+	case AN7583_PKG:
 		return CPUPLL_SDM_PCW_AN7583;
 	default:
 		return 0;
@@ -167,28 +167,36 @@ static unsigned long airoha_cpu_pll_clk_get(struct airoha_cpu_pmdomain_priv *pri
 {
 	u32 pcw, chg, ssc;
 	unsigned int pcw_int, posdiv = 0;
+	u64 freq_hz;
 
 	pcw = readl(priv->chip_scu + airoha_cpupll_pcw_reg(priv));
-	pcw_int = priv->scu_data->soc == SOC_EN7523 ?
+	pcw_int = priv->scu_data->soc == EN7523_PKG ?
 		FIELD_GET(CPUPLL_PCW_INT_MASK_EN7523, pcw) :
 		FIELD_GET(CPUPLL_PCW_INT_MASK_AN7581, pcw);
 
 	switch (priv->scu_data->soc) {
-	case SOC_EN7523:
+	case EN7523_PKG:
 		/* direct frequency pcw * xtal */
 		return ((unsigned long)pcw_int * airoha_xtal_clock(priv) * 1000000UL) / 2;
-	case SOC_AN7581:
+	case EN7581_PKG:
 		/* read POSDIV from PCW_CHG */
 		chg = readl(priv->chip_scu + priv->scu_data->cpupll_pcw_chg);
 		posdiv = FIELD_GET(CPUPLL_CHG_POSDIV_MASK_AN7581, chg);
 		break;
-	case SOC_AN7583:
+	case AN7552_PKG:
+	case AN7583_PKG:
 		/* read POSDIV from SSC_PRD */
 		ssc = readl(priv->chip_scu + priv->scu_data->cpupll_ssc_prd);
 		posdiv = FIELD_GET(CPUPLL_SSC_PRD_POSDIV_MASK_AN7583, ssc);
+		if (priv->scu_data->soc == AN7552_PKG && posdiv > 1)
+			return 0;
 		break;
+	default:
+		return 0;
 	}
-	return (unsigned long)pcw_int * airoha_xtal_clock(priv) * 1000000UL >> posdiv;
+
+	freq_hz = ((u64)pcw_int * airoha_xtal_clock(priv) * 1000000ULL) >> posdiv;
+	return freq_hz > ULONG_MAX ? 0 : (unsigned long)freq_hz;
 }
 
 static unsigned long airoha_cpu_pmdomain_clk_get(struct clk_hw *hw,
@@ -229,19 +237,25 @@ static int airoha_cpu_smc_set_freq(unsigned int state)
  * Switch CPU clock source via CLK_MUX and MCUCFG registers.
  * Matches ATF BL31 clock_switch() sequence.
  */
-static void airoha_cpu_clock_switch(void __iomem *pll_base,
-				    void __iomem *mcucfg, unsigned int sel)
+static int airoha_cpu_clock_switch(void __iomem *pll_base,
+				   void __iomem *mcucfg, unsigned int sel)
 {
 	u32 val;
+
+	val = readl(mcucfg + MCUCFG_CK_SOURCE_SEL);
+	if (FIELD_GET(MCUCFG_CK_SEL_MASK, val) == sel)
+		return 0;
 
 	if (sel != 0) {
 		val = readl(pll_base + CPUPLL_CLK_MUX);
 		writel(val | BIT(sel - 1), pll_base + CPUPLL_CLK_MUX);
+		readl(pll_base + CPUPLL_CLK_MUX);
 	}
 
 	val = readl(mcucfg + MCUCFG_CK_SWITCH_UNLOCK);
 	writel((val & ~0x1f) | MCUCFG_CK_UNLOCK_KEY,
 	       mcucfg + MCUCFG_CK_SWITCH_UNLOCK);
+	readl(mcucfg + MCUCFG_CK_SWITCH_UNLOCK);
 
 	/* Wait for sync */
 	udelay(1);
@@ -250,6 +264,12 @@ static void airoha_cpu_clock_switch(void __iomem *pll_base,
 	val &= ~MCUCFG_CK_SEL_MASK;
 	val |= FIELD_PREP(MCUCFG_CK_SEL_MASK, sel);
 	writel(val, mcucfg + MCUCFG_CK_SOURCE_SEL);
+
+	val = readl(mcucfg + MCUCFG_CK_SOURCE_SEL);
+	if (FIELD_GET(MCUCFG_CK_SEL_MASK, val) != sel)
+		return -EIO;
+
+	return 0;
 }
 
 /*
@@ -263,9 +283,10 @@ static int airoha_cpu_pll_set_freq(struct airoha_cpu_pmdomain_priv *priv,
 	unsigned int freq_mhz = 500 + state * 50;
 	unsigned int posdiv = 0, pcw_int;
 	unsigned long flags;
-	u32 val, old_chg;
+	u32 val, old_chg, saved;
+	int ret;
 
-	if (priv->scu_data->soc == SOC_EN7523) {
+	if (priv->scu_data->soc == EN7523_PKG) {
 		pcw_int = (freq_mhz * 2) / airoha_xtal_clock(priv);
 	} else {
 		if (freq_mhz < 1000) {
@@ -280,16 +301,23 @@ static int airoha_cpu_pll_set_freq(struct airoha_cpu_pmdomain_priv *priv,
 	local_irq_save(flags);
 
 	/* Switch CPU to PLL2 (400 MHz backup) */
-	airoha_cpu_clock_switch(base, priv->mcucfg, MCUCFG_CK_SEL_PLL2);
+	ret = airoha_cpu_clock_switch(base, priv->mcucfg, MCUCFG_CK_SEL_PLL2);
+	if (ret) {
+		val = readl(base + CPUPLL_CLK_MUX);
+		writel(val & ~BIT(2), base + CPUPLL_CLK_MUX);
+		readl(base + CPUPLL_CLK_MUX);
+		local_irq_restore(flags);
+		return ret;
+	}
 
 	/* Unlock PLL registers */
-	val = readl(base + priv->scu_data->pllrg_protect);
-	writel((val & ~PLLRG_PROTECT_MASK) | priv->scu_data->pllrg_protect_key,
+	saved = readl(base + priv->scu_data->pllrg_protect);
+	writel((saved & ~PLLRG_PROTECT_MASK) | priv->scu_data->pllrg_protect_key,
 	       base + priv->scu_data->pllrg_protect);
 
 	/* Write new PCW integer value */
 	val = readl(base + airoha_cpupll_pcw_reg(priv));
-	if (priv->scu_data->soc == SOC_EN7523) {
+	if (priv->scu_data->soc == EN7523_PKG) {
 		val &= ~CPUPLL_PCW_INT_MASK_EN7523;
 		val |= FIELD_PREP(CPUPLL_PCW_INT_MASK_EN7523, pcw_int);
 	} else {
@@ -300,13 +328,14 @@ static int airoha_cpu_pll_set_freq(struct airoha_cpu_pmdomain_priv *priv,
 
 	/* Apply POSDIV to the appropriate register using constants */
 	switch (priv->scu_data->soc) {
-	case SOC_AN7581:
+	case EN7581_PKG:
 		val = readl(base + priv->scu_data->cpupll_pcw_chg);
 		val &= ~CPUPLL_CHG_POSDIV_MASK_AN7581;
 		val |= FIELD_PREP(CPUPLL_CHG_POSDIV_MASK_AN7581, posdiv);
 		writel(val, base + priv->scu_data->cpupll_pcw_chg);
 		break;
-	case SOC_AN7583:
+	case AN7552_PKG:
+	case AN7583_PKG:
 		val = readl(base + priv->scu_data->cpupll_ssc_prd);
 		val &= ~CPUPLL_SSC_PRD_POSDIV_MASK_AN7583;
 		val |= FIELD_PREP(CPUPLL_SSC_PRD_POSDIV_MASK_AN7583, posdiv);
@@ -322,24 +351,26 @@ static int airoha_cpu_pll_set_freq(struct airoha_cpu_pmdomain_priv *priv,
 		writel(old_chg & ~priv->scu_data->chg_bit, base + priv->scu_data->cpupll_pcw_chg);
 	else
 		writel(old_chg | priv->scu_data->chg_bit, base + priv->scu_data->cpupll_pcw_chg);
+	readl(base + priv->scu_data->cpupll_pcw_chg);
 
 	/* Wait for PLL to lock */
-	udelay(20);
+	udelay(50);
 
 	/* Switch CPU back to ARM PLL */
-	airoha_cpu_clock_switch(base, priv->mcucfg, MCUCFG_CK_SEL_ARMPLL);
+	ret = airoha_cpu_clock_switch(base, priv->mcucfg, MCUCFG_CK_SEL_ARMPLL);
+	if (!ret) {
+		/* Clear PLL2 path bit in CLK_MUX */
+		val = readl(base + CPUPLL_CLK_MUX);
+		writel(val & ~BIT(2), base + CPUPLL_CLK_MUX);
+		readl(base + CPUPLL_CLK_MUX);
+	}
 
-	/* Clear PLL2 path bit in CLK_MUX */
-	val = readl(base + CPUPLL_CLK_MUX);
-	writel(val & ~BIT(2), base + CPUPLL_CLK_MUX);
-
-	/* Re-lock PLL registers */
-	val = readl(base + priv->scu_data->pllrg_protect);
-	writel(val & ~PLLRG_PROTECT_MASK, base + priv->scu_data->pllrg_protect);
+	/* Restore PLL write-protect register */
+	writel(saved, base + priv->scu_data->pllrg_protect);
 
 	local_irq_restore(flags);
 
-	return 0;
+	return ret;
 }
 
 static int airoha_cpu_pmdomain_set_performance_state(
@@ -347,11 +378,19 @@ static int airoha_cpu_pmdomain_set_performance_state(
 {
 	struct airoha_cpu_pmdomain_priv *priv =
 		container_of(domain, struct airoha_cpu_pmdomain_priv, pd);
+	int ret;
 
+	if (priv->scu_data->max_state && state > priv->scu_data->max_state)
+		return -EINVAL;
+
+	airoha_pllrg_lock();
 	if (priv->use_smc)
-		return airoha_cpu_smc_set_freq(state);
+		ret = airoha_cpu_smc_set_freq(state);
+	else
+		ret = airoha_cpu_pll_set_freq(priv, state);
+	airoha_pllrg_unlock();
 
-	return airoha_cpu_pll_set_freq(priv, state);
+	return ret;
 }
 
 static bool airoha_cpu_smc_available(void)
@@ -395,7 +434,7 @@ static int airoha_cpu_pmdomain_probe(struct platform_device *pdev)
 		if (IS_ERR(priv->mcucfg))
 			return dev_err_probe(dev, PTR_ERR(priv->mcucfg),
 					     "ATF SMC not available and no mcucfg reg in DT");
-	
+
 		priv->chip_scu = airoha_cpu_pmdomain_map_chip_scu(dev);
 		if (IS_ERR(priv->chip_scu))
 			return dev_err_probe(dev, PTR_ERR(priv->chip_scu),
@@ -453,24 +492,37 @@ static void airoha_cpu_pmdomain_remove(struct platform_device *pdev)
 	pm_genpd_remove(&priv->pd);
 }
 
-static const struct airoha_cpu_pmdomain_scu airoha_an7581 = {
-	.soc = SOC_AN7581,
-	.pllrg_protect = PLLRG_PROTECT_AN7581,
-	.pllrg_protect_key = PLLRG_PROTECT_KEY_AN7581,
-	.cpupll_pcw_chg = CPUPLL_SDM_PCW_CHG_AN7581,
-	.chg_bit = CPUPLL_CHG_BIT,
-};
-
-static const struct airoha_cpu_pmdomain_scu airoha_an7583 = {
-	.soc = SOC_AN7583,
+static const struct airoha_cpu_pmdomain_scu airoha_an7552 = {
+	.soc = AN7552_PKG,
 	.pllrg_protect = PLLRG_PROTECT_AN7581,
 	.pllrg_protect_key = PLLRG_PROTECT_KEY_AN7583,
 	.cpupll_pcw_chg = CPUPLL_SDM_PCW_CHG_AN7583,
 	.cpupll_ssc_prd = CPUPLL_SDM_SSC_PRD_AN7583,
 	.chg_bit = CPUPLL_CHG_BIT,
+	.max_state = 10,
+};
+
+static const struct airoha_cpu_pmdomain_scu airoha_an7581 = {
+	.soc = EN7581_PKG,
+	.pllrg_protect = PLLRG_PROTECT_AN7581,
+	.pllrg_protect_key = PLLRG_PROTECT_KEY_AN7581,
+	.cpupll_pcw_chg = CPUPLL_SDM_PCW_CHG_AN7581,
+	.chg_bit = CPUPLL_CHG_BIT,
+	.max_state = 14,
+};
+
+static const struct airoha_cpu_pmdomain_scu airoha_an7583 = {
+	.soc = AN7583_PKG,
+	.pllrg_protect = PLLRG_PROTECT_AN7581,
+	.pllrg_protect_key = PLLRG_PROTECT_KEY_AN7583,
+	.cpupll_pcw_chg = CPUPLL_SDM_PCW_CHG_AN7583,
+	.cpupll_ssc_prd = CPUPLL_SDM_SSC_PRD_AN7583,
+	.chg_bit = CPUPLL_CHG_BIT,
+	.max_state = 14,
 };
 
 static const struct of_device_id airoha_cpu_pmdomain_of_match[] = {
+	{ .compatible = "airoha,an7552-cpufreq", .data = &airoha_an7552 },
 	{ .compatible = "airoha,an7581-cpufreq", .data = &airoha_an7581 },
 	{ .compatible = "airoha,an7583-cpufreq", .data = &airoha_an7583 },
 	{ },

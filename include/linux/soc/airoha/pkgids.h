@@ -30,7 +30,7 @@ enum airoha_pkg {
 	EN7528_PKG	= 0x0b, /* Econet EN7528 */
 	EN7523_PKG	= 0x0c, /* Airoha EN7523 */
 	EN7581_PKG	= 0x0e, /* Airoha EN7581 */
-	AN7552_PKG	= 0x0f, /* Airoha AN7552 */
+	AN7552_PKG	= 0x0f, /* Airoha AN7552, AN7563 */
 	AN7583_PKG	= 0x10, /* Airoha AN7583 */
 
 	UNKNOWN_PKG,

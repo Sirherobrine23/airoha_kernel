@@ -10,6 +10,7 @@
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/soc/airoha/pllrg.h>
 #include <linux/thermal.h>
 
 /* SCU regs */
@@ -388,6 +389,8 @@ static void airoha_set_thermal_mux(struct airoha_thermal_priv *priv,
 	unsigned int tries, sel = 0;
 	u32 pllrg;
 
+	airoha_pllrg_lock();
+
 	/* Save PLLRG current value */
 	regmap_read(priv->chip_scu, priv->pllrg_protect, &pllrg);
 
@@ -413,11 +416,13 @@ static void airoha_set_thermal_mux(struct airoha_thermal_priv *priv,
 			break;
 	} while (sel != tdac_idx && --tries);
 
+	/* Restore PLLRG value before sleeping so CPUFreq is not blocked */
+	regmap_write(priv->chip_scu, priv->pllrg_protect, pllrg);
+
+	airoha_pllrg_unlock();
+
 	/* Sleep 10 ms for Thermal ADC to enable */
 	usleep_range(10 * USEC_PER_MSEC, 11 * USEC_PER_MSEC);
-
-	/* Restore PLLRG value on exit */
-	regmap_write(priv->chip_scu, priv->pllrg_protect, pllrg);
 }
 
 /*
@@ -619,12 +624,16 @@ static int en7581_thermal_setup_cpu_adc(struct device *dev,
 	int cpu;
 	int ret, restore_ret;
 
+	airoha_pllrg_lock();
+
 	ret = regmap_read(priv->chip_scu, EN7581_PLLRG_PROTECT, &pllrg);
-	if (ret)
+	if (ret) {
+		airoha_pllrg_unlock();
 		return ret;
+	}
 
 	ret = regmap_write(priv->chip_scu, EN7581_PLLRG_PROTECT,
-			   priv->pllrg_protect);
+			   priv->pllrg_protect_key);
 	if (ret)
 		goto restore_protect;
 
@@ -647,6 +656,7 @@ static int en7581_thermal_setup_cpu_adc(struct device *dev,
 
 restore_protect:
 	restore_ret = regmap_write(priv->chip_scu, EN7581_PLLRG_PROTECT, pllrg);
+	airoha_pllrg_unlock();
 	if (ret)
 		return ret;
 	if (restore_ret)
@@ -841,16 +851,18 @@ static int an7552_thermal_init_adc(struct airoha_thermal_priv *priv)
 		AN7552_MUX_TADC, AN7552_MUX_TADC_CPU,
 	};
 	unsigned int protect;
-	int i, ret, restore_ret;
+	int i, ret, restore_ret = 0;
+
+	airoha_pllrg_lock();
 
 	ret = regmap_read(priv->chip_scu, priv->pllrg_protect, &protect);
 	if (ret)
-		return ret;
+		goto unlock;
 
 	ret = regmap_write(priv->chip_scu, priv->pllrg_protect,
 			   priv->pllrg_protect_key);
 	if (ret)
-		return ret;
+		goto unlock;
 
 	for (i = 0; i < ARRAY_SIZE(regs); i++) {
 		ret = regmap_clear_bits(priv->chip_scu, regs[i],
@@ -872,6 +884,8 @@ static int an7552_thermal_init_adc(struct airoha_thermal_priv *priv)
 
 	restore_ret = regmap_write(priv->chip_scu, priv->pllrg_protect,
 				   protect);
+unlock:
+	airoha_pllrg_unlock();
 	return ret ?: restore_ret;
 }
 
@@ -879,16 +893,18 @@ static int an7552_thermal_select_sensor(struct airoha_thermal_priv *priv,
 					unsigned int sensor)
 {
 	unsigned int protect;
-	int ret, restore_ret;
+	int ret, restore_ret = 0;
+
+	airoha_pllrg_lock();
 
 	ret = regmap_read(priv->chip_scu, priv->pllrg_protect, &protect);
 	if (ret)
-		return ret;
+		goto unlock;
 
 	ret = regmap_write(priv->chip_scu, priv->pllrg_protect,
 			   priv->pllrg_protect_key);
 	if (ret)
-		return ret;
+		goto unlock;
 
 	ret = regmap_update_bits(priv->chip_scu, AN7552_MUX_TADC,
 				 AN7552_TADC_MUX,
@@ -896,6 +912,8 @@ static int an7552_thermal_select_sensor(struct airoha_thermal_priv *priv,
 					    an7552_thermal_mux[sensor]));
 	restore_ret = regmap_write(priv->chip_scu, priv->pllrg_protect,
 				   protect);
+unlock:
+	airoha_pllrg_unlock();
 	if (ret || restore_ret)
 		return ret ?: restore_ret;
 
@@ -1142,7 +1160,7 @@ static int en7523_thermal_probe(struct platform_device *pdev,
 	u32 pdid, pkg, efuse_val = 0, iddq = 0, pllrg = 0;
 	bool efuse_valid;
 	void __iomem *base;
-	int i, ret;
+	int i, ret, restore_ret;
 
 	base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(base))
@@ -1174,24 +1192,33 @@ static int en7523_thermal_probe(struct platform_device *pdev,
 	}
 
 	/* Unlock PLLRG_PROTECT, reset TADC and select temperature mode */
+	airoha_pllrg_lock();
+
 	ret = regmap_read(priv->chip_scu, priv->pllrg_protect, &pllrg);
 	if (ret)
-		return ret;
+		goto unlock;
 
 	ret = regmap_write(priv->chip_scu, priv->pllrg_protect,
 			   priv->pllrg_protect_key);
 	if (ret)
+		goto unlock;
+
+	ret = regmap_clear_bits(priv->chip_scu, EN7523_MUX_TADC,
+				EN7523_MUX_TADC_RESET_N);
+	if (!ret)
+		ret = regmap_set_bits(priv->chip_scu, EN7523_MUX_TADC,
+				      EN7523_MUX_TADC_RESET_N);
+	if (!ret)
+		ret = regmap_update_bits(priv->chip_scu, EN7523_MUX_TADC,
+					 EN7523_MUX_TADC_MODE_MASK,
+					 EN7523_MUX_TADC_MODE_TEMP);
+
+	restore_ret = regmap_write(priv->chip_scu, priv->pllrg_protect, pllrg);
+	ret = ret ?: restore_ret;
+unlock:
+	airoha_pllrg_unlock();
+	if (ret)
 		return ret;
-
-	regmap_clear_bits(priv->chip_scu, EN7523_MUX_TADC,
-			  EN7523_MUX_TADC_RESET_N);
-	regmap_set_bits(priv->chip_scu, EN7523_MUX_TADC,
-			EN7523_MUX_TADC_RESET_N);
-	regmap_update_bits(priv->chip_scu, EN7523_MUX_TADC,
-			   EN7523_MUX_TADC_MODE_MASK,
-			   EN7523_MUX_TADC_MODE_TEMP);
-
-	regmap_write(priv->chip_scu, priv->pllrg_protect, pllrg);
 
 	usleep_range(4 * USEC_PER_MSEC, 5 * USEC_PER_MSEC);
 
