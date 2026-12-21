@@ -196,8 +196,8 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 				PPE_FLOW_CFG_IP6_6RD_MASK);
 	}
 
-	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
-		struct airoha_gdm_port *port = eth->ports[i];
+	for (i = 0; i < eth->soc->max_gdm_ports; i++) {
+		struct airoha_gdm_port *port = eth->ports ? eth->ports[i] : NULL;
 		int j;
 
 		if (!port)

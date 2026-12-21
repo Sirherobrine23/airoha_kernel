@@ -84,7 +84,7 @@ static int airoha_set_macaddr(struct airoha_gdm_dev *dev, const u8 *addr)
 	lmin = (addr[3] << 16) | (addr[4] << 8) | addr[5];
 	lmax = lmin;
 
-	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
+	for (i = 0; i < eth->soc->max_gdm_ports; i++) {
 		struct airoha_gdm_port *port = eth->ports[i];
 		int j;
 
@@ -180,7 +180,7 @@ static void airoha_fe_maccr_init(struct airoha_eth *eth)
 {
 	int p;
 
-	for (p = 1; p <= ARRAY_SIZE(eth->ports); p++) {
+	for (p = 1; p <= eth->soc->max_gdm_ports; p++) {
 		airoha_fe_set(eth, REG_GDM_FWD_CFG(p),
 			      GDM_TCP_CKSUM_MASK | GDM_UDP_CKSUM_MASK |
 			      GDM_IP4_CKSUM_MASK | GDM_DROP_CRC_ERR_MASK);
@@ -546,7 +546,7 @@ static void airoha_dev_lro_enable(struct airoha_gdm_dev *dev)
 	if (airoha_fe_lro_is_enabled(eth, qdma_id))
 		return;
 
-	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+	for (i = 0; i < eth->soc->rx_ring; i++) {
 		struct airoha_queue *q = &qdma->q_rx[i];
 		u32 size;
 
@@ -1013,7 +1013,7 @@ static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
 		int intr_reg = qid < RX_DONE_HIGH_OFFSET ? QDMA_INT_REG_IDX1
 							 : QDMA_INT_REG_IDX2;
 
-		for (i = 0; i < ARRAY_SIZE(qdma->irq_banks); i++) {
+		for (i = 0; i < qdma->eth->soc->irq_banks; i++) {
 			if (!(BIT(qid) & RX_IRQ_BANK_PIN_MASK(i)))
 				continue;
 
@@ -1133,7 +1133,7 @@ static int airoha_qdma_init_rx(struct airoha_qdma *qdma)
 {
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+	for (i = 0; i < qdma->eth->soc->rx_ring; i++) {
 		int err;
 
 		if (!(RX_DONE_INT_MASK & BIT(i))) {
@@ -1156,7 +1156,7 @@ static void airoha_qdma_wake_netdev_txqs(struct airoha_queue *q)
 	struct airoha_eth *eth = qdma->eth;
 	int i, qid = q - &qdma->q_tx[0];
 
-	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
+	for (i = 0; i < eth->soc->max_gdm_ports; i++) {
 		struct airoha_gdm_port *port = eth->ports[i];
 		int d;
 
@@ -1396,16 +1396,16 @@ static int airoha_qdma_init_tx(struct airoha_qdma *qdma)
 {
 	int i, err;
 
-	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++) {
+	for (i = 0; i < qdma->eth->soc->tx_irq; i++) {
 		err = airoha_qdma_tx_irq_init(&qdma->q_tx_irq[i], qdma,
 					      IRQ_QUEUE_LEN(i));
 		if (err)
 			return err;
 	}
 
-	for (i = 0; i < ARRAY_SIZE(qdma->q_tx); i++) {
+	for (i = 0; i < qdma->eth->soc->tx_ring; i++) {
 		err = airoha_qdma_init_tx_queue(&qdma->q_tx[i], qdma,
-						TX_DSCP_NUM);
+						airoha_tx_dscp_num(i));
 		if (err)
 			return err;
 	}
@@ -1426,7 +1426,7 @@ static void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
 			      qdma, REG_QDMA_GLOBAL_CFG))
 		dev_warn(qdma->eth->dev, "QDMA TX DMA busy timeout\n");
 
-	for (i = 0; i < ARRAY_SIZE(qdma->q_tx); i++) {
+	for (i = 0; qdma->q_tx && i < qdma->eth->soc->tx_ring; i++) {
 		struct airoha_queue *q = &qdma->q_tx[i];
 		u16 index = 0;
 		int j;
@@ -1628,7 +1628,7 @@ static int airoha_qdma_hw_init(struct airoha_qdma *qdma)
 {
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(qdma->irq_banks); i++) {
+	for (i = 0; i < qdma->eth->soc->irq_banks; i++) {
 		/* clear pending irqs */
 		airoha_qdma_wr(qdma, REG_INT_STATUS(i), 0xffffffff);
 		/* setup rx irqs */
@@ -1648,7 +1648,7 @@ static int airoha_qdma_hw_init(struct airoha_qdma *qdma)
 			       TX_COHERENT_HIGH_INT_MASK);
 
 	/* setup irq binding */
-	for (i = 0; i < ARRAY_SIZE(qdma->q_tx); i++) {
+	for (i = 0; i < qdma->eth->soc->tx_ring; i++) {
 		if (!qdma->q_tx[i].ndesc)
 			continue;
 
@@ -1717,7 +1717,7 @@ static irqreturn_t airoha_irq_handler(int irq, void *dev_instance)
 		rx_intr_mask |= (rx_intr2 << 16);
 	}
 
-	for (i = 0; rx_intr_mask && i < ARRAY_SIZE(qdma->q_rx); i++) {
+	for (i = 0; rx_intr_mask && i < qdma->eth->soc->rx_ring; i++) {
 		if (!qdma->q_rx[i].ndesc)
 			continue;
 
@@ -1726,7 +1726,7 @@ static irqreturn_t airoha_irq_handler(int irq, void *dev_instance)
 	}
 
 	if (intr[0] & INT_TX_MASK) {
-		for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++) {
+		for (i = 0; i < qdma->eth->soc->tx_irq; i++) {
 			if (!(intr[0] & TX_DONE_INT_MASK(i)))
 				continue;
 
@@ -1745,7 +1745,12 @@ static int airoha_qdma_init_irq_banks(struct platform_device *pdev,
 	struct airoha_eth *eth = qdma->eth;
 	int i, id = qdma - &eth->qdma[0];
 
-	for (i = 0; i < ARRAY_SIZE(qdma->irq_banks); i++) {
+	qdma->irq_banks = devm_kcalloc(eth->dev, eth->soc->irq_banks,
+				       sizeof(*qdma->irq_banks), GFP_KERNEL);
+	if (!qdma->irq_banks)
+		return -ENOMEM;
+
+	for (i = 0; i < eth->soc->irq_banks; i++) {
 		struct airoha_irq_bank *irq_bank = &qdma->irq_banks[i];
 		int err, irq_index = 4 * id + i;
 		const char *name;
@@ -1789,6 +1794,16 @@ static int airoha_qdma_init(struct platform_device *pdev,
 		return dev_err_probe(eth->dev, PTR_ERR(qdma->regs),
 				     "failed to iomap qdma%d regs\n", id);
 
+	qdma->q_tx = devm_kcalloc(eth->dev, eth->soc->tx_ring,
+				  sizeof(*qdma->q_tx), GFP_KERNEL);
+	if (!qdma->q_tx)
+		return -ENOMEM;
+
+	qdma->q_rx = devm_kcalloc(eth->dev, eth->soc->rx_ring,
+				  sizeof(*qdma->q_rx), GFP_KERNEL);
+	if (!qdma->q_rx)
+		return -ENOMEM;
+
 	err = airoha_qdma_init_irq_banks(pdev, qdma);
 	if (err)
 		return err;
@@ -1825,7 +1840,7 @@ static void airoha_qdma_cleanup(struct airoha_eth *eth,
 			dev_warn(eth->dev, "QDMA RX DMA busy timeout\n");
 	}
 
-	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+	for (i = 0; qdma->q_rx && i < eth->soc->rx_ring; i++) {
 		if (!qdma->q_rx[i].ndesc)
 			continue;
 
@@ -1837,13 +1852,12 @@ static void airoha_qdma_cleanup(struct airoha_eth *eth,
 		}
 	}
 
-	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++) {
+	for (i = 0; i < eth->soc->tx_irq; i++) {
 		if (!qdma->q_tx_irq[i].size)
 			continue;
 
 		netif_napi_del(&qdma->q_tx_irq[i].napi);
 	}
-
 }
 
 static int airoha_hw_init(struct platform_device *pdev,
@@ -1903,10 +1917,10 @@ static void airoha_qdma_start_napi(struct airoha_qdma *qdma)
 {
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++)
+	for (i = 0; i < qdma->eth->soc->tx_irq; i++)
 		napi_enable(&qdma->q_tx_irq[i].napi);
 
-	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+	for (i = 0; i < qdma->eth->soc->rx_ring; i++) {
 		if (!qdma->q_rx[i].ndesc)
 			continue;
 
@@ -1918,10 +1932,10 @@ static void airoha_qdma_stop_napi(struct airoha_qdma *qdma)
 {
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++)
+	for (i = 0; i < qdma->eth->soc->tx_irq; i++)
 		napi_disable(&qdma->q_tx_irq[i].napi);
 
-	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+	for (i = 0; i < qdma->eth->soc->rx_ring; i++) {
 		if (!qdma->q_rx[i].ndesc)
 			continue;
 
@@ -2138,7 +2152,7 @@ static void airoha_update_netdev_features(struct airoha_gdm_dev *dev)
 	struct airoha_eth *eth = dev->eth;
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
+	for (i = 0; i < eth->soc->max_gdm_ports; i++) {
 		struct airoha_gdm_port *port = eth->ports[i];
 		int j;
 
@@ -2372,7 +2386,7 @@ airoha_get_wan_gdm_dev(struct airoha_eth *eth)
 {
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
+	for (i = 0; i < eth->soc->max_gdm_ports; i++) {
 		struct airoha_gdm_port *port = eth->ports[i];
 		int j;
 
@@ -2519,6 +2533,7 @@ static u16 airoha_dev_select_queue(struct net_device *netdev,
 	channel = channel % AIROHA_NUM_QOS_CHANNELS;
 	queue = skb->priority % AIROHA_NUM_QOS_QUEUES;
 	queue = channel * AIROHA_NUM_QOS_QUEUES + queue;
+	queue %= dev->eth->soc->tx_ring;
 
 	return queue < netdev->num_tx_queues ? queue : 0;
 }
@@ -3258,9 +3273,9 @@ static int airoha_tc_htb_modify_queue(struct net_device *dev,
 static int airoha_tc_htb_alloc_leaf_queue(struct net_device *netdev,
 					  struct tc_htb_qopt_offload *opt)
 {
-	u32 channel = TC_H_MIN(opt->classid) % AIROHA_NUM_QOS_CHANNELS;
-	int err, num_tx_queues = AIROHA_NUM_TX_RING + channel + 1;
 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+	u32 channel = TC_H_MIN(opt->classid) % AIROHA_NUM_QOS_CHANNELS;
+	int err, num_tx_queues = dev->eth->soc->tx_ring + channel + 1;
 	struct airoha_qdma *qdma;
 
 	/* Here we need to check the requested QDMA channel is not already
@@ -3289,7 +3304,7 @@ static int airoha_tc_htb_alloc_leaf_queue(struct net_device *netdev,
 	}
 
 	set_bit(channel, dev->qos_sq_bmap);
-	opt->qid = AIROHA_NUM_TX_RING + channel;
+	opt->qid = dev->eth->soc->tx_ring + channel;
 
 	return 0;
 error:
@@ -3305,7 +3320,7 @@ static int airoha_qdma_set_rx_meter(struct airoha_gdm_dev *dev,
 	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+	for (i = 0; i < qdma->eth->soc->rx_ring; i++) {
 		int err;
 
 		if (!qdma->q_rx[i].ndesc)
@@ -3476,7 +3491,7 @@ static int airoha_dev_setup_tc_block(struct net_device *dev,
 static void airoha_tc_remove_htb_queue(struct net_device *netdev, int queue)
 {
 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
-	int num_tx_queues = AIROHA_NUM_TX_RING;
+	int num_tx_queues = dev->eth->soc->tx_ring;
 	struct airoha_qdma *qdma;
 
 	airoha_qdma_set_tx_rate_limit(netdev, queue, 0, 0);
@@ -3624,7 +3639,7 @@ static int airoha_tc_get_htb_get_leaf_queue(struct net_device *netdev,
 		return -EINVAL;
 	}
 
-	opt->qid = AIROHA_NUM_TX_RING + channel;
+	opt->qid = dev->eth->soc->tx_ring + channel;
 
 	return 0;
 }
@@ -3737,7 +3752,7 @@ bool airoha_is_valid_gdm_dev(struct airoha_eth *eth,
 {
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
+	for (i = 0; i < eth->soc->max_gdm_ports; i++) {
 		struct airoha_gdm_port *port = eth->ports[i];
 		int j;
 
@@ -3763,8 +3778,8 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 	u8 index;
 
 	netdev = devm_alloc_etherdev_mqs(eth->dev, sizeof(*dev),
-					 AIROHA_NUM_NETDEV_TX_RINGS,
-					 AIROHA_NUM_RX_RING);
+					 eth->soc->tx_ring + AIROHA_NUM_QOS_CHANNELS,
+					 eth->soc->rx_ring);
 	if (!netdev) {
 		dev_err(eth->dev, "alloc_etherdev failed\n");
 		return -ENOMEM;
@@ -3780,7 +3795,7 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 	SET_NETDEV_DEV(netdev, eth->dev);
 
 	/* reserve hw queues for HTB offloading */
-	err = netif_set_real_num_tx_queues(netdev, AIROHA_NUM_TX_RING);
+	err = netif_set_real_num_tx_queues(netdev, eth->soc->tx_ring);
 	if (err)
 		return err;
 
@@ -3847,7 +3862,7 @@ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
 	id = be32_to_cpup(id_ptr);
 	p = id - 1;
 
-	if (!id || id > ARRAY_SIZE(eth->ports)) {
+	if (!id || id > eth->soc->max_gdm_ports) {
 		dev_err(eth->dev, "invalid gdm port id: %d\n", id);
 		return -EINVAL;
 	}
@@ -3952,7 +3967,7 @@ static int airoha_register_gdm_devices(struct airoha_eth *eth)
 {
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
+	for (i = 0; i < eth->soc->max_gdm_ports; i++) {
 		struct airoha_gdm_port *port = eth->ports[i];
 		int j;
 
@@ -4033,6 +4048,11 @@ static int airoha_probe(struct platform_device *pdev)
 		dev_err(eth->dev, "failed to get bulk xsi reset lines\n");
 		return err;
 	}
+
+	eth->ports = devm_kcalloc(eth->dev, eth->soc->max_gdm_ports,
+				  sizeof(*eth->ports), GFP_KERNEL);
+	if (!eth->ports)
+		return -ENOMEM;
 
 	eth->napi_dev = alloc_netdev_dummy(0);
 	if (!eth->napi_dev)
@@ -4320,6 +4340,11 @@ static const struct airoha_eth_soc_data en7581_soc_data = {
 	.xsi_rsts_names = en7581_xsi_rsts_names,
 	.num_xsi_rsts = ARRAY_SIZE(en7581_xsi_rsts_names),
 	.num_ppe = 2,
+	.rx_ring = 32,
+	.tx_ring = 32,
+	.tx_irq = 2,
+	.irq_banks = 4,
+	.max_gdm_ports = 4,
 	.ops = {
 		.get_sport = airoha_en7581_get_sport,
 		.get_vip_port = airoha_en7581_get_vip_port,
@@ -4332,6 +4357,11 @@ static const struct airoha_eth_soc_data an7583_soc_data = {
 	.xsi_rsts_names = an7583_xsi_rsts_names,
 	.num_xsi_rsts = ARRAY_SIZE(an7583_xsi_rsts_names),
 	.num_ppe = 1,
+	.rx_ring = 32,
+	.tx_ring = 32,
+	.tx_irq = 2,
+	.irq_banks = 4,
+	.max_gdm_ports = 4,
 	.ops = {
 		.get_sport = airoha_an7583_get_sport,
 		.get_vip_port = airoha_an7583_get_vip_port,
