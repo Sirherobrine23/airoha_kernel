@@ -3711,190 +3711,286 @@ static u32 airoha_qdma_tx_csum_flags(struct airoha_eth *eth,
 	return flags;
 }
 
-static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
-				   struct net_device *netdev)
+static int airoha_qdma_map_tx_entry(struct airoha_eth *eth,
+				    struct airoha_queue_entry *e,
+				    struct sk_buff *skb, int i)
 {
-	struct airoha_gdm_dev *dev = netdev_priv(netdev);
-	bool en7580_xsi = airoha_is_en7580_xsi(dev);
-	struct airoha_qdma_skb_meta skb_meta;
-	u32 nr_frags, msg0, msg1, len;
-	struct airoha_queue_entry *e;
-	struct airoha_qdma *qdma;
-	struct netdev_queue *txq;
-	struct airoha_queue *q;
-	LIST_HEAD(tx_list);
 	dma_addr_t addr;
-	int i = 0, qid;
-	u16 index;
-	u8 fport;
+	unsigned int len;
 
-	rcu_read_lock();
-	qdma = rcu_dereference(dev->qdma);
-	if (airoha_gdm2_needs_linear_tx(dev)) {
-		if (unlikely(skb_is_gso(skb)) || skb_linearize(skb))
-			goto error;
-	}
+	if (i) {
+		skb_frag_t *frag = &skb_shinfo(skb)->frags[i - 1];
 
-	qid = airoha_qdma_get_txq(qdma, skb_get_queue_mapping(skb));
-	airoha_qdma_skb_get_mtk_meta(skb, netdev, AIROHA_MTK_TAG_TO_DESC,
-				     &skb_meta);
-
-	if (airoha_is_7523(qdma->eth) || airoha_is_7552(qdma->eth) ||
-	    airoha_is_7580(qdma->eth)) {
-		u16 tag = skb_meta.mtk_tag;
-		u8 chn = skb_meta.channel;
-
-		/* A direct EN7580 PHY has no MTK tag or switch channel. */
-		if (airoha_is_7580(qdma->eth) && !skb_meta.has_mtk_tag) {
-			tag = 0;
-			chn = en7580_xsi ? 12 : 0;
-		} else {
-			tag |= 0x8000;
-		}
-		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK, chn) |
-		       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag);
+		len = skb_frag_size(frag);
+		addr = skb_frag_dma_map(eth->dev, frag, 0, len, DMA_TO_DEVICE);
 	} else {
-		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
-				  qid / AIROHA_NUM_QOS_QUEUES) |
-		       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
-				  qid % AIROHA_NUM_QOS_QUEUES) |
-		       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK,
-				  skb_meta.mtk_tag);
+		len = skb_headlen(skb);
+		addr = dma_map_single(eth->dev, skb->data, len, DMA_TO_DEVICE);
 	}
-	msg0 |= airoha_qdma_tx_csum_flags(qdma->eth, skb);
+	if (dma_mapping_error(eth->dev, addr))
+		return -ENOMEM;
 
-	/* TSO: fill MSS info in tcp checksum field */
-	if (skb_is_gso(skb)) {
-		if (skb_cow_head(skb, 0))
-			goto error;
+	e->dma_addr = addr;
+	e->dma_len = len;
+	e->dma_type = i ? AIROHA_DMA_MAP_PAGE : AIROHA_DMA_MAP_SINGLE;
 
-		if (skb_shinfo(skb)->gso_type & (SKB_GSO_TCPV4 |
-						 SKB_GSO_TCPV6)) {
-			__be16 csum = cpu_to_be16(skb_shinfo(skb)->gso_size);
+	return 0;
+}
 
-			tcp_hdr(skb)->check = (__force __sum16)csum;
-			msg0 |= QDMA_ETH_TXMSG_TCO_MASK |
-				QDMA_ETH_TXMSG_TSO_MASK;
-			if (skb_shinfo(skb)->gso_type & SKB_GSO_TCPV4)
-				msg0 |= airoha_qdma_tx_ico_mask(qdma->eth);
-		}
-	}
+static int airoha_qdma_tx_enqueue(struct airoha_qdma *qdma, struct sk_buff *skb,
+				  u32 msg0, u32 msg1, int qid)
+{
+	struct airoha_eth *eth = qdma->eth;
+	bool shared_irq = airoha_shared_irq(eth);
+	struct airoha_queue *q = &qdma->q_tx[qid];
+	unsigned int nr_frags = 1 + skb_shinfo(skb)->nr_frags, i;
+	struct airoha_queue_entry *e, *next;
+	struct netdev_queue *txq;
+	LIST_HEAD(tx_list);
+	u16 index = 0;
 
-	fport = airoha_get_fe_port(dev);
-	if (airoha_is_7580(qdma->eth)) {
-		msg1 = FIELD_PREP(EN7580_QDMA_ETH_TXMSG_NBOQ_MASK,
-				  en7580_xsi ? 4 : dev->nbq) |
-		       FIELD_PREP(EN7580_QDMA_ETH_TXMSG_FPORT_MASK, fport) |
-		       FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f);
-		/* Disable EN7580 accounting groups (acnt_g0/g1 = 0x1f). */
-		if (en7580_xsi)
-			msg1 |= EN7580_QDMA_ETH_TXMSG_ACNT_MASK;
-	} else {
-		msg1 = FIELD_PREP(QDMA_ETH_TXMSG_NBOQ_MASK, dev->nbq) |
-		       FIELD_PREP(QDMA_ETH_TXMSG_FPORT_MASK, fport) |
-		       FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f);
-		if (airoha_is_7552(qdma->eth))
-			msg1 |= QDMA_ETH_TXMSG_ACNT_G1_MASK |
-				QDMA_ETH_TXMSG_ACNT_G0_MASK;
-	}
-
-	q = &qdma->q_tx[qid];
 	if (WARN_ON_ONCE(!q->ndesc))
-		goto error;
+		return -ENODEV;
+	if (!skb_headlen(skb) || skb_has_frag_list(skb))
+		return -EINVAL;
+	if (shared_irq && nr_frags > 1)
+		return -EOPNOTSUPP;
 
-	spin_lock_bh(&q->lock);
+	guard(spinlock_bh)(&q->lock);
 
 	if (q->flushing)
-		goto error_unlock;
+		return -ENETDOWN;
 
-	txq = skb_get_tx_queue(netdev, skb);
-	nr_frags = 1 + skb_shinfo(skb)->nr_frags;
-
+	txq = skb_get_tx_queue(skb->dev, skb);
 	if (q->queued + nr_frags >= q->ndesc) {
 		/* not enough space in the queue */
 		netif_tx_stop_queue(txq);
 		q->txq_stopped = true;
-		spin_unlock_bh(&q->lock);
-		rcu_read_unlock();
-
-		return NETDEV_TX_BUSY;
+		if (shared_irq)
+			q->stopped_dev = skb->dev;
+		return -EBUSY;
 	}
 
-	e = list_first_entry(&q->tx_list, struct airoha_queue_entry,
-			     list);
-	len = skb_headlen(skb);
-	addr = dma_map_single(netdev->dev.parent, skb->data, len,
-			      DMA_TO_DEVICE);
-	if (unlikely(dma_mapping_error(netdev->dev.parent, addr)))
-		goto error_unlock;
-
-	e->dma_type = AIROHA_DMA_MAP_SINGLE;
-	index = e - q->entry;
-
-	while (true) {
-		struct airoha_qdma_desc *desc = &q->desc[index];
-		skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
-		u32 val;
-
-		list_move_tail(&e->list, &tx_list);
-		e->skb = i == nr_frags - 1 ? skb : NULL;
-		e->dma_addr = addr;
-		e->dma_len = len;
+	/* Leave the sentinel at the head of the free list. On mapping failure,
+	 * splice the mapped entries back before it without publishing TX_CPUI.
+	 */
+	for (i = 0; i < nr_frags; i++) {
+		struct airoha_qdma_desc *desc;
+		u32 ctrl;
 
 		e = list_first_entry(&q->tx_list, struct airoha_queue_entry,
 				     list);
-		index = e - q->entry;
+		desc = &q->desc[e - q->entry];
+		if (airoha_qdma_map_tx_entry(eth, e, skb, i))
+			goto unmap;
 
-		val = FIELD_PREP(QDMA_DESC_LEN_MASK, len);
-		if (i < nr_frags - 1)
-			val |= FIELD_PREP(QDMA_DESC_MORE_MASK, 1);
-		WRITE_ONCE(desc->ctrl, cpu_to_le32(val));
-		WRITE_ONCE(desc->addr, cpu_to_le32(addr));
-		val = FIELD_PREP(QDMA_DESC_NEXT_ID_MASK, index);
-		WRITE_ONCE(desc->data, cpu_to_le32(val));
-		WRITE_ONCE(desc->msg0, cpu_to_le32(msg0));
-		WRITE_ONCE(desc->msg1, cpu_to_le32(msg1));
-		if (!airoha_is_7523(qdma->eth) && !airoha_is_7580(qdma->eth))
-			WRITE_ONCE(desc->msg2, cpu_to_le32(0xffff));
+		list_move_tail(&e->list, &tx_list);
+		next = list_first_entry(&q->tx_list, struct airoha_queue_entry,
+					list);
+		index = next - q->entry;
 
-		if (++i == nr_frags)
-			break;
-
-		len = skb_frag_size(frag);
-		addr = skb_frag_dma_map(netdev->dev.parent, frag, 0, len,
-					DMA_TO_DEVICE);
-		if (unlikely(dma_mapping_error(netdev->dev.parent, addr)))
-			goto error_unmap;
-
-		e->dma_type = AIROHA_DMA_MAP_PAGE;
+		ctrl = FIELD_PREP(QDMA_DESC_LEN_MASK, e->dma_len);
+		if (i + 1 < nr_frags)
+			ctrl |= QDMA_DESC_MORE_MASK;
+		airoha_desc_write(eth, &desc->ctrl, ctrl);
+		airoha_desc_write(eth, &desc->addr, lower_32_bits(e->dma_addr));
+		airoha_desc_write(eth, &desc->data,
+				  FIELD_PREP(QDMA_DESC_NEXT_ID_MASK, index));
+		airoha_desc_write(eth, &desc->msg0, msg0);
+		airoha_desc_write(eth, &desc->msg1, msg1);
+		if (!shared_irq && !airoha_is_7523(eth) && !airoha_is_7580(eth))
+			airoha_desc_write(eth, &desc->msg2, 0xffff);
+		e->skb = i + 1 == nr_frags ? skb : NULL;
 	}
-	q->queued += i;
+	while (!list_empty(&tx_list))
+		list_del_init(tx_list.next);
+	q->queued += nr_frags;
 
 	skb_tx_timestamp(skb);
 	netdev_tx_sent_queue(txq, skb->len);
 	if (q->ndesc - q->queued < q->free_thr) {
 		netif_tx_stop_queue(txq);
 		q->txq_stopped = true;
+		if (shared_irq)
+			q->stopped_dev = skb->dev;
 	}
 
 	/* Publish every descriptor before handing ownership to hardware. */
 	dma_wmb();
-	if (netif_xmit_stopped(txq) || !netdev_xmit_more())
+	if (shared_irq) {
+		airoha_qdma_wr(qdma, REG_ECONET_TX_CPU_IDX(qid), index);
+	} else if (netif_xmit_stopped(txq) || !netdev_xmit_more()) {
 		airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(qid),
 				TX_RING_CPU_IDX_MASK,
 				FIELD_PREP(TX_RING_CPU_IDX_MASK, index));
+	}
 
-	spin_unlock_bh(&q->lock);
+	return 0;
+
+unmap:
+	list_for_each_entry(e, &tx_list, list) {
+		airoha_unmap_xmit_buf(eth, e);
+		e->skb = NULL;
+		if (!shared_irq) {
+			struct airoha_qdma_desc *desc = &q->desc[e - q->entry];
+
+			WRITE_ONCE(desc->ctrl, 0);
+			WRITE_ONCE(desc->addr, 0);
+			WRITE_ONCE(desc->data, 0);
+			WRITE_ONCE(desc->msg0, 0);
+			WRITE_ONCE(desc->msg1, 0);
+			WRITE_ONCE(desc->msg2, 0);
+		}
+	}
+	list_splice(&tx_list, &q->tx_list);
+
+	return -ENOMEM;
+}
+
+static int airoha_qdma_tx_prepare_legacy(struct airoha_gdm_dev *dev,
+					 struct sk_buff *skb,
+					 struct net_device *netdev,
+					 u32 *msg0_out, u32 *msg1_out)
+{
+	int qid = skb_get_queue_mapping(skb);
+	u32 msg0, msg1;
+	u8 channel;
+
+	channel = qid / ECONET_NUM_QUEUES;
+	msg0 = FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK, qid % ECONET_NUM_QUEUES);
+	msg1 = FIELD_PREP(ECONET_QDMA_ETH_TXMSG_FPORT_MASK, dev->fport);
+
+	if (skb_linearize(skb))
+		return -ENOMEM;
+
+	/* Keep the MediaTek DSA special tag in-band and derive the EN751627 TX
+	 * channel from the destination-port mask.
+	 */
+	if (airoha_is_751627(dev->eth)) {
+		struct airoha_qdma_skb_meta skb_meta;
+
+		airoha_qdma_skb_get_mtk_meta(skb, netdev, AIROHA_MTK_TAG_IN_SKB,
+					     &skb_meta);
+		if (skb_meta.has_mtk_tag &&
+		    skb_meta.channel != AIROHA_MTK_INVALID_CHANNEL)
+			channel = skb_meta.channel;
+	}
+
+	msg0 |= FIELD_PREP(ECONET_QDMA_ETH_TXMSG_CHAN_MASK, channel);
+
+	if (skb->ip_summed == CHECKSUM_PARTIAL)
+		msg1 |= ECONET_QDMA_ETH_TXMSG_ICO_MASK |
+			ECONET_QDMA_ETH_TXMSG_UCO_MASK |
+			ECONET_QDMA_ETH_TXMSG_TCO_MASK;
+
+	*msg0_out = msg0;
+	*msg1_out = msg1;
+	return 0;
+}
+
+static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
+				   struct net_device *netdev)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+	bool shared_irq = airoha_shared_irq(dev->eth);
+	bool en7580_xsi = airoha_is_en7580_xsi(dev);
+	struct airoha_qdma_skb_meta skb_meta;
+	struct airoha_qdma *qdma;
+	u32 msg0, msg1;
+	int qid, ret;
+	u8 fport;
+
+	rcu_read_lock();
+	qdma = rcu_dereference(dev->qdma);
+
+	if (shared_irq) {
+		if (airoha_qdma_tx_prepare_legacy(dev, skb, netdev,
+						  &msg0, &msg1))
+			goto error;
+		qid = 0;
+	} else {
+		if (airoha_gdm2_needs_linear_tx(dev)) {
+			if (unlikely(skb_is_gso(skb)) || skb_linearize(skb))
+				goto error;
+		}
+
+		qid = airoha_qdma_get_txq(qdma, skb_get_queue_mapping(skb));
+		airoha_qdma_skb_get_mtk_meta(skb, netdev,
+					     AIROHA_MTK_TAG_TO_DESC,
+					     &skb_meta);
+
+		if (airoha_is_7523(qdma->eth) || airoha_is_7552(qdma->eth) ||
+		    airoha_is_7580(qdma->eth)) {
+			u16 tag = skb_meta.mtk_tag;
+			u8 chn = skb_meta.channel;
+
+			/* A direct EN7580 PHY has no MTK tag or switch channel. */
+			if (airoha_is_7580(qdma->eth) && !skb_meta.has_mtk_tag) {
+				tag = 0;
+				chn = en7580_xsi ? 12 : 0;
+			} else {
+				tag |= 0x8000;
+			}
+			msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK, chn) |
+			       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag);
+		} else {
+			msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
+					  qid / AIROHA_NUM_QOS_QUEUES) |
+			       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
+					  qid % AIROHA_NUM_QOS_QUEUES) |
+			       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK,
+					  skb_meta.mtk_tag);
+		}
+		msg0 |= airoha_qdma_tx_csum_flags(qdma->eth, skb);
+
+		/* TSO: fill MSS info in tcp checksum field */
+		if (skb_is_gso(skb)) {
+			if (skb_cow_head(skb, 0))
+				goto error;
+
+			if (skb_shinfo(skb)->gso_type & (SKB_GSO_TCPV4 |
+							 SKB_GSO_TCPV6)) {
+				__be16 csum = cpu_to_be16(skb_shinfo(skb)->gso_size);
+
+				tcp_hdr(skb)->check = (__force __sum16)csum;
+				msg0 |= QDMA_ETH_TXMSG_TCO_MASK |
+					QDMA_ETH_TXMSG_TSO_MASK;
+				if (skb_shinfo(skb)->gso_type & SKB_GSO_TCPV4)
+					msg0 |= airoha_qdma_tx_ico_mask(qdma->eth);
+			}
+		}
+
+		fport = airoha_get_fe_port(dev);
+		if (airoha_is_7580(qdma->eth)) {
+			msg1 = FIELD_PREP(EN7580_QDMA_ETH_TXMSG_NBOQ_MASK,
+					  en7580_xsi ? 4 : dev->nbq) |
+			       FIELD_PREP(EN7580_QDMA_ETH_TXMSG_FPORT_MASK,
+					  fport) |
+			       FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f);
+			/* Disable EN7580 accounting groups (acnt_g0/g1 = 0x1f). */
+			if (en7580_xsi)
+				msg1 |= EN7580_QDMA_ETH_TXMSG_ACNT_MASK;
+		} else {
+			msg1 = FIELD_PREP(QDMA_ETH_TXMSG_NBOQ_MASK, dev->nbq) |
+			       FIELD_PREP(QDMA_ETH_TXMSG_FPORT_MASK, fport) |
+			       FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f);
+			if (airoha_is_7552(qdma->eth))
+				msg1 |= QDMA_ETH_TXMSG_ACNT_G1_MASK |
+					QDMA_ETH_TXMSG_ACNT_G0_MASK;
+		}
+	}
+
+	ret = airoha_qdma_tx_enqueue(qdma, skb, msg0, msg1, qid);
+	if (ret == -EBUSY) {
+		rcu_read_unlock();
+		return NETDEV_TX_BUSY;
+	}
+	if (ret < 0)
+		goto error;
+
 	rcu_read_unlock();
-
 	return NETDEV_TX_OK;
 
-error_unmap:
-	list_for_each_entry(e, &tx_list, list)
-		airoha_unmap_xmit_buf(dev->eth, e);
-	list_splice(&tx_list, &q->tx_list);
-error_unlock:
-	spin_unlock_bh(&q->lock);
 error:
 	dev_kfree_skb_any(skb);
 	netdev->stats.tx_dropped++;
