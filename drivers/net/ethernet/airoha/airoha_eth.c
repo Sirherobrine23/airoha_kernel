@@ -1615,28 +1615,223 @@ free_frag:
 	return done;
 }
 
+static bool econet_rx_2b_offset(const struct airoha_qdma *qdma)
+{
+	return airoha_shared_irq(qdma->eth);
+}
+
+static int econet_rx_headroom(struct airoha_qdma *qdma)
+{
+	return econet_rx_2b_offset(qdma) ? NET_SKB_PAD : 0;
+}
+
+static void econet_fill_rx_queue(struct airoha_queue *q, u32 end_i)
+{
+	int rx_offset = econet_rx_2b_offset(q->qdma) ? NET_IP_ALIGN : 0;
+	int headroom = econet_rx_headroom(q->qdma);
+	u16 pkt_len = SKB_WITH_OVERHEAD(q->buf_size) - headroom - rx_offset;
+	u32 cpu_i = q->legacy.cpu_i + 1;
+	u32 ndesc = q->ndesc;
+	u32 filled = 0;
+
+	if (cpu_i == ndesc)
+		cpu_i = 0;
+
+	while (cpu_i != end_i) {
+		struct airoha_queue_entry *e = &q->entry[cpu_i];
+		struct airoha_qdma_desc *pdesc = &q->desc[cpu_i];
+		struct page *page;
+		int offset;
+
+		page = page_pool_dev_alloc_frag(q->page_pool, &offset,
+						q->buf_size);
+		if (!page)
+			break;
+
+		WARN_ON_ONCE(e->dma_addr);
+		e->buf = page_address(page) + offset;
+		e->dma_addr = page_pool_get_dma_addr(page) + offset + headroom;
+		e->dma_len = pkt_len;
+
+		airoha_desc_write(q->qdma->eth, &pdesc->ctrl,
+				  FIELD_PREP(QDMA_DESC_LEN_MASK, pkt_len));
+		airoha_desc_write(q->qdma->eth, &pdesc->addr,
+				  lower_32_bits(e->dma_addr));
+		airoha_desc_write(q->qdma->eth, &pdesc->msg0, 0);
+
+		filled++;
+		if (++cpu_i == ndesc)
+			cpu_i = 0;
+	}
+
+	if (!filled)
+		return;
+
+	cpu_i = cpu_i ? cpu_i - 1 : ndesc - 1;
+	q->legacy.cpu_i = cpu_i;
+	/* Publish refilled descriptors before handing ownership to DMA. */
+	dma_wmb();
+	airoha_qdma_wr(q->qdma, REG_ECONET_RX_CPU_IDX(q - q->qdma->q_rx),
+		       cpu_i);
+}
+
+static void econet_qdma_rx_process_one(struct airoha_queue *q, u32 cpu_i,
+				       enum dma_data_direction dir,
+				       int headroom, int rx_offset)
+{
+	struct airoha_queue_entry *e = &q->entry[cpu_i];
+	struct airoha_qdma_desc *rdesc = &q->desc[cpu_i];
+	struct airoha_qdma *qdma = q->qdma;
+	struct airoha_eth *eth = qdma->eth;
+	struct airoha_gdm_dev *port;
+	struct net_device *netdev;
+	struct sk_buff *skb;
+	struct page *page;
+	dma_addr_t dma_addr;
+	u32 ctrl, msg1, hash;
+	u8 sport;
+	int len;
+
+	ctrl = airoha_desc_read(eth, &rdesc->ctrl);
+	msg1 = airoha_desc_read(eth, &rdesc->msg1);
+
+	dma_addr = e->dma_addr;
+	e->dma_addr = 0;
+
+	len = FIELD_GET(QDMA_DESC_LEN_MASK, ctrl);
+	if (unlikely(!len ||
+		     len > SKB_WITH_OVERHEAD(q->buf_size) - headroom - rx_offset))
+		goto return_page;
+
+	if (WARN_ON_ONCE(ctrl & QDMA_DESC_MORE_MASK))
+		goto return_page;
+
+	dma_sync_single_for_cpu(eth->dev, dma_addr + rx_offset, len, dir);
+
+	skb = napi_build_skb(e->buf, q->buf_size);
+	if (unlikely(!skb))
+		goto return_page;
+
+	skb_reserve(skb, headroom + rx_offset);
+	__skb_put(skb, len);
+	skb_mark_for_recycle(skb);
+	skb->ip_summed = CHECKSUM_NONE;
+	skb_record_rx_queue(skb, q - &qdma->q_rx[0]);
+
+	hash = FIELD_GET(ECONET_QDMA_ETH_RXMSG_PPE_ENTRY_MASK, msg1);
+	sport = FIELD_GET(EN751627_QDMA_ETH_RXMSG_SPORT_MASK, msg1);
+	port = airoha_qdma_get_gdm_dev(eth, sport);
+
+	if (hash != ECONET_QDMA_ETH_RXMSG_PPE_ENTRY_MASK)
+		skb_set_hash(skb, jhash_1word(hash, 0), PKT_HASH_TYPE_L4);
+
+	if (IS_ERR(port)) {
+		dev_kfree_skb(skb);
+		return;
+	}
+
+	netdev = netdev_from_priv(port);
+	skb->dev = netdev;
+	skb->protocol = eth_type_trans(skb, netdev);
+
+	if ((netdev->features & NETIF_F_RXCSUM) &&
+	    sport != FE_PSE_PORT_CDM1 &&
+	    sport != FE_PSE_PORT_CDM2 &&
+	    (msg1 & (ECONET_QDMA_ETH_RXMSG_IP4_MASK |
+		     ECONET_QDMA_ETH_RXMSG_IP6_MASK)) &&
+	    !(msg1 & (ECONET_QDMA_ETH_RXMSG_IP4F_MASK |
+		      ECONET_QDMA_ETH_RXMSG_L4F_MASK)))
+		skb->ip_summed = CHECKSUM_UNNECESSARY;
+
+	napi_gro_receive(&q->napi, skb);
+	return;
+
+return_page:
+	page = virt_to_head_page(e->buf);
+	page_pool_put_full_page(q->page_pool, page, false);
+}
+
+static int econet_qdma_rx_process(struct airoha_queue *q, int budget)
+{
+	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
+	int rx_offset = econet_rx_2b_offset(q->qdma) ? NET_IP_ALIGN : 0;
+	int headroom = econet_rx_headroom(q->qdma);
+	u32 hardware_i = airoha_qdma_rr(q->qdma,
+					REG_ECONET_RX_DMA_IDX(q - q->qdma->q_rx));
+	u32 ndesc = q->ndesc;
+	u32 cpu_i;
+	int done;
+
+	dma_rmb();
+	cpu_i = q->legacy.next_i;
+
+	for (done = 0; done < budget && cpu_i != hardware_i; done++) {
+		u32 next_i = cpu_i + 1;
+
+		if (next_i == ndesc)
+			next_i = 0;
+		if (done + 1 < budget && next_i != hardware_i)
+			prefetch(q->entry[next_i].buf + headroom + rx_offset);
+
+		econet_qdma_rx_process_one(q, cpu_i, dir, headroom, rx_offset);
+		cpu_i = next_i;
+	}
+
+	WRITE_ONCE(q->legacy.next_i, cpu_i);
+
+	return done;
+}
+
 static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
 {
 	struct airoha_queue *q = container_of(napi, struct airoha_queue, napi);
+	struct airoha_qdma *qdma = q->qdma;
+	bool shared_irq = airoha_shared_irq(qdma->eth);
 	int cur, done = 0;
 
 	do {
-		cur = airoha_qdma_rx_process(q, budget - done);
+		cur = shared_irq ? econet_qdma_rx_process(q, budget - done) :
+				   airoha_qdma_rx_process(q, budget - done);
 		done += cur;
 	} while (cur && done < budget);
 
+	if (shared_irq) {
+		u32 next_cpu;
+
+		econet_fill_rx_queue(q, q->legacy.next_i);
+		next_cpu = q->legacy.cpu_i + 1 == q->ndesc ?
+			   0 : q->legacy.cpu_i + 1;
+		/* Retry immediately if refill failed while hardware caught up. */
+		if (q->legacy.next_i != next_cpu)
+			return budget;
+	}
+
 	if (done < budget && napi_complete_done(napi, done)) {
-		struct airoha_qdma *qdma = q->qdma;
-		int i, qid = q - &qdma->q_rx[0];
-		int intr_reg = qid < RX_DONE_HIGH_OFFSET ? QDMA_INT_REG_IDX1
-							 : QDMA_INT_REG_IDX2;
+		int qid = q - &qdma->q_rx[0];
 
-		for (i = 0; i < qdma->eth->soc->irq_banks; i++) {
-			if (!(BIT(qid) & airoha_qdma_rx_irq_mask(qdma, i)))
-				continue;
+		if (shared_irq) {
+			int bank = econet_rx_ring_irq_bank(qdma, qid);
 
-			airoha_qdma_irq_enable(&qdma->irq_banks[i], intr_reg,
-					       BIT(qid % RX_DONE_HIGH_OFFSET));
+			if (qid < 2)
+				econet_qdma_set_irqmask(qdma, bank, 0,
+							ECONET_INT_RX_DONE(qid),
+							true);
+			else
+				econet_qdma_set_irqmask(qdma, bank, 1,
+							ECONET_INT1_RX_DONE(qid),
+							true);
+		} else {
+			int i, intr_reg = qid < RX_DONE_HIGH_OFFSET ?
+					  QDMA_INT_REG_IDX1 : QDMA_INT_REG_IDX2;
+
+			for (i = 0; i < qdma->eth->soc->irq_banks; i++) {
+				if (!(BIT(qid) & airoha_qdma_rx_irq_mask(qdma, i)))
+					continue;
+
+				airoha_qdma_irq_enable(&qdma->irq_banks[i],
+						       intr_reg,
+						       BIT(qid % RX_DONE_HIGH_OFFSET));
+			}
 		}
 	}
 
@@ -1646,21 +1841,23 @@ static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
 static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
 				     struct airoha_qdma *qdma, int ndesc)
 {
+	struct airoha_eth *eth = qdma->eth;
+	bool shared_irq = airoha_shared_irq(eth);
 	struct page_pool_params pp_params = {
-		.pool_size = 256,
+		.pool_size = shared_irq ? ndesc : 256,
 		.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
 		.dma_dir = DMA_FROM_DEVICE,
 		.nid = NUMA_NO_NODE,
-		.dev = qdma->eth->dev,
+		.dev = eth->dev,
 		.napi = &q->napi,
 	};
-	struct airoha_eth *eth = qdma->eth;
 	int qid = q - &qdma->q_rx[0], thr;
+	bool lro_q = false;
 	dma_addr_t dma_addr;
-	bool lro_q;
 
 	q->qdma = qdma;
-	lro_q = airoha_qdma_is_lro_queue(q);
+	if (!shared_irq)
+		lro_q = airoha_qdma_is_lro_queue(q);
 
 	q->entry = devm_kzalloc(eth->dev, ndesc * sizeof(*q->entry),
 				GFP_KERNEL);
@@ -1688,7 +1885,9 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
 		return err;
 	}
 
-	if (lro_q && airoha_is_7523(eth))
+	if (shared_irq)
+		q->buf_size = AIROHA_MAX_PACKET_SIZE;
+	else if (lro_q && airoha_is_7523(eth))
 		q->buf_size = SKB_HEAD_ALIGN(EN7523_AIROHA_RXQ_LRO_MAX_AGG_SIZE);
 	else if (lro_q && airoha_is_7552(eth))
 		q->buf_size = SKB_HEAD_ALIGN(EN7523_AIROHA_RXQ_LRO_MAX_AGG_SIZE +
@@ -1697,6 +1896,44 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
 		q->buf_size = lro_q ? pp_params.max_len : pp_params.max_len / 2;
 	q->ndesc = ndesc;
 	netif_napi_add(eth->napi_dev, &q->napi, airoha_qdma_rx_napi_poll);
+
+	if (shared_irq) {
+		int i;
+
+		thr = clamp(ndesc >> 3, 1, 32);
+		airoha_qdma_wr(qdma, REG_ECONET_RX_RING_BASE(qid),
+			       lower_32_bits(dma_addr));
+
+		/* Fill 1..ndesc-1 first, then slot 0. */
+		econet_fill_rx_queue(q, 0);
+		econet_fill_rx_queue(q, 1);
+		for (i = 0; i < q->ndesc; i++)
+			if (!q->entry[i].dma_addr)
+				return -ENOMEM;
+		q->legacy.next_i = 1;
+
+		/* Hardware treats hwi == cpui as full; start hwi at 1. */
+		airoha_qdma_wr(qdma, REG_ECONET_RX_DMA_IDX(qid), 1U);
+
+		if (qid < 2) {
+			u32 mask = qid ? ECONET_RX_RING1_MASK :
+					 ECONET_RX_RING0_MASK;
+
+			airoha_qdma_rmw(qdma, REG_ECONET_RX_RING_SIZE, mask,
+					__field_prep(mask, ndesc));
+			airoha_qdma_rmw(qdma, REG_ECONET_RX_RING_THR, mask,
+					__field_prep(mask, thr));
+		} else {
+			airoha_qdma_rmw(qdma,
+					REG_ECONET_RX_RING_SIZE_2_15(qid),
+					EN751627_RX_RING_SIZE_MASK |
+					EN751627_RX_RING_THR_MASK,
+					FIELD_PREP(EN751627_RX_RING_SIZE_MASK, ndesc) |
+					FIELD_PREP(EN751627_RX_RING_THR_MASK, thr));
+		}
+
+		return 0;
+	}
 
 	airoha_qdma_wr(qdma, REG_RX_RING_BASE(qid), dma_addr);
 	airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(qid),
@@ -1725,6 +1962,30 @@ static void airoha_qdma_cleanup_rx_queue(struct airoha_queue *q)
 	struct airoha_qdma *qdma = q->qdma;
 	struct airoha_eth *eth = qdma->eth;
 	int qid = q - &qdma->q_rx[0];
+
+	if (!q->page_pool)
+		return;
+
+	if (airoha_shared_irq(eth)) {
+		int i;
+
+		for (i = 0; i < q->ndesc; i++) {
+			struct airoha_queue_entry *e = &q->entry[i];
+			struct page *page;
+
+			if (!e->dma_addr)
+				continue;
+
+			page = virt_to_head_page(e->buf);
+			dma_sync_single_for_cpu(eth->dev, e->dma_addr,
+						e->dma_len,
+						page_pool_get_dma_dir(q->page_pool));
+			page_pool_put_full_page(q->page_pool, page, false);
+			e->dma_addr = 0;
+			e->buf = NULL;
+		}
+		return;
+	}
 
 	while (q->queued) {
 		struct airoha_queue_entry *e = &q->entry[q->tail];
@@ -1855,7 +2116,7 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 {
 	struct airoha_tx_irq_queue *irq_q;
 	struct airoha_queue *locked_q = NULL;
-	struct net_device *bql_dev = NULL;
+	struct net_device *wake_dev = NULL, *bql_dev = NULL;
 	struct sk_buff_head free_list;
 	unsigned int bql_pkts = 0, bql_bytes = 0;
 	int id, done = 0, irq_queued;
@@ -1864,14 +2125,17 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 	struct sk_buff *skb;
 	u16 bql_qid = 0;
 	u32 status, head;
+	bool shared_irq;
 
 	irq_q = container_of(napi, struct airoha_tx_irq_queue, napi);
 	qdma = irq_q->qdma;
 	id = irq_q - &qdma->q_tx_irq[0];
 	eth = qdma->eth;
+	shared_irq = airoha_shared_irq(eth);
 	__skb_queue_head_init(&free_list);
 
-	status = airoha_qdma_rr(qdma, REG_IRQ_STATUS(id));
+	status = airoha_qdma_rr(qdma, shared_irq ? REG_ECONET_IRQ_STATUS :
+						   REG_IRQ_STATUS(id));
 	head = FIELD_GET(IRQ_HEAD_IDX_MASK, status);
 	head = head % irq_q->size;
 	irq_queued = FIELD_GET(IRQ_ENTRY_LEN_MASK, status);
@@ -1902,7 +2166,8 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 		/* Order the descriptor read after the completion queue entry. */
 		dma_rmb();
 
-		qid = FIELD_GET(IRQ_RING_IDX_MASK, val);
+		qid = shared_irq ? FIELD_GET(ECONET_QDMA_IRQ_RING_IDX_MASK, val) :
+				   FIELD_GET(IRQ_RING_IDX_MASK, val);
 		if (qid >= eth->soc->tx_ring)
 			goto consume;
 
@@ -1910,7 +2175,8 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 		if (!q->ndesc)
 			goto consume;
 
-		index = FIELD_GET(IRQ_DESC_IDX_MASK, val);
+		index = shared_irq ? FIELD_GET(ECONET_QDMA_IRQ_DESC_IDX_MASK, val) :
+				     FIELD_GET(IRQ_DESC_IDX_MASK, val);
 		if (index >= q->ndesc)
 			goto consume;
 
@@ -1929,7 +2195,7 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 			goto consume;
 
 		desc = &q->desc[index];
-		desc_ctrl = le32_to_cpu(READ_ONCE(desc->ctrl));
+		desc_ctrl = airoha_desc_read(eth, &desc->ctrl);
 		if (!(desc_ctrl & (QDMA_DESC_DONE_MASK | QDMA_DESC_DROP_MASK)))
 			break;
 
@@ -1939,8 +2205,10 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 		e->skb = NULL;
 		list_add_tail(&e->list, &q->tx_list);
 
-		WRITE_ONCE(desc->msg0, 0);
-		WRITE_ONCE(desc->msg1, 0);
+		if (!shared_irq) {
+			WRITE_ONCE(desc->msg0, 0);
+			WRITE_ONCE(desc->msg1, 0);
+		}
 		q->queued--;
 
 		if (skb)
@@ -1948,15 +2216,18 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 
 		if (unlikely(q->txq_stopped) &&
 		    q->ndesc - q->queued >= q->free_thr) {
-			/* Since multiple net_device TX queues can share the
-			 * same hw QDMA TX queue, there is no guarantee we have
-			 * inflight packets queued in hw belonging to a
-			 * net_device TX queue stopped in the xmit path.
-			 * In order to avoid any potential net_device TX queue
-			 * stall, we need to wake all the net_device TX queues
-			 * feeding the same hw QDMA TX queue.
-			 */
-			airoha_qdma_wake_netdev_txqs(q);
+			if (shared_irq) {
+				if (!wake_dev)
+					wake_dev = q->stopped_dev;
+				q->stopped_dev = NULL;
+				q->txq_stopped = false;
+			} else {
+				/* Since multiple net_device TX queues can share
+				 * the same hw QDMA TX queue, wake all feeding
+				 * net_device TX queues to avoid stalls.
+				 */
+				airoha_qdma_wake_netdev_txqs(q);
+			}
 		}
 consume:
 		WRITE_ONCE(irq_q->q[head], U32_MAX);
@@ -1985,22 +2256,42 @@ consume:
 	}
 	airoha_tx_bql_flush(bql_dev, bql_qid, bql_pkts, bql_bytes);
 
+	if (unlikely(wake_dev))
+		netif_tx_wake_all_queues(wake_dev);
+
 	if (done) {
 		int i, len = done >> 7;
 
 		/* Publish empty markers before returning entries to HW. */
 		dma_wmb();
 
-		for (i = 0; i < len; i++)
+		if (shared_irq) {
+			for (i = 0; i < len; i++) {
+				airoha_qdma_rr(qdma, REG_ECONET_IRQ_CLEAR_LEN);
+				airoha_qdma_wr(qdma, REG_ECONET_IRQ_CLEAR_LEN,
+					       0x80U);
+			}
+			airoha_qdma_rr(qdma, REG_ECONET_IRQ_CLEAR_LEN);
+			airoha_qdma_wr(qdma, REG_ECONET_IRQ_CLEAR_LEN,
+				       done & 0x7f);
+		} else {
+			for (i = 0; i < len; i++)
+				airoha_qdma_rmw(qdma, REG_IRQ_CLEAR_LEN(id),
+						IRQ_CLEAR_LEN_MASK, 0x80);
 			airoha_qdma_rmw(qdma, REG_IRQ_CLEAR_LEN(id),
-					IRQ_CLEAR_LEN_MASK, 0x80);
-		airoha_qdma_rmw(qdma, REG_IRQ_CLEAR_LEN(id),
-				IRQ_CLEAR_LEN_MASK, (done & 0x7f));
+					IRQ_CLEAR_LEN_MASK, (done & 0x7f));
+		}
 	}
 
-	if (done < budget && napi_complete_done(napi, done))
-		airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX0,
-				       TX_DONE_INT_MASK(id));
+	if (done < budget && napi_complete_done(napi, done)) {
+		if (shared_irq)
+			econet_qdma_set_irqmask(qdma, 0, 0,
+						ECONET_INT_TX_DONE_MASK, true);
+		else
+			airoha_qdma_irq_enable(&qdma->irq_banks[0],
+					       QDMA_INT_REG_IDX0,
+					       TX_DONE_INT_MASK(id));
+	}
 
 	return done;
 }
@@ -2009,12 +2300,15 @@ static int airoha_qdma_init_tx_queue(struct airoha_queue *q,
 				     struct airoha_qdma *qdma, int size)
 {
 	struct airoha_eth *eth = qdma->eth;
+	bool shared_irq = airoha_shared_irq(eth);
 	int i, qid = q - &qdma->q_tx[0];
 	dma_addr_t dma_addr;
 
 	spin_lock_init(&q->lock);
 	q->qdma = qdma;
-	q->free_thr = 1 + MAX_SKB_FRAGS;
+	q->txq_stopped = false;
+	q->stopped_dev = NULL;
+	q->free_thr = shared_irq ? 2 : 1 + MAX_SKB_FRAGS;
 	INIT_LIST_HEAD(&q->tx_list);
 
 	q->entry = devm_kzalloc(eth->dev, size * sizeof(*q->entry),
@@ -2028,12 +2322,20 @@ static int airoha_qdma_init_tx_queue(struct airoha_queue *q,
 		return -ENOMEM;
 
 	for (i = 0; i < size; i++) {
-		u32 val = FIELD_PREP(QDMA_DESC_DONE_MASK, 1);
-
 		list_add_tail(&q->entry[i].list, &q->tx_list);
-		WRITE_ONCE(q->desc[i].ctrl, cpu_to_le32(val));
+		if (!shared_irq)
+			WRITE_ONCE(q->desc[i].ctrl,
+				   cpu_to_le32(QDMA_DESC_DONE_MASK));
 	}
 	q->ndesc = size;
+
+	if (shared_irq) {
+		airoha_qdma_wr(qdma, REG_ECONET_TX_RING_BASE(qid),
+			       lower_32_bits(dma_addr));
+		airoha_qdma_wr(qdma, REG_ECONET_TX_CPU_IDX(qid), 0U);
+		airoha_qdma_wr(qdma, REG_ECONET_TX_DMA_IDX(qid), 0U);
+		return 0;
+	}
 
 	/* xmit ring drop default setting */
 	if (!airoha_is_7523(eth))
@@ -2054,6 +2356,7 @@ static int airoha_qdma_tx_irq_init(struct airoha_tx_irq_queue *irq_q,
 {
 	int id = irq_q - &qdma->q_tx_irq[0];
 	struct airoha_eth *eth = qdma->eth;
+	bool shared_irq = airoha_shared_irq(eth);
 	dma_addr_t dma_addr;
 
 	irq_q->q = dmam_alloc_coherent(eth->dev, size * sizeof(u32),
@@ -2068,11 +2371,24 @@ static int airoha_qdma_tx_irq_init(struct airoha_tx_irq_queue *irq_q,
 	netif_napi_add_tx(eth->napi_dev, &irq_q->napi,
 			  airoha_qdma_tx_napi_poll);
 
-	airoha_qdma_wr(qdma, REG_TX_IRQ_BASE(id), dma_addr);
-	airoha_qdma_rmw(qdma, REG_TX_IRQ_CFG(id), TX_IRQ_DEPTH_MASK,
-			FIELD_PREP(TX_IRQ_DEPTH_MASK, size));
-	airoha_qdma_rmw(qdma, REG_TX_IRQ_CFG(id), TX_IRQ_THR_MASK,
-			FIELD_PREP(TX_IRQ_THR_MASK, 1));
+	if (shared_irq) {
+		airoha_qdma_wr(qdma, REG_ECONET_TX_IRQ_BASE,
+			       lower_32_bits(dma_addr));
+		airoha_qdma_rmw(qdma, REG_ECONET_TX_IRQ_CFG,
+				TX_IRQ_DEPTH_MASK | TX_IRQ_THR_MASK,
+				FIELD_PREP(TX_IRQ_DEPTH_MASK, size) |
+				FIELD_PREP(TX_IRQ_THR_MASK,
+					   airoha_qdma_irq_threshold(qdma)));
+		airoha_qdma_wr(qdma, REG_ECONET_IRQ_PTIME,
+			       FIELD_PREP(ECONET_IRQ_PTIME_MASK, 5));
+	} else {
+		airoha_qdma_wr(qdma, REG_TX_IRQ_BASE(id), dma_addr);
+		airoha_qdma_rmw(qdma, REG_TX_IRQ_CFG(id), TX_IRQ_DEPTH_MASK,
+				FIELD_PREP(TX_IRQ_DEPTH_MASK, size));
+		airoha_qdma_rmw(qdma, REG_TX_IRQ_CFG(id), TX_IRQ_THR_MASK,
+				FIELD_PREP(TX_IRQ_THR_MASK,
+					   airoha_qdma_irq_threshold(qdma)));
+	}
 
 	return 0;
 }
@@ -2100,18 +2416,22 @@ static int airoha_qdma_init_tx(struct airoha_qdma *qdma)
 
 static void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
 {
+	struct airoha_eth *eth = qdma->eth;
+	bool shared_irq = airoha_shared_irq(eth);
 	u32 status;
 	int i;
 
-	airoha_qdma_clear(qdma, REG_QDMA_GLOBAL_CFG,
-			  GLOBAL_CFG_TX_DMA_EN_MASK);
-	if (read_poll_timeout(airoha_qdma_rr, status,
-			      !(status & GLOBAL_CFG_TX_DMA_BUSY_MASK),
-			      USEC_PER_MSEC, 50 * USEC_PER_MSEC, true,
-			      qdma, REG_QDMA_GLOBAL_CFG))
-		dev_warn(qdma->eth->dev, "QDMA TX DMA busy timeout\n");
+	if (!shared_irq) {
+		airoha_qdma_clear(qdma, REG_QDMA_GLOBAL_CFG,
+				  GLOBAL_CFG_TX_DMA_EN_MASK);
+		if (read_poll_timeout(airoha_qdma_rr, status,
+				      !(status & GLOBAL_CFG_TX_DMA_BUSY_MASK),
+				      USEC_PER_MSEC, 50 * USEC_PER_MSEC, true,
+				      qdma, REG_QDMA_GLOBAL_CFG))
+			dev_warn(eth->dev, "QDMA TX DMA busy timeout\n");
+	}
 
-	for (i = 0; qdma->q_tx && i < qdma->eth->soc->tx_ring; i++) {
+	for (i = 0; qdma->q_tx && i < eth->soc->tx_ring; i++) {
 		struct airoha_queue *q = &qdma->q_tx[i];
 		u16 index = 0;
 		int j;
@@ -2130,18 +2450,20 @@ static void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
 			if (e->dma_type == AIROHA_DMA_UNMAPPED)
 				continue;
 
-			airoha_unmap_xmit_buf(qdma->eth, e);
+			airoha_unmap_xmit_buf(eth, e);
 			list_add_tail(&e->list, &q->tx_list);
 
-			WRITE_ONCE(desc->ctrl, 0);
-			WRITE_ONCE(desc->addr, 0);
-			WRITE_ONCE(desc->data, 0);
-			WRITE_ONCE(desc->msg0, 0);
-			WRITE_ONCE(desc->msg1, 0);
-			WRITE_ONCE(desc->msg2, 0);
+			if (!shared_irq) {
+				WRITE_ONCE(desc->ctrl, 0);
+				WRITE_ONCE(desc->addr, 0);
+				WRITE_ONCE(desc->data, 0);
+				WRITE_ONCE(desc->msg0, 0);
+				WRITE_ONCE(desc->msg1, 0);
+				WRITE_ONCE(desc->msg2, 0);
+			}
 
 			if (skb) {
-				if (skb->dev) {
+				if (!shared_irq && skb->dev) {
 					struct airoha_gdm_dev *dev = netdev_priv(skb->dev);
 					struct netdev_queue *txq;
 
@@ -2156,18 +2478,25 @@ static void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
 
 			q->queued--;
 		}
+		q->txq_stopped = false;
+		q->stopped_dev = NULL;
 
-		if (!list_empty(&q->tx_list)) {
-			struct airoha_queue_entry *e;
+		if (!shared_irq) {
+			if (!list_empty(&q->tx_list)) {
+				struct airoha_queue_entry *e;
 
-			e = list_first_entry(&q->tx_list,
-					     struct airoha_queue_entry, list);
-			index = e - q->entry;
+				e = list_first_entry(&q->tx_list,
+						     struct airoha_queue_entry,
+						     list);
+				index = e - q->entry;
+			}
+			airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(i),
+					TX_RING_CPU_IDX_MASK,
+					FIELD_PREP(TX_RING_CPU_IDX_MASK, index));
+			airoha_qdma_rmw(qdma, REG_TX_DMA_IDX(i),
+					TX_RING_DMA_IDX_MASK,
+					FIELD_PREP(TX_RING_DMA_IDX_MASK, index));
 		}
-		airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(i), TX_RING_CPU_IDX_MASK,
-				FIELD_PREP(TX_RING_CPU_IDX_MASK, index));
-		airoha_qdma_rmw(qdma, REG_TX_DMA_IDX(i), TX_RING_DMA_IDX_MASK,
-				FIELD_PREP(TX_RING_DMA_IDX_MASK, index));
 
 		spin_unlock_bh(&q->lock);
 	}
@@ -2177,13 +2506,19 @@ static void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
 static int airoha_qdma_get_fwd_mem(struct airoha_eth *eth, int id)
 {
 	struct device_node *node = eth->dev->of_node, *np;
+	bool shared_irq = airoha_shared_irq(eth);
 	struct reserved_mem *rmem;
 	const char *name = id ? "qdma1-buf" : "qdma0-buf";
 	int index;
 
 	index = of_property_match_string(node, "memory-region-names", name);
-	if (index < 0)
-		return 0;
+	if (index < 0) {
+		if (!shared_irq)
+			return 0;
+
+		return dev_err_probe(eth->dev, -EINVAL,
+				     "missing %s memory-region\n", name);
+	}
 
 	np = of_parse_phandle(node, "memory-region", index);
 	if (!np)
