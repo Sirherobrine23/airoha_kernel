@@ -95,6 +95,11 @@ struct en7571_priv {
 
 	u32 t_apd;		/* APD update interval (s) */
 
+	/* TX safety / rogue-ONU recovery accounting. */
+	u32 tx_high_power_streak;
+	u32 tx_high_bias_streak;
+	u32 rogue_rearm_count;
+
 	/* Free-running 1 Hz tick counter. */
 	u32 cnt;
 };
@@ -121,16 +126,17 @@ u32 en7571_pwradc_get(struct en7571_priv *priv);
 
 /* --- Tx path / power-control loop (en7571_txrx.c) --- */
 void en7571_7571_enable(struct en7571_priv *priv);
-void en7571_safe_reset(struct en7571_priv *priv);
-void en7571_dcl_start(struct en7571_priv *priv);
-void en7571_dcl_stop(struct en7571_priv *priv);
-void en7571_reg_init(struct en7571_priv *priv);
+int en7571_safe_reset(struct en7571_priv *priv);
+int en7571_dcl_start(struct en7571_priv *priv);
+int en7571_dcl_stop(struct en7571_priv *priv);
+int en7571_quiesce(struct en7571_priv *priv, const char *reason);
+int en7571_reg_init(struct en7571_priv *priv);
 void en7571_force_mode(struct en7571_priv *priv);
 void en7571_auto_lock_mode(struct en7571_priv *priv);
 void en7571_mpdh_stepsize(struct en7571_priv *priv, bool enable);
 void en7571_burst_ctrl(struct en7571_priv *priv);
 void en7571_t1delay_setting(struct en7571_priv *priv, bool enable);
-void en7571_link_reg(struct en7571_priv *priv, bool enable);
+int en7571_link_reg(struct en7571_priv *priv, bool enable);
 void en7571_single_cl_mode(struct en7571_priv *priv);
 void en7571_open_loop_mode(struct en7571_priv *priv, bool enable);
 void en7571_lut_recover(struct en7571_priv *priv);
@@ -143,7 +149,7 @@ void en7571_set_t0t1_delay(struct en7571_priv *priv, u8 delay);
 void en7571_apd_init(struct en7571_priv *priv);
 void en7571_apd_control(struct en7571_priv *priv);
 void en7571_apd_write(struct en7571_priv *priv, u8 code);
-void en7571_rogue_clear(struct en7571_priv *priv);
+int en7571_rogue_clear(struct en7571_priv *priv);
 void en7571_tx_alarms(struct en7571_priv *priv);
 u32 en7571_info(struct en7571_priv *priv, u8 select);
 

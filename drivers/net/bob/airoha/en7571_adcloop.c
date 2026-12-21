@@ -26,6 +26,7 @@
  * resource).
  */
 #include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/kernel.h>
 #include <linux/math64.h>
 
@@ -433,10 +434,26 @@ void en7571_swkt(struct en7571_priv *priv)
 /* Switch to single-closed-loop mode (freeze MPDH, reset the loop). */
 void en7571_single_cl_mode(struct en7571_priv *priv)
 {
-	en7571_dcl_stop(priv);
+	int ret;
+
+	ret = en7571_dcl_stop(priv);
+	if (ret) {
+		priv->lddla.tx_fault_latched = true;
+		dev_err(priv->lddla.dev,
+			"EN7571 single-CL DCL stop failed: %d\n", ret);
+		return;
+	}
 	en7571_mpdh_stepsize(priv, false);
 	en7571_hw_reset(priv);
-	en7571_dcl_start(priv);
+	if (priv->lddla.tx_enabled && !priv->lddla.tx_fault_latched) {
+		ret = en7571_dcl_start(priv);
+		if (ret) {
+			priv->lddla.tx_fault_latched = true;
+			priv->lddla.tx_enabled = false;
+			dev_err(priv->lddla.dev,
+				"EN7571 single-CL DCL start failed: %d\n", ret);
+		}
+	}
 }
 
 /* Force both phases open-loop (or release them) via P0/P1_PWR_CTRL_CS3. */

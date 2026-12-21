@@ -132,6 +132,7 @@ int en7571_init(struct en7571_priv *priv)
 {
 	static const u8 zero[4] = { 0, 0, 0, 0 };
 	u32 magic;
+	int ret;
 
 	en7571_load_config(priv);
 
@@ -187,19 +188,29 @@ int en7571_init(struct en7571_priv *priv)
 		goto invalid_bob;
 	}
 
-	en7571_reg_init(priv);
+	ret = en7571_reg_init(priv);
+	if (ret) {
+		priv->lddla.ready = false;
+		priv->lddla.tx_fault_latched = true;
+		return ret;
+	}
 	en7571_load_tx_cal_data(priv);
 	en7571_txsd_level(priv);
 	en7571_rssi_gain_init(priv);
 	en7571_los_level(priv);
-	en7571_rogue_clear(priv);
-	en7571_safe_reset(priv);
-	en7571_link_reg(priv, true);
-	en7571_dcl_start(priv);
 	en7571_config(priv);
+	/*
+	 * Do not start the dual-closed loop and do not clear a pre-existing
+	 * rogue-ONU latch during I2C probe; the driver releases TX only
+	 * through .tx_enable() / .tx_rearm() once the PON stack requests it.
+	 * Probe does not force the loop off, so if the bootloader left the
+	 * laser lit that state is not changed here.
+	 */
+	priv->lddla.tx_enabled = false;
+	priv->lddla.ready = true;
 
 	dev_info(priv->lddla.dev,
-		 "EN7571 initialised: %s, rev %d, KT%d, DDMI%d\n",
+		 "EN7571 initialised (TX loop not started until enabled): %s, rev %d, KT%d, DDMI%d\n",
 		 priv->lddla.pon_mode == EN7571_PON_GPON ? "GPON" : "EPON",
 		 priv->ver, priv->kt, priv->internal_ddmi);
 	return 0;
@@ -359,32 +370,92 @@ static int en7571_op_tx_timing_calibrate(struct airoha_lddla *lddla)
 	return en7571_tgen_calibrate(priv);
 }
 
-static int en7571_op_tx_rearm(struct airoha_lddla *lddla)
+#define EN7571_MAX_ROGUE_REARMS		3
+
+static int en7571_op_tx_enable(struct airoha_lddla *lddla, bool enable)
 {
 	struct en7571_priv *priv = container_of(lddla, struct en7571_priv, lddla);
 	int ret;
 
-	ret = lddla_update8(lddla, EN7571_PWR_CTRL_0 + 1,
-			    EN7571_DCL_RST_B_MASK, EN7571_DCL_RST_B);
+	if (!enable)
+		return en7571_quiesce(priv, "tx-disable");
+
+	if (!lddla->bob_valid || !lddla->ready || lddla->tx_fault_latched) {
+		dev_warn_ratelimited(lddla->dev,
+				     "EN7571 refusing TX enable: cal=%u ready=%u fault=%u\n",
+				     lddla->bob_valid, lddla->ready,
+				     lddla->tx_fault_latched);
+		return -EIO;
+	}
+
+	ret = en7571_link_reg(priv, true);
+	if (ret)
+		return ret;
+	ret = en7571_dcl_start(priv);
 	if (ret) {
+		lddla->tx_fault_latched = true;
+		return ret;
+	}
+
+	lddla->tx_enabled = true;
+	return 0;
+}
+
+static int en7571_op_tx_rearm(struct airoha_lddla *lddla)
+{
+	struct en7571_priv *priv = container_of(lddla, struct en7571_priv, lddla);
+	u32 rogue_sts = 0;
+	int ret;
+
+	if (!lddla->bob_valid || !lddla->ready)
+		return -EIO;
+
+	ret = lddla_rd32(lddla, EN7571_ROGUE_ONU_DET_CTRL, &rogue_sts);
+	if (ret) {
+		lddla->tx_fault_latched = true;
+		dev_warn(lddla->dev, "EN7571 rogue status read failed: %d\n",
+			 ret);
+		return ret;
+	}
+
+	if (rogue_sts & EN7571_ROGUE_ONU_STATUS_MASK) {
+		if (priv->rogue_rearm_count >= EN7571_MAX_ROGUE_REARMS) {
+			lddla->tx_fault_latched = true;
+			dev_crit(lddla->dev,
+				 "EN7571 rogue-ONU rearm limit (%u) reached; TX locked off\n",
+				 EN7571_MAX_ROGUE_REARMS);
+			return -EIO;
+		}
+		priv->rogue_rearm_count++;
+		ret = en7571_rogue_clear(priv);
+		if (ret) {
+			lddla->tx_fault_latched = true;
+			dev_warn(lddla->dev,
+				 "EN7571 rogue clear failed: %d\n", ret);
+			return ret;
+		}
+	}
+
+	ret = en7571_dcl_start(priv);
+	if (ret) {
+		lddla->tx_fault_latched = true;
 		dev_warn(lddla->dev, "EN7571 TX rearm DCL failed: %d\n", ret);
 		return ret;
 	}
 
-	/*
-	 * Match the vendor EN7571 re-arm ordering: clear a stale rogue-ONU
-	 * latch before resetting the transmitter safe circuit.
-	 */
-	en7571_rogue_clear(priv);
-
-	ret = lddla_update8(lddla, EN7571_SAFE_PROTECT + 1,
-			    EN7571_SAFE_CIRCUIT_MASK,
-			    EN7571_SAFE_CIRCUIT_RESET);
-	if (ret)
+	ret = en7571_safe_reset(priv);
+	if (ret) {
+		lddla->tx_fault_latched = true;
 		dev_warn(lddla->dev, "EN7571 TX rearm safe reset failed: %d\n",
 			 ret);
+		return ret;
+	}
 
-	return ret;
+	priv->tx_high_power_streak = 0;
+	priv->tx_high_bias_streak = 0;
+	lddla->tx_fault_latched = false;
+	lddla->tx_enabled = true;
+	return 0;
 }
 
 static int en7571_op_set_mode(struct airoha_lddla *lddla, int pon_mode)
@@ -486,6 +557,7 @@ static const struct airoha_lddla_ops en7571_ops = {
 	.tx_power_refresh = en7571_op_tx_power,
 	.rx_power_refresh = en7571_op_rx_power,
 	.diag_show = en7571_op_diag,
+	.tx_enable = en7571_op_tx_enable,
 	.tx_rearm = en7571_op_tx_rearm,
 	.tx_timing_calibrate = en7571_op_tx_timing_calibrate,
 	.set_mode = en7571_op_set_mode,
@@ -575,8 +647,22 @@ static void en7571_remove(struct i2c_client *client)
 
 	cancel_delayed_work_sync(&priv->tick_work);
 	cancel_work_sync(&priv->tx_trace_work);
+	mutex_lock(&priv->lddla.lock);
+	en7571_quiesce(priv, "remove");
+	mutex_unlock(&priv->lddla.lock);
 	lddla_debugfs_remove(&priv->lddla);
 	mutex_destroy(&priv->lddla.lock);
+}
+
+static void en7571_shutdown(struct i2c_client *client)
+{
+	struct en7571_priv *priv = i2c_get_clientdata(client);
+
+	cancel_delayed_work_sync(&priv->tick_work);
+	cancel_work_sync(&priv->tx_trace_work);
+	mutex_lock(&priv->lddla.lock);
+	en7571_quiesce(priv, "shutdown");
+	mutex_unlock(&priv->lddla.lock);
 }
 
 static const struct of_device_id en7571_of_match[] = {
@@ -598,6 +684,7 @@ struct i2c_driver en7571_i2c_driver = {
 	},
 	.probe = en7571_probe,
 	.remove = en7571_remove,
+	.shutdown = en7571_shutdown,
 	.id_table = en7571_i2c_id,
 };
 
