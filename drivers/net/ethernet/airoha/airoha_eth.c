@@ -9,6 +9,7 @@
 #include <linux/platform_device.h>
 #include <linux/tcp.h>
 #include <linux/u64_stats_sync.h>
+#include <linux/udp.h>
 #include <net/dst_metadata.h>
 #include <net/ip6_checksum.h>
 #include <net/page_pool/helpers.h>
@@ -878,6 +879,49 @@ static int airoha_qdma_lro_rx_skb(struct airoha_queue *q,
 	return 0;
 }
 
+static bool airoha_qdma_rx_checksum_ok(struct airoha_eth *eth,
+				       struct airoha_qdma_desc *desc)
+{
+	u32 msg1 = le32_to_cpu(READ_ONCE(desc->msg1));
+	u32 ip4 = msg1 & QDMA_ETH_RXMSG_IP4_MASK;
+	u32 ip6 = msg1 & QDMA_ETH_RXMSG_IP6_MASK;
+	u32 ip4_fault = msg1 & QDMA_ETH_RXMSG_IP4F_MASK;
+	u32 l4_valid = msg1 & QDMA_ETH_RXMSG_L4_VALID_MASK;
+	u32 l4_fault = msg1 & QDMA_ETH_RXMSG_L4F_MASK;
+
+	return (ip4 || ip6) && l4_valid && !ip4_fault && !l4_fault;
+}
+
+static struct airoha_qdma_desc *
+airoha_qdma_rx_frame_desc(struct airoha_queue *q,
+			  struct airoha_qdma_desc *desc,
+			  struct airoha_qdma_desc *frame_desc)
+{
+	if (!airoha_is_7581(q->qdma->eth) && !airoha_is_7583(q->qdma->eth))
+		return desc;
+
+	/* Continuation descriptors can have a different SPORT and tag.
+	 * Save the first descriptor's metadata across polls and ring refills.
+	 */
+	if (!q->skb) {
+		q->rx_ctrl = READ_ONCE(desc->ctrl);
+		q->rx_msg[0] = READ_ONCE(desc->msg0);
+		q->rx_msg[1] = READ_ONCE(desc->msg1);
+		q->rx_msg[2] = READ_ONCE(desc->msg2);
+		q->rx_msg[3] = READ_ONCE(desc->msg3);
+	}
+
+	*frame_desc = (struct airoha_qdma_desc) {
+		.ctrl = q->rx_ctrl,
+		.msg0 = q->rx_msg[0],
+		.msg1 = q->rx_msg[1],
+		.msg2 = q->rx_msg[2],
+		.msg3 = q->rx_msg[3],
+	};
+
+	return frame_desc;
+}
+
 static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 {
 	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
@@ -887,6 +931,7 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 	while (done < budget) {
 		struct airoha_queue_entry *e = &q->entry[q->tail];
 		struct airoha_qdma_desc *desc = &q->desc[q->tail];
+		struct airoha_qdma_desc frame_desc;
 		u32 hash, reason, msg1, desc_ctrl;
 		struct airoha_gdm_dev *dev;
 		struct net_device *netdev;
@@ -902,16 +947,18 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 		q->tail = (q->tail + 1) % q->ndesc;
 		q->queued--;
 
-		dma_sync_single_for_cpu(eth->dev, e->dma_addr, e->dma_len,
-					dir);
-
 		page = virt_to_head_page(e->buf);
 		len = FIELD_GET(QDMA_DESC_LEN_MASK, desc_ctrl);
 		data_len = q->skb ? AIROHA_RX_LEN(q->buf_size) : e->dma_len;
 		if (!len || data_len < len)
 			goto free_frag;
 
-		dev = airoha_qdma_get_gdm_dev(eth, desc);
+		/* Only the received bytes need invalidating. */
+		dma_sync_single_for_cpu(eth->dev, e->dma_addr, len, dir);
+
+		desc = airoha_qdma_rx_frame_desc(q, desc, &frame_desc);
+		dev = airoha_qdma_get_gdm_dev(eth,
+					      airoha_qdma_get_rx_sport(eth, desc));
 		if (IS_ERR(dev))
 			goto free_frag;
 
@@ -928,7 +975,11 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 			__skb_put(q->skb, len);
 			skb_mark_for_recycle(q->skb);
 			q->skb->dev = netdev;
-			q->skb->ip_summed = CHECKSUM_UNNECESSARY;
+			if ((netdev->features & NETIF_F_RXCSUM) &&
+			    airoha_qdma_rx_checksum_ok(eth, desc))
+				q->skb->ip_summed = CHECKSUM_UNNECESSARY;
+			else
+				q->skb->ip_summed = CHECKSUM_NONE;
 			skb_record_rx_queue(q->skb, qid);
 
 			if (airoha_qdma_lro_rx_skb(q, desc, msg1, len)) {
@@ -2624,6 +2675,51 @@ static int airoha_dev_set_features(struct net_device *netdev,
 	return 0;
 }
 
+static u8 airoha_skb_ip_version(const struct sk_buff *skb)
+{
+	int offset = skb_network_offset(skb);
+	u8 version, *data;
+
+	if (offset < 0)
+		return 0;
+
+	data = skb_header_pointer(skb, offset, sizeof(version), &version);
+
+	return data ? *data >> 4 : 0;
+}
+
+static u32 airoha_qdma_tx_ico_mask(struct airoha_eth *eth)
+{
+	return airoha_is_7583(eth) ? AN7583_QDMA_ETH_TXMSG_ICO_MASK :
+				     QDMA_ETH_TXMSG_ICO_MASK;
+}
+
+static u32 airoha_qdma_tx_csum_flags(struct airoha_eth *eth,
+				     const struct sk_buff *skb)
+{
+	u32 flags = 0;
+
+	if (skb->ip_summed != CHECKSUM_PARTIAL)
+		return 0;
+
+	if (airoha_skb_ip_version(skb) == 4)
+		flags |= airoha_qdma_tx_ico_mask(eth);
+
+	switch (skb->csum_offset) {
+	case offsetof(struct tcphdr, check):
+		flags |= QDMA_ETH_TXMSG_TCO_MASK;
+		break;
+	case offsetof(struct udphdr, check):
+		/* AN7583 shares the TCP/UDP checksum request on bit 11. */
+		flags |= airoha_is_7583(eth) ?
+			 AN7583_QDMA_ETH_TXMSG_TUCO_MASK :
+			 QDMA_ETH_TXMSG_UCO_MASK;
+		break;
+	}
+
+	return flags;
+}
+
 static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
 				   struct net_device *netdev)
 {
@@ -2648,11 +2744,8 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
 			  qid / AIROHA_NUM_QOS_QUEUES) |
 	       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
 			  qid % AIROHA_NUM_QOS_QUEUES) |
-	       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag);
-	if (skb->ip_summed == CHECKSUM_PARTIAL)
-		msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_TCO_MASK, 1) |
-			FIELD_PREP(QDMA_ETH_TXMSG_UCO_MASK, 1) |
-			FIELD_PREP(QDMA_ETH_TXMSG_ICO_MASK, 1);
+	       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag) |
+	       airoha_qdma_tx_csum_flags(qdma->eth, skb);
 
 	/* TSO: fill MSS info in tcp checksum field */
 	if (skb_is_gso(skb)) {
@@ -2664,7 +2757,10 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
 			__be16 csum = cpu_to_be16(skb_shinfo(skb)->gso_size);
 
 			tcp_hdr(skb)->check = (__force __sum16)csum;
-			msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_TSO_MASK, 1);
+			msg0 |= QDMA_ETH_TXMSG_TCO_MASK |
+				QDMA_ETH_TXMSG_TSO_MASK;
+			if (skb_shinfo(skb)->gso_type & SKB_GSO_TCPV4)
+				msg0 |= airoha_qdma_tx_ico_mask(qdma->eth);
 		}
 	}
 
@@ -4221,12 +4317,9 @@ static u32 airoha_en7581_get_vip_port(struct airoha_gdm_port *port, int nbq)
 	return 0;
 }
 
-static int airoha_en7581_get_dev_from_sport(struct airoha_qdma_desc *desc,
+static int airoha_en7581_get_dev_from_sport(struct airoha_eth *eth, u32 sport,
 					    u16 *port, u16 *dev)
 {
-	u32 sport = FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK,
-			      le32_to_cpu(READ_ONCE(desc->msg1)));
-
 	*dev = 0;
 	switch (sport) {
 	case 0x10 ... 0x14:
@@ -4305,12 +4398,9 @@ static u32 airoha_an7583_get_vip_port(struct airoha_gdm_port *port, int nbq)
 	return 0;
 }
 
-static int airoha_an7583_get_dev_from_sport(struct airoha_qdma_desc *desc,
+static int airoha_an7583_get_dev_from_sport(struct airoha_eth *eth, u32 sport,
 					    u16 *port, u16 *dev)
 {
-	u32 sport = FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK,
-			      le32_to_cpu(READ_ONCE(desc->msg1)));
-
 	*dev = 0;
 	switch (sport) {
 	case 0x10 ... 0x14:

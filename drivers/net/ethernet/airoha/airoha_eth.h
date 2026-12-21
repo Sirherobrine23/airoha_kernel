@@ -241,6 +241,8 @@ struct airoha_queue {
 	struct napi_struct napi;
 	struct page_pool *page_pool;
 	struct sk_buff *skb;
+	__le32 rx_ctrl;
+	__le32 rx_msg[4];
 
 	struct list_head tx_list;
 };
@@ -675,7 +677,7 @@ struct airoha_eth_soc_data {
 	struct {
 		int (*get_sport)(struct airoha_gdm_port *port, int nbq);
 		u32 (*get_vip_port)(struct airoha_gdm_port *port, int nbq);
-		int (*get_dev_from_sport)(struct airoha_qdma_desc *desc,
+		int (*get_dev_from_sport)(struct airoha_eth *eth, u32 sport,
 					  u16 *port, u16 *dev);
 	} ops;
 };
