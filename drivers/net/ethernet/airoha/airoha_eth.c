@@ -5,6 +5,7 @@
  */
 #include <linux/bitops.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
 #include <linux/of.h>
 #include <linux/of_net.h>
 #include <linux/of_reserved_mem.h>
@@ -1885,6 +1886,21 @@ static void airoha_qdma_init_qos_stats(struct airoha_qdma *qdma)
 	}
 }
 
+static void airoha_qdma_set_rx_coalesce(struct airoha_qdma *qdma)
+{
+	u32 val = FIELD_PREP(RX_DELAY_INT_PINT_MASK, qdma->rx_coal_frames) |
+		  FIELD_PREP(RX_DELAY_INT_PTIME_MASK, qdma->rx_coal_ticks);
+	int i;
+
+	for (i = 0; i < qdma->eth->soc->rx_ring; i++) {
+		if (!qdma->q_rx[i].ndesc)
+			continue;
+
+		airoha_qdma_rmw(qdma, REG_RX_DELAY_INT_IDX(i),
+				RX_DELAY_INT_MASK, val);
+	}
+}
+
 static int airoha_qdma_hw_init(struct airoha_qdma *qdma)
 {
 	int i;
@@ -1933,14 +1949,8 @@ static int airoha_qdma_hw_init(struct airoha_qdma *qdma)
 
 	airoha_qdma_init_qos(qdma);
 
-	/* disable qdma rx delay interrupt */
-	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
-		if (!qdma->q_rx[i].ndesc)
-			continue;
-
-		airoha_qdma_clear(qdma, REG_RX_DELAY_INT_IDX(i),
-				  RX_DELAY_INT_MASK);
-	}
+	/* RX interrupt coalescing through the QDMA delay interrupt */
+	airoha_qdma_set_rx_coalesce(qdma);
 
 	airoha_qdma_set(qdma, REG_TXQ_CNGST_CFG,
 			TXQ_CNGST_DROP_EN | TXQ_CNGST_DEI_DROP_EN);
@@ -2230,7 +2240,7 @@ static void airoha_update_hw_stats(struct airoha_gdm_dev *dev)
 	u32 val, i = 0;
 	u64 data;
 
-	spin_lock(&port->stats_lock);
+	spin_lock_bh(&port->stats_lock);
 
 	/* Read relevant MIB for GDM with multiple port attached */
 	if (port->id == AIROHA_GDM3_IDX || port->id == AIROHA_GDM4_IDX)
@@ -2424,7 +2434,27 @@ static void airoha_update_hw_stats(struct airoha_gdm_dev *dev)
 
 	u64_stats_update_end(&dev->stats.syncp);
 
-	spin_unlock(&port->stats_lock);
+	spin_unlock_bh(&port->stats_lock);
+}
+
+/* Sample 32-bit byte counters before they wrap, independent of readers. */
+static void airoha_gdm_stats_work(struct work_struct *work)
+{
+	struct airoha_gdm_port *port;
+	int i;
+
+	port = container_of(to_delayed_work(work), struct airoha_gdm_port,
+			    stats_work);
+
+	for (i = 0; i < ARRAY_SIZE(port->devs); i++) {
+		if (!port->devs[i])
+			continue;
+
+		airoha_update_hw_stats(port->devs[i]);
+		break;
+	}
+
+	schedule_delayed_work(&port->stats_work, HZ);
 }
 
 static void airoha_update_netdev_features(struct airoha_gdm_dev *dev)
@@ -2522,6 +2552,10 @@ static int airoha_dev_open(struct net_device *netdev)
 	if (netdev->features & NETIF_F_GRO_HW)
 		airoha_dev_lro_enable(dev);
 
+	/* Open/stop are serialized by RTNL; the worker takes stats_lock. */
+	if (!port->stats_users++)
+		schedule_delayed_work(&port->stats_work, HZ);
+
 	return 0;
 }
 
@@ -2529,6 +2563,9 @@ static int airoha_dev_stop(struct net_device *netdev)
 {
 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
 	struct airoha_gdm_port *port = dev->port;
+
+	if (!--port->stats_users)
+		cancel_delayed_work_sync(&port->stats_work);
 
 	netif_tx_disable(netdev);
 	airoha_set_vip_for_gdm_port(dev, false);
@@ -4095,11 +4132,76 @@ static void airoha_get_ethtool_stats(struct net_device *netdev,
 			*data++ = atomic64_read(&dev->eth->fe_irq_stats[i]);
 }
 
+static int airoha_ethtool_get_coalesce(struct net_device *netdev,
+				       struct ethtool_coalesce *ec,
+				       struct kernel_ethtool_coalesce *kec,
+				       struct netlink_ext_ack *extack)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+	struct airoha_qdma *qdma;
+
+	rcu_read_lock();
+	qdma = rcu_dereference(dev->qdma);
+	if (qdma) {
+		ec->rx_coalesce_usecs = qdma->rx_coal_ticks *
+					RX_DELAY_INT_TICK_US;
+		ec->rx_max_coalesced_frames = qdma->rx_coal_frames;
+	}
+	rcu_read_unlock();
+
+	return 0;
+}
+
+static int airoha_ethtool_set_coalesce(struct net_device *netdev,
+				       struct ethtool_coalesce *ec,
+				       struct kernel_ethtool_coalesce *kec,
+				       struct netlink_ext_ack *extack)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+	u32 max_frames = FIELD_MAX(RX_DELAY_INT_PINT_MASK);
+	u32 max_usecs = FIELD_MAX(RX_DELAY_INT_PTIME_MASK) *
+			RX_DELAY_INT_TICK_US;
+	struct airoha_qdma *qdma;
+
+	if (ec->rx_coalesce_usecs > max_usecs) {
+		NL_SET_ERR_MSG_FMT_MOD(extack, "rx-usecs is at most %u",
+				       max_usecs);
+		return -EINVAL;
+	}
+	if (ec->rx_max_coalesced_frames > max_frames) {
+		NL_SET_ERR_MSG_FMT_MOD(extack, "rx-frames is at most %u",
+				       max_frames);
+		return -EINVAL;
+	}
+	/* A frame limit alone could hold a quiet ring's frames forever. */
+	if (ec->rx_max_coalesced_frames && !ec->rx_coalesce_usecs) {
+		NL_SET_ERR_MSG_MOD(extack, "rx-frames needs rx-usecs as well");
+		return -EINVAL;
+	}
+
+	rcu_read_lock();
+	qdma = rcu_dereference(dev->qdma);
+	if (qdma) {
+		/* The setting is per QDMA, so it applies to every netdev on it. */
+		qdma->rx_coal_frames = ec->rx_max_coalesced_frames;
+		qdma->rx_coal_ticks = DIV_ROUND_UP(ec->rx_coalesce_usecs,
+						   RX_DELAY_INT_TICK_US);
+		airoha_qdma_set_rx_coalesce(qdma);
+	}
+	rcu_read_unlock();
+
+	return qdma ? 0 : -ENODEV;
+}
+
 static const struct ethtool_ops airoha_ethtool_ops = {
+	.supported_coalesce_params = ETHTOOL_COALESCE_RX_USECS |
+				     ETHTOOL_COALESCE_RX_MAX_FRAMES,
+	.get_coalesce		= airoha_ethtool_get_coalesce,
+	.set_coalesce		= airoha_ethtool_set_coalesce,
+	.get_drvinfo		= airoha_ethtool_get_drvinfo,
 	.get_sset_count		= airoha_get_sset_count,
 	.get_strings		= airoha_get_strings,
 	.get_ethtool_stats	= airoha_get_ethtool_stats,
-	.get_drvinfo		= airoha_ethtool_get_drvinfo,
 	.get_eth_mac_stats      = airoha_ethtool_get_mac_stats,
 	.get_rmon_stats		= airoha_ethtool_get_rmon_stats,
 	.get_link_ksettings	= phy_ethtool_get_link_ksettings,
@@ -4267,6 +4369,7 @@ static int airoha_alloc_gdm_port(struct airoha_eth *eth,
 
 	port->id = id;
 	spin_lock_init(&port->stats_lock);
+	INIT_DELAYED_WORK(&port->stats_work, airoha_gdm_stats_work);
 	eth->ports[p] = port;
 
 	err = airoha_metadata_dst_alloc(port);
@@ -4402,6 +4505,8 @@ static void airoha_eth_cleanup(struct airoha_eth *eth)
 
 			if (!port)
 				continue;
+
+			cancel_delayed_work_sync(&port->stats_work);
 
 			for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
 				struct airoha_gdm_dev *dev = port->devs[j];

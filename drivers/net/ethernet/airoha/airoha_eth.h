@@ -17,6 +17,7 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
+#include <linux/workqueue.h>
 #include <linux/soc/airoha/airoha_offload.h>
 #include <net/dsa.h>
 
@@ -610,6 +611,8 @@ struct airoha_qdma {
 	DECLARE_BITMAP(qos_channel_map, AIROHA_NUM_QOS_CHANNELS);
 
 	struct reserved_mem *fwd_mem;
+	u8 rx_coal_frames;
+	u8 rx_coal_ticks;
 };
 
 enum airoha_dev_flags {
@@ -641,6 +644,10 @@ struct airoha_gdm_port {
 	struct airoha_gdm_dev *devs[AIROHA_MAX_NUM_GDM_DEVS];
 	int id;
 	int users;
+
+	/* Poll shared GDM counters while at least one netdev is open. */
+	struct delayed_work stats_work;
+	unsigned int stats_users;
 
 	/* protect concurrent hw_stats accesses */
 	spinlock_t stats_lock;
