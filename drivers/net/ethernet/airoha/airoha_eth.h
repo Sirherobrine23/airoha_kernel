@@ -85,11 +85,9 @@ static inline u16 airoha_tx_dscp_num(int q)
 #define QDMA_METER_IDX(_n)		((_n) & 0xff)
 #define QDMA_METER_GROUP(_n)		(((_n) >> 8) & 0x3)
 
-#define PPE_SRAM_NUM_ENTRIES		(8 * 1024)
-#define PPE_STATS_NUM_ENTRIES		(4 * 1024)
 #define PPE_DRAM_NUM_ENTRIES		(16 * 1024)
 #define PPE_ENTRY_SIZE			80
-#define PPE_RAM_NUM_ENTRIES_SHIFT(_n)	(__ffs((_n) >> 10))
+#define AIROHA_FOE_ENTRY_WORDS		(PPE_ENTRY_SIZE / sizeof(u32))
 
 #define MTK_HDR_LEN			4
 #define MTK_HDR_XMIT_TAGGED_TPID_8100	1
@@ -313,6 +311,11 @@ struct airoha_hw_stats {
 	} mib_prev;
 };
 
+#define AIROHA_FOE_V1			BIT(0)
+#define AIROHA_FOE_V2			BIT(1)
+#define AIROHA_FOE_NPU			BIT(2)
+#define AIROHA_FOE_TUNNELS		BIT(3)
+
 enum {
 	AIROHA_FOE_STATE_INVALID,
 	AIROHA_FOE_STATE_UNBIND,
@@ -495,6 +498,7 @@ struct airoha_foe_entry {
 				DECLARE_FLEX_ARRAY(u32, d);
 			};
 		};
+		u32 words[AIROHA_FOE_ENTRY_WORDS];
 		u8 data[PPE_ENTRY_SIZE];
 	};
 };
@@ -667,6 +671,7 @@ struct airoha_ppe {
 
 	struct airoha_foe_stats *foe_stats;
 	dma_addr_t foe_stats_dma;
+	bool offload_setup_done;
 
 	struct dentry *debugfs_dir;
 };
@@ -681,6 +686,9 @@ struct airoha_eth_soc_data {
 	u8 tx_irq;
 	u8 irq_banks;
 	u8 max_gdm_ports;
+	u32 ppe_stats_entries;
+	u32 ppe_sram_entries;
+	u32 ppe_version;
 	struct {
 		int (*get_sport)(struct airoha_gdm_port *port, int nbq);
 		u32 (*get_vip_port)(struct airoha_gdm_port *port, int nbq);
