@@ -3,6 +3,8 @@
  * Copyright (c) 2024 AIROHA Inc
  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
  */
+#include <linux/bitops.h>
+#include <linux/interrupt.h>
 #include <linux/of.h>
 #include <linux/of_net.h>
 #include <linux/of_reserved_mem.h>
@@ -577,8 +579,98 @@ static void airoha_dev_lro_disable(struct airoha_gdm_dev *dev)
 	airoha_fe_lro_disable(eth, qdma_id);
 }
 
+static irqreturn_t airoha_fe_irq_handler(int irq, void *data)
+{
+	struct airoha_eth *eth = data;
+	u32 status, events;
+	int bit;
+
+	status = airoha_fe_rr(eth, REG_FE_INT_STATUS);
+	status &= airoha_fe_rr(eth, REG_FE_INT_ENABLE) & eth->fe_irq_mask;
+	if (!status)
+		return IRQ_NONE;
+
+	/* W1C: acknowledge only the enabled events that were observed. */
+	airoha_fe_wr(eth, REG_FE_INT_STATUS, status);
+	airoha_fe_rr(eth, REG_FE_INT_STATUS);
+
+	for (events = status; events; events &= events - 1) {
+		bit = __ffs(events);
+		atomic64_inc(&eth->fe_irq_stats[bit]);
+	}
+
+	if (status & FE_INT_PSE_EXCEPTION) {
+		airoha_fe_clear(eth, REG_FE_INT_ENABLE, FE_INT_PSE_EXCEPTION);
+		airoha_fe_rr(eth, REG_FE_INT_ENABLE);
+		dev_err_ratelimited(eth->dev,
+				    "PSE exception; FE exception interrupt masked\n");
+	}
+
+	/* MBI auto-aging events also occur during normal channel retirement. */
+	if (status & ~(GDM2_RX_INTR1_MASK | GDM2_TX_INTR2_MASK |
+		       FE_INT_PSE_EXCEPTION))
+		dev_warn_ratelimited(eth->dev,
+				     "FE interrupt status %#08x\n", status);
+
+	return IRQ_HANDLED;
+}
+
+static int airoha_fe_irq_init(struct platform_device *pdev,
+			      struct airoha_eth *eth)
+{
+	u32 mask = FE_INT_ERROR_MASK;
+	int irq, err;
+
+	/* Keep generations with unverified event maps disabled. */
+	if (!mask)
+		return 0;
+
+	irq = platform_get_irq_byname_optional(pdev, "fe-error");
+	if (irq == -ENXIO) {
+		dev_warn(eth->dev,
+			 "FE error IRQ missing; event monitoring disabled\n");
+		return 0;
+	}
+	if (irq < 0)
+		return dev_err_probe(eth->dev, irq,
+				     "failed to get FE error IRQ\n");
+
+	eth->fe_irq_mask = mask;
+
+	err = request_irq(irq, airoha_fe_irq_handler, 0,
+			  "airoha-fe-error", eth);
+	if (err)
+		return dev_err_probe(eth->dev, err,
+				     "failed to request FE error IRQ\n");
+	eth->fe_irq = irq;
+
+	/* Discard stale status before unmasking the registered handler. */
+	airoha_fe_wr(eth, REG_FE_INT_STATUS, mask);
+	airoha_fe_wr(eth, REG_FE_INT_ENABLE, mask);
+	airoha_fe_rr(eth, REG_FE_INT_ENABLE);
+
+	return 0;
+}
+
+static void airoha_fe_irq_cleanup(struct airoha_eth *eth)
+{
+	if (!eth->fe_irq)
+		return;
+
+	/* Stop and synchronize the handler before it can race the mask write. */
+	disable_irq(eth->fe_irq);
+	airoha_fe_wr(eth, REG_FE_INT_ENABLE, 0);
+	airoha_fe_rr(eth, REG_FE_INT_ENABLE);
+	free_irq(eth->fe_irq, eth);
+	eth->fe_irq = 0;
+}
+
 static int airoha_fe_init(struct airoha_eth *eth)
 {
+	/* No FE event may be unmasked before airoha_fe_irq_init(). */
+	airoha_fe_wr(eth, REG_FE_INT_ENABLE, 0);
+	airoha_fe_rr(eth, REG_FE_INT_ENABLE);
+
 	airoha_fe_maccr_init(eth);
 
 	/* PSE IQ reserve */
@@ -3952,7 +4044,61 @@ static const struct net_device_ops airoha_netdev_ops = {
 	.ndo_setup_tc		= airoha_dev_tc_setup,
 };
 
+/* These counters belong to the FE, rather than to an individual GDM. */
+static const char airoha_fe_irq_names[32][ETH_GSTRING_LEN] = {
+	[8] = "fe_irq_pse_fq_empty",
+	[12] = "fe_irq_tso_bit12",
+	[13] = "fe_irq_tso_bit13",
+	[14] = "fe_irq_tso_bit14",
+	[15] = "fe_irq_tso_bit15",
+	[16] = "fe_irq_gdm2_tx_mbi_mac",
+	[17] = "fe_irq_gdm2_tx_mbi_csr",
+	[18] = "fe_irq_gdm2_tx_mbi_aging",
+	[20] = "fe_irq_gdm2_rx_mbi_csr",
+	[21] = "fe_irq_gdm2_rx_mbi_aging",
+	[22] = "fe_irq_gdm2_rx_fifo_overflow",
+	[23] = "fe_irq_gdm2_rx_gemport_issue",
+	[28] = "fe_irq_pse_exception",
+};
+
+static int airoha_get_sset_count(struct net_device *netdev, int sset)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+
+	if (sset != ETH_SS_STATS)
+		return -EOPNOTSUPP;
+
+	return hweight32(dev->eth->fe_irq_mask);
+}
+
+static void airoha_get_strings(struct net_device *netdev, u32 sset, u8 *data)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+	int i;
+
+	if (sset != ETH_SS_STATS)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(airoha_fe_irq_names); i++)
+		if (dev->eth->fe_irq_mask & BIT(i))
+			ethtool_puts(&data, airoha_fe_irq_names[i]);
+}
+
+static void airoha_get_ethtool_stats(struct net_device *netdev,
+				     struct ethtool_stats *stats, u64 *data)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(airoha_fe_irq_names); i++)
+		if (dev->eth->fe_irq_mask & BIT(i))
+			*data++ = atomic64_read(&dev->eth->fe_irq_stats[i]);
+}
+
 static const struct ethtool_ops airoha_ethtool_ops = {
+	.get_sset_count		= airoha_get_sset_count,
+	.get_strings		= airoha_get_strings,
+	.get_ethtool_stats	= airoha_get_ethtool_stats,
 	.get_drvinfo		= airoha_ethtool_get_drvinfo,
 	.get_eth_mac_stats      = airoha_ethtool_get_mac_stats,
 	.get_rmon_stats		= airoha_ethtool_get_rmon_stats,
@@ -4239,6 +4385,7 @@ static void airoha_eth_cleanup(struct airoha_eth *eth)
 {
 	int i;
 
+	airoha_fe_irq_cleanup(eth);
 	if (test_and_clear_bit(DEV_STATE_NAPI_STARTED, &eth->state)) {
 		for (i = 0; i < ARRAY_SIZE(eth->qdma); i++) {
 			if (eth->qdma[i].eth) {
@@ -4298,6 +4445,8 @@ static int airoha_probe(struct platform_device *pdev)
 		return -EINVAL;
 
 	eth->dev = &pdev->dev;
+	for (i = 0; i < ARRAY_SIZE(eth->fe_irq_stats); i++)
+		atomic64_set(&eth->fe_irq_stats[i], 0);
 	platform_set_drvdata(pdev, eth);
 
 	err = dma_set_mask_and_coherent(eth->dev, DMA_BIT_MASK(32));
@@ -4379,6 +4528,10 @@ static int airoha_probe(struct platform_device *pdev)
 	}
 
 	err = airoha_hw_init(pdev, eth);
+	if (err)
+		goto error;
+
+	err = airoha_fe_irq_init(pdev, eth);
 	if (err)
 		goto error;
 
