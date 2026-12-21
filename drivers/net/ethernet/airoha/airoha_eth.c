@@ -25,6 +25,118 @@
 #include "airoha_regs.h"
 #include "airoha_eth.h"
 
+static unsigned int airoha_qdma_num_channels(struct airoha_eth *eth)
+{
+	return airoha_shared_irq(eth) ? ECONET_NUM_CHANNELS :
+					AIROHA_NUM_QOS_CHANNELS;
+}
+
+static int airoha_qdma_rx_ndesc(struct airoha_qdma *qdma, int ring)
+{
+	if (airoha_shared_irq(qdma->eth)) {
+		switch (ring) {
+		case 0:
+			return 512;
+		case 1:
+			return 256;
+		case 2:
+		case 5:
+		case 6:
+			return 64;
+		case 15:
+			return 128;
+		default:
+			return 16;
+		}
+	}
+
+	switch (ring) {
+	case 0:
+		return 512;
+	case 1:
+		return 1024;
+	case 2:
+	case 11:
+	case 15:
+		return 128;
+	case 5:
+	case 6:
+		return 8;
+	case 3:
+	case 4:
+	case 7 ... 10:
+	case 12 ... 14:
+		return 16;
+	default:
+		return 6;
+	}
+}
+
+static int airoha_qdma_tx_ndesc(struct airoha_qdma *qdma, int ring)
+{
+	if (airoha_shared_irq(qdma->eth))
+		return ring ? 128 : 512;
+
+	switch (ring) {
+	case 0:
+		return 1536;
+	case 1 ... 5:
+		return 128;
+	case 7:
+		return 4096;
+	case 6:
+	default:
+		return 1024;
+	}
+}
+
+static int airoha_qdma_irq_queue_len(struct airoha_qdma *qdma, int ring)
+{
+	if (airoha_shared_irq(qdma->eth))
+		return 1024;
+
+	return IRQ_QUEUE_LEN(ring);
+}
+
+static int airoha_qdma_irq_threshold(struct airoha_qdma *qdma)
+{
+	return airoha_shared_irq(qdma->eth) ? 16 : 1;
+}
+
+static int airoha_qdma_fwd_ndesc(struct airoha_qdma *qdma)
+{
+	return airoha_shared_irq(qdma->eth) ? 256 : HW_DSCP_NUM;
+}
+
+static int airoha_qdma_fwd_threshold(struct airoha_qdma *qdma)
+{
+	return airoha_shared_irq(qdma->eth) ? 32 : 128;
+}
+
+static unsigned int airoha_qdma_fwd_buf_size(struct airoha_qdma *qdma)
+{
+	if (!airoha_shared_irq(qdma->eth) && qdma->id)
+		return AIROHA_MAX_PACKET_SIZE / 2;
+
+	return AIROHA_MAX_PACKET_SIZE;
+}
+
+static inline u32 airoha_desc_read(struct airoha_eth *eth,
+				   const __le32 *field)
+{
+	__le32 raw = READ_ONCE(*field);
+
+	return airoha_shared_irq(eth) ? (__force u32)raw :
+					le32_to_cpu(raw);
+}
+
+static inline void airoha_desc_write(struct airoha_eth *eth,
+				     __le32 *field, u32 val)
+{
+	WRITE_ONCE(*field, airoha_shared_irq(eth) ? (__force __le32)val :
+						   cpu_to_le32(val));
+}
+
 u32 airoha_rr(void __iomem *base, u32 offset)
 {
 	return readl(base + offset);
@@ -1569,18 +1681,19 @@ static void airoha_qdma_cleanup_rx_queue(struct airoha_queue *q)
 
 static int airoha_qdma_init_rx(struct airoha_qdma *qdma)
 {
+	bool shared_irq = airoha_shared_irq(qdma->eth);
 	int i;
 
 	for (i = 0; i < qdma->eth->soc->rx_ring; i++) {
 		int err;
 
-		if (!(RX_DONE_INT_MASK & BIT(i))) {
+		if (!shared_irq && !(RX_DONE_INT_MASK & BIT(i))) {
 			/* rx-queue not binded to irq */
 			continue;
 		}
 
 		err = airoha_qdma_init_rx_queue(&qdma->q_rx[i], qdma,
-						RX_DSCP_NUM(i));
+						airoha_qdma_rx_ndesc(qdma, i));
 		if (err)
 			return err;
 	}
@@ -1891,14 +2004,14 @@ static int airoha_qdma_init_tx(struct airoha_qdma *qdma)
 
 	for (i = 0; i < qdma->eth->soc->tx_irq; i++) {
 		err = airoha_qdma_tx_irq_init(&qdma->q_tx_irq[i], qdma,
-					      IRQ_QUEUE_LEN(i));
+					      airoha_qdma_irq_queue_len(qdma, i));
 		if (err)
 			return err;
 	}
 
 	for (i = 0; i < qdma->eth->soc->tx_ring; i++) {
 		err = airoha_qdma_init_tx_queue(&qdma->q_tx[i], qdma,
-						airoha_tx_dscp_num(i));
+						airoha_qdma_tx_ndesc(qdma, i));
 		if (err)
 			return err;
 	}

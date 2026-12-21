@@ -13,6 +13,7 @@
 #include <linux/etherdevice.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
@@ -36,36 +37,6 @@
 #define AIROHA_RX_LEN(_n)		((_n) - AIROHA_RX_HEADROOM)
 #define HW_DSCP_NUM			2048
 #define IRQ_QUEUE_LEN(_n)		((_n) ? 1024 : 2048)
-static inline u16 airoha_tx_dscp_num(int q)
-{
-	switch (q) {
-	case 0:
-		return 1536;
-	case 1 ... 5:
-		return 128;
-	case 7:
-		return 4096;
-	default:
-		return 1024;
-	}
-}
-#define RX_DSCP_NUM(_n)			\
-	((_n) == 0  ? 512 :		\
-	 (_n) == 1  ? 1024 :		\
-	 (_n) == 2  ? 128 :		\
-	 (_n) == 3  ? 16 :		\
-	 (_n) == 4  ? 16 :		\
-	 (_n) == 5  ? 8 :		\
-	 (_n) == 6  ? 8 :		\
-	 (_n) == 7  ? 16 :		\
-	 (_n) == 8  ? 16 :		\
-	 (_n) == 9  ? 16 :		\
-	 (_n) == 10 ? 16 :		\
-	 (_n) == 11 ? 128 :		\
-	 (_n) == 12 ? 16 :		\
-	 (_n) == 13 ? 16 :		\
-	 (_n) == 14 ? 16 :		\
-	 (_n) == 15 ? 128 : 6)
 
 #define AIROHA_LRO_PAGE_ORDER			get_order(SZ_16K)
 #define AIROHA_MAX_NUM_LRO_QUEUES		8
@@ -96,6 +67,8 @@ static inline u16 airoha_tx_dscp_num(int q)
 #define PPE_DRAM_NUM_ENTRIES		(16 * 1024)
 #define PPE_ENTRY_SIZE			80
 #define AIROHA_FOE_ENTRY_WORDS		(PPE_ENTRY_SIZE / sizeof(u32))
+
+#define OFFLOAD_FAST_TXRING_IDX		7
 
 #define OFFLOAD_FAST_TXRING_IDX		7
 
@@ -263,8 +236,6 @@ struct airoha_queue {
 	spinlock_t lock;
 	struct airoha_queue_entry *entry;
 	struct airoha_qdma_desc *desc;
-	u16 head;
-	u16 tail;
 
 	int queued;
 	int ndesc;
@@ -272,14 +243,26 @@ struct airoha_queue {
 	int buf_size;
 	bool txq_stopped;
 	bool flushing;
+	struct net_device *stopped_dev;
 
 	struct napi_struct napi;
 	struct page_pool *page_pool;
-	struct sk_buff *skb;
-	__le32 rx_ctrl;
-	__le32 rx_msg[4];
-
 	struct list_head tx_list;
+
+	union {
+		struct {
+			u16 head;
+			u16 tail;
+			struct sk_buff *skb;
+			__le32 rx_ctrl;
+			__le32 rx_msg[4];
+		};
+		struct {
+			/* Last RX descriptor returned to DMA, and next to consume. */
+			u16 cpu_i;
+			u16 next_i;
+		} legacy;
+	};
 };
 
 struct airoha_tx_irq_queue {
@@ -680,18 +663,32 @@ struct airoha_wdma_info {
 	 ((_n) == 1) ? RX_IRQ1_BANK_PIN_MASK :	\
 	 RX_IRQ0_BANK_PIN_MASK)
 
+#define ECONET_NUM_QUEUES		8
+#define ECONET_NUM_CHANNELS		32
+#define ECONET_MAX_QDMA_IRQS		4
+#define ECONET_QDMA_IRQ_REGS		3
+
+#define EN751627_QDMA_INT_STATUS1_OFFSET	0x700
+#define EN751627_QDMA_INT_STATUS2_OFFSET	0x704
+#define EN751627_QDMA_INT_ENABLE_BASE		0x704
+#define EN751627_QDMA_INT_ENABLE_STRIDE		0x0c
+
 struct airoha_irq_bank {
 	struct airoha_qdma *qdma;
 
 	/* protect concurrent irqmask accesses */
 	spinlock_t irq_lock;
 	u32 irqmask[QDMA_INT_REG_MAX];
+	u32 __iomem *mask_reg[QDMA_INT_REG_MAX];
+	u32 __iomem *status_reg[QDMA_INT_REG_MAX];
 	int irq;
 };
 
 struct airoha_qdma {
 	struct airoha_eth *eth;
 	void __iomem *regs;
+	u8 id;
+	u8 num_channels;
 
 	int users;
 
@@ -704,7 +701,11 @@ struct airoha_qdma {
 
 	DECLARE_BITMAP(qos_channel_map, AIROHA_NUM_QOS_CHANNELS);
 
+	/* Legacy DMA start/stop serialization. */
+	struct mutex legacy_lock;
 	struct reserved_mem *fwd_mem;
+	int num_fwd_descs;
+	u32 fwd_buf_size;
 	u8 rx_coal_frames;
 	u8 rx_coal_ticks;
 };
@@ -885,6 +886,11 @@ static inline bool airoha_is_7552(const struct airoha_eth *eth)
 	return eth->soc->version == 0x7552;
 }
 
+static inline bool airoha_is_751627(const struct airoha_eth *eth)
+{
+	return eth->soc->version == 0x751627;
+}
+
 static inline bool airoha_is_7580(const struct airoha_eth *eth)
 {
 	return eth->soc->version == 0x7580;
@@ -892,7 +898,12 @@ static inline bool airoha_is_7580(const struct airoha_eth *eth)
 
 static inline bool airoha_is_econet(const struct airoha_eth *eth)
 {
-	return airoha_is_7580(eth);
+	return airoha_is_751627(eth) || airoha_is_7580(eth);
+}
+
+static inline bool airoha_shared_irq(const struct airoha_eth *eth)
+{
+	return airoha_is_751627(eth);
 }
 
 static inline bool airoha_is_en7580_xsi(struct airoha_gdm_dev *dev)
