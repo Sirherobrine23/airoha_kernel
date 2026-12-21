@@ -557,6 +557,7 @@ static void airoha_fe_lro_disable(struct airoha_eth *eth, int qdma_id)
 		airoha_fe_clear(eth, REG_CDM_LRO_EN(id),
 				EN7523_LRO_RXQ_EN_MASK |
 				EN7523_LRO_ALL_RXQ_MASK);
+		airoha_ppe_lro_flush(eth, qdma_id);
 	} else {
 		airoha_fe_clear(eth, REG_CDM_LRO_EN(id), LRO_RXQ_EN_MASK);
 		for (i = 0; i < AIROHA_MAX_NUM_LRO_QUEUES; i++)
@@ -1170,6 +1171,19 @@ airoha_qdma_rx_frame_desc(struct airoha_queue *q,
 	return frame_desc;
 }
 
+static bool airoha_qdma_should_check_ppe_skb(struct airoha_eth *eth,
+					     u32 reason)
+{
+	if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+		return true;
+
+	if (!airoha_is_7523(eth))
+		return false;
+
+	return reason == PPE_CPU_REASON_HIT_UNBIND ||
+	       reason == PPE_CPU_REASON_FOE_UNHIT;
+}
+
 static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 {
 	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
@@ -1280,14 +1294,19 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 			reason = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
 		}
 
-		if (airoha_qdma_foe_entry_is_valid(eth, hash))
+		if (airoha_qdma_foe_entry_is_valid(eth, hash)) {
+			if (airoha_is_7523(eth) && eth->ppe &&
+			    airoha_qdma_should_check_ppe_skb(eth, reason))
+				airoha_ppe_check_lro(q->qdma, q->skb, hash);
+
 			skb_set_hash(q->skb, jhash_1word(hash, 0),
 				     PKT_HASH_TYPE_L4);
 
-		if (eth->ppe &&
-		    reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
-			airoha_ppe_check_skb(&eth->ppe->dev, q->skb, hash,
-					     false);
+			if (eth->ppe &&
+			    airoha_qdma_should_check_ppe_skb(eth, reason))
+				airoha_ppe_check_skb(&eth->ppe->dev, q->skb,
+						     hash, false);
+		}
 
 		done++;
 		napi_gro_receive(&q->napi, q->skb);
@@ -5230,11 +5249,14 @@ static const struct airoha_eth_soc_data en7523_soc_data = {
 	.version = 0x7523,
 	.xsi_rsts_names = en7523_xsi_rsts_names,
 	.num_xsi_rsts = ARRAY_SIZE(en7523_xsi_rsts_names),
+	.num_ppe = 1,
 	.rx_ring = 16,
 	.tx_ring = 8,
 	.tx_irq = 2,
 	.irq_banks = 2,
 	.max_gdm_ports = 3,
+	.ppe_sram_entries = 512,
+	.ppe_version = AIROHA_FOE_V2,
 	.ops = {
 		.get_sport = airoha_en7523_get_sport,
 		.get_vip_port = airoha_en7523_get_vip_port,

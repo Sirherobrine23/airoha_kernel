@@ -13,6 +13,8 @@
 #include <linux/workqueue.h>
 
 enum {
+	PPE_CPU_REASON_FOE_UNHIT = 0x0d,
+	PPE_CPU_REASON_HIT_UNBIND = 0x0e,
 	PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED = 0x0f,
 };
 
