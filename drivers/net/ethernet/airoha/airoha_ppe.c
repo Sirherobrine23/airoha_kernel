@@ -593,19 +593,66 @@ err_out:
 	return err;
 }
 
-static int airoha_get_dsa_port(struct net_device **dev)
+static int airoha_get_dsa_port_info(struct net_device **dev,
+				    bool *passthrough)
 {
 #if IS_ENABLED(CONFIG_NET_DSA)
-	struct dsa_port *dp = dsa_port_from_netdev(*dev);
+	struct dsa_port *dp;
 
+	if (!*dev)
+		return -ENODEV;
+
+	dp = dsa_port_from_netdev(*dev);
 	if (IS_ERR(dp))
 		return -ENODEV;
 
+	if (passthrough)
+		*passthrough = dp->ds->index != 0;
 	*dev = dsa_port_to_conduit(dp);
 	return dp->index;
 #else
+	if (passthrough)
+		*passthrough = false;
 	return -ENODEV;
 #endif
+}
+
+static void airoha_foe_v1_entry_set_pse_port(struct airoha_foe_entry *entry,
+					     u8 port)
+{
+	u32 *ib2 = airoha_foe_v1_ib2(entry);
+
+	*ib2 &= ~(AIROHA_FOE_V1_IB2_PSE_PORT | AIROHA_FOE_V1_IB2_PSE_QOS);
+	*ib2 |= FIELD_PREP(AIROHA_FOE_V1_IB2_PSE_PORT, port);
+	if (port == AIROHA_FOE_V1_FP_QDMA_LAN)
+		*ib2 |= AIROHA_FOE_V1_IB2_PSE_QOS;
+}
+
+static void airoha_foe_v1_entry_set_queue(struct airoha_foe_entry *entry,
+					  u8 queue)
+{
+	u32 *ib2 = airoha_foe_v1_ib2(entry);
+
+	*ib2 &= ~AIROHA_FOE_V1_IB2_QID;
+	*ib2 |= FIELD_PREP(AIROHA_FOE_V1_IB2_QID, queue);
+}
+
+static void airoha_foe_v1_entry_set_dsa(struct airoha_foe_entry *entry,
+					int port, bool passthrough)
+{
+	u32 etype = BIT(port) & GENMASK(5, 0);
+
+	if (passthrough)
+		etype |= BIT(7);
+	if (!(entry->ib1 & AIROHA_FOE_V1_IB1_BIND_VLAN_LAYER))
+		entry->ib1 |= FIELD_PREP(AIROHA_FOE_V1_IB1_BIND_VLAN_LAYER, 1);
+	else
+		etype |= BIT(8);
+
+	airoha_foe_v1_l2_set(entry, 0, AIROHA_FOE_L2_ETYPE, etype);
+	if (!(etype & BIT(8)))
+		airoha_foe_v1_l2_set(entry, 0, AIROHA_FOE_L2_VLAN1, 0);
+	entry->ib1 &= ~AIROHA_FOE_V1_IB1_BIND_VLAN_TAG;
 }
 
 static void airoha_ppe_foe_set_bridge_addrs(struct airoha_foe_bridge *br,
@@ -799,10 +846,13 @@ static int airoha_ppe_foe_entry_set_ipv4_tuple(struct airoha_foe_entry *hwe,
 	t->src_ip = be32_to_cpu(data->v4.src_addr);
 	t->dest_ip = be32_to_cpu(data->v4.dst_addr);
 
-	if (type != PPE_PKT_TYPE_IPV4_ROUTE) {
-		t->src_port = be16_to_cpu(data->src_port);
-		t->dest_port = be16_to_cpu(data->dst_port);
-	}
+	/* Build the word explicitly: the u16 pair is swapped on big-endian. */
+	if (type != PPE_PKT_TYPE_IPV4_ROUTE)
+		t->ports =
+			FIELD_PREP(AIROHA_FOE_PORTS_SPORT,
+				   be16_to_cpu(data->src_port)) |
+			FIELD_PREP(AIROHA_FOE_PORTS_DPORT,
+				   be16_to_cpu(data->dst_port));
 
 	return 0;
 }
@@ -817,8 +867,11 @@ static int airoha_ppe_foe_entry_set_ipv6_tuple(struct airoha_foe_entry *hwe,
 	switch (type) {
 	case PPE_PKT_TYPE_IPV6_ROUTE_5T:
 	case PPE_PKT_TYPE_IPV6_6RD:
-		hwe->ipv6.src_port = be16_to_cpu(data->src_port);
-		hwe->ipv6.dest_port = be16_to_cpu(data->dst_port);
+		hwe->ipv6.ports =
+			FIELD_PREP(AIROHA_FOE_PORTS_SPORT,
+				   be16_to_cpu(data->src_port)) |
+			FIELD_PREP(AIROHA_FOE_PORTS_DPORT,
+				   be16_to_cpu(data->dst_port));
 		fallthrough;
 	case PPE_PKT_TYPE_IPV6_ROUTE_3T:
 		src = hwe->ipv6.src_ip;
@@ -1549,8 +1602,11 @@ airoha_ppe_ipv4_tuple_match(const struct airoha_foe_ipv4_tuple *foe,
 	if (!with_ports)
 		return true;
 
-	return skb->has_ports && foe->src_port == skb->src_port &&
-	       foe->dest_port == skb->dst_port;
+	return skb->has_ports &&
+	       FIELD_GET(AIROHA_FOE_PORTS_SPORT, foe->ports) ==
+	       skb->src_port &&
+	       FIELD_GET(AIROHA_FOE_PORTS_DPORT, foe->ports) ==
+	       skb->dst_port;
 }
 
 static bool
@@ -1573,8 +1629,11 @@ airoha_ppe_ipv6_tuple_match(const struct airoha_foe_ipv6 *foe,
 	if (!with_ports)
 		return true;
 
-	return skb->has_ports && foe->src_port == skb->src_port &&
-	       foe->dest_port == skb->dst_port;
+	return skb->has_ports &&
+	       FIELD_GET(AIROHA_FOE_PORTS_SPORT, foe->ports) ==
+	       skb->src_port &&
+	       FIELD_GET(AIROHA_FOE_PORTS_DPORT, foe->ports) ==
+	       skb->dst_port;
 }
 
 static bool airoha_ppe_lro_local_socket(struct net_device *dev,
