@@ -45,8 +45,10 @@ static const char *airoha_ppe_debugfs_state_name(u32 state)
 }
 
 static void airoha_debugfs_ppe_print_tuple(struct seq_file *m,
-					   void *src_addr, void *dest_addr,
-					   u16 *src_port, u16 *dest_port,
+					   const void *src_addr,
+					   const void *dest_addr,
+					   const u16 *src_port,
+					   const u16 *dest_port,
 					   bool ipv6)
 {
 	__be32 n_addr[IPV6_ADDR_WORDS];
@@ -72,23 +74,139 @@ static void airoha_debugfs_ppe_print_tuple(struct seq_file *m,
 		seq_printf(m, ":%d", *dest_port);
 }
 
+static void airoha_debugfs_ppe_print_tuples(struct seq_file *m,
+					    const struct airoha_foe_entry *hwe,
+					    u32 type, bool v1)
+{
+	const void *src_addr = NULL, *dest_addr = NULL;
+	const u16 *src_port = NULL, *dest_port = NULL;
+	bool ipv6 = false;
+	u16 sport, dport;
+
+	switch (type) {
+	case PPE_PKT_TYPE_IPV4_HNAPT:
+	case PPE_PKT_TYPE_IPV4_DSLITE:
+		sport = FIELD_GET(AIROHA_FOE_PORTS_SPORT,
+				  hwe->ipv4.orig_tuple.ports);
+		dport = FIELD_GET(AIROHA_FOE_PORTS_DPORT,
+				  hwe->ipv4.orig_tuple.ports);
+		src_port = &sport;
+		dest_port = &dport;
+		fallthrough;
+	case PPE_PKT_TYPE_IPV4_ROUTE:
+		if (v1) {
+			sport = FIELD_GET(AIROHA_FOE_PORTS_SPORT,
+					  hwe->ipv4.orig_tuple.ports);
+			dport = FIELD_GET(AIROHA_FOE_PORTS_DPORT,
+					  hwe->ipv4.orig_tuple.ports);
+			src_port = &sport;
+			dest_port = &dport;
+		}
+		src_addr = &hwe->ipv4.orig_tuple.src_ip;
+		dest_addr = &hwe->ipv4.orig_tuple.dest_ip;
+		break;
+	case PPE_PKT_TYPE_IPV6_ROUTE_5T:
+		sport = FIELD_GET(AIROHA_FOE_PORTS_SPORT, hwe->ipv6.ports);
+		dport = FIELD_GET(AIROHA_FOE_PORTS_DPORT, hwe->ipv6.ports);
+		src_port = &sport;
+		dest_port = &dport;
+		fallthrough;
+	case PPE_PKT_TYPE_IPV6_ROUTE_3T:
+	case PPE_PKT_TYPE_IPV6_6RD:
+		src_addr = hwe->ipv6.src_ip;
+		dest_addr = hwe->ipv6.dest_ip;
+		ipv6 = true;
+		break;
+	default:
+		break;
+	}
+
+	if (src_addr && dest_addr) {
+		seq_puts(m, " orig=");
+		airoha_debugfs_ppe_print_tuple(m, src_addr, dest_addr,
+					       src_port, dest_port, ipv6);
+	}
+
+	switch (type) {
+	case PPE_PKT_TYPE_IPV4_HNAPT:
+	case PPE_PKT_TYPE_IPV4_DSLITE:
+	case PPE_PKT_TYPE_IPV4_ROUTE:
+		if (type == PPE_PKT_TYPE_IPV4_ROUTE && !v1)
+			break;
+		sport = FIELD_GET(AIROHA_FOE_PORTS_SPORT,
+				  hwe->ipv4.new_tuple.ports);
+		dport = FIELD_GET(AIROHA_FOE_PORTS_DPORT,
+				  hwe->ipv4.new_tuple.ports);
+		seq_puts(m, " new=");
+		airoha_debugfs_ppe_print_tuple(m, &hwe->ipv4.new_tuple.src_ip,
+					       &hwe->ipv4.new_tuple.dest_ip,
+					       &sport, &dport, false);
+		break;
+	default:
+		break;
+	}
+}
+
+static void
+airoha_ppe_v1_debugfs_print_entry(struct seq_file *m,
+				  const struct airoha_foe_entry *entry)
+{
+	u32 type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1);
+	u8 src[ETH_ALEN], dest[ETH_ALEN];
+	const u32 *l2;
+	u32 ib2, data;
+
+	if (type != PPE_PKT_TYPE_IPV4_HNAPT &&
+	    type != PPE_PKT_TYPE_IPV4_ROUTE &&
+	    type != PPE_PKT_TYPE_IPV6_ROUTE_5T) {
+		seq_printf(m, " ib1=%08x", entry->ib1);
+		return;
+	}
+
+	airoha_debugfs_ppe_print_tuples(m, entry, type, true);
+
+	l2 = &entry->words[airoha_foe_v1_l2_word(entry)];
+	ib2 = entry->words[airoha_foe_v1_ib2_word(entry)];
+	data = entry->words[airoha_foe_v1_data_word(entry)];
+
+	*(__be32 *)&dest[0] = cpu_to_be32(l2[1]);
+	*(__be16 *)&dest[4] = cpu_to_be16(FIELD_GET(AIROHA_FOE_L2_DMAC_LO,
+						    l2[2]));
+	*(__be32 *)&src[0] = cpu_to_be32(l2[3]);
+	*(__be16 *)&src[4] = cpu_to_be16(FIELD_GET(AIROHA_FOE_L2_SMAC_LO,
+						   l2[4]));
+
+	seq_printf(m, " eth=%pM->%pM etype=%04lx vlan=%lu,%lu pppoe=%lu",
+		   src, dest,
+		   FIELD_GET(AIROHA_FOE_L2_ETYPE, l2[0]),
+		   FIELD_GET(AIROHA_FOE_L2_VLAN1, l2[0]),
+		   FIELD_GET(AIROHA_FOE_L2_VLAN2, l2[2]),
+		   FIELD_GET(AIROHA_FOE_L2_PPPOE_ID, l2[4]));
+	seq_printf(m, " act_dp=%lu tsid=%lu ch=%lu fp=%lu fqos=%d qid=%lu",
+		   FIELD_GET(AIROHA_FOE_V1_ACTDP, data),
+		   FIELD_GET(AIROHA_FOE_V1_SHAPER_ID, data),
+		   FIELD_GET(AIROHA_FOE_V1_CHANNEL, data),
+		   FIELD_GET(AIROHA_FOE_V1_IB2_PSE_PORT, ib2),
+		   !!(ib2 & AIROHA_FOE_V1_IB2_PSE_QOS),
+		   FIELD_GET(AIROHA_FOE_V1_IB2_QID, ib2));
+	seq_printf(m, " ib1=%08x ib2=%08x", entry->ib1, ib2);
+}
+
 static int airoha_ppe_debugfs_foe_show(struct seq_file *m, void *private,
 				       bool bind)
 {
 	struct airoha_ppe *ppe = m->private;
+	bool v1 = !!(ppe->eth->soc->ppe_version & AIROHA_FOE_V1);
 	u32 ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
 	u32 i;
 
 	for (i = 0; i < ppe_num_entries; i++) {
-		void *src_addr = NULL, *dest_addr = NULL;
-		u16 *src_port = NULL, *dest_port = NULL;
 		struct airoha_foe_mac_info_common *l2;
 		unsigned char h_source[ETH_ALEN] = {};
 		struct airoha_foe_stats64 stats = {};
 		unsigned char h_dest[ETH_ALEN];
 		struct airoha_foe_entry entry, *hwe = &entry;
 		u32 type, state, ib2, data;
-		bool ipv6 = false;
 
 		if (airoha_ppe_debugfs_read_entry(ppe, i, hwe))
 			continue;
@@ -105,51 +223,13 @@ static int airoha_ppe_debugfs_foe_show(struct seq_file *m, void *private,
 			   airoha_ppe_debugfs_state_name(state),
 			   airoha_ppe_debugfs_type_name(type));
 
-		switch (type) {
-		case PPE_PKT_TYPE_IPV4_HNAPT:
-		case PPE_PKT_TYPE_IPV4_DSLITE:
-			src_port = &hwe->ipv4.orig_tuple.src_port;
-			dest_port = &hwe->ipv4.orig_tuple.dest_port;
-			fallthrough;
-		case PPE_PKT_TYPE_IPV4_ROUTE:
-			src_addr = &hwe->ipv4.orig_tuple.src_ip;
-			dest_addr = &hwe->ipv4.orig_tuple.dest_ip;
-			break;
-		case PPE_PKT_TYPE_IPV6_ROUTE_5T:
-			src_port = &hwe->ipv6.src_port;
-			dest_port = &hwe->ipv6.dest_port;
-			fallthrough;
-		case PPE_PKT_TYPE_IPV6_ROUTE_3T:
-		case PPE_PKT_TYPE_IPV6_6RD:
-			src_addr = &hwe->ipv6.src_ip;
-			dest_addr = &hwe->ipv6.dest_ip;
-			ipv6 = true;
-			break;
-		default:
-			break;
+		if (v1) {
+			airoha_ppe_v1_debugfs_print_entry(m, hwe);
+			seq_putc(m, '\n');
+			continue;
 		}
 
-		if (src_addr && dest_addr) {
-			seq_puts(m, " orig=");
-			airoha_debugfs_ppe_print_tuple(m, src_addr, dest_addr,
-						       src_port, dest_port, ipv6);
-		}
-
-		switch (type) {
-		case PPE_PKT_TYPE_IPV4_HNAPT:
-		case PPE_PKT_TYPE_IPV4_DSLITE:
-			src_port = &hwe->ipv4.new_tuple.src_port;
-			dest_port = &hwe->ipv4.new_tuple.dest_port;
-			src_addr = &hwe->ipv4.new_tuple.src_ip;
-			dest_addr = &hwe->ipv4.new_tuple.dest_ip;
-			seq_puts(m, " new=");
-			airoha_debugfs_ppe_print_tuple(m, src_addr, dest_addr,
-						       src_port, dest_port,
-						       ipv6);
-			break;
-		default:
-			break;
-		}
+		airoha_debugfs_ppe_print_tuples(m, hwe, type, false);
 
 		if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
 			data = airoha_foe_ipv6_data(ppe->eth, hwe);
@@ -237,6 +317,7 @@ static int airoha_ppe_debugfs_flows_show(struct seq_file *m, void *private)
 {
 	struct airoha_ppe_flow_snapshot *snapshot;
 	struct airoha_ppe *ppe = m->private;
+	bool v1 = !!(ppe->eth->soc->ppe_version & AIROHA_FOE_V1);
 	u32 count, i;
 	int err;
 
@@ -254,6 +335,12 @@ static int airoha_ppe_debugfs_flows_show(struct seq_file *m, void *private)
 			   snapshot[i].cookie, snapshot[i].hash,
 			   airoha_ppe_debugfs_state_name(state),
 			   airoha_ppe_debugfs_type_name(type), snapshot[i].type);
+
+		if (v1) {
+			airoha_ppe_v1_debugfs_print_entry(m, entry);
+			seq_putc(m, '\n');
+			continue;
+		}
 
 		if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
 			ib2 = airoha_foe_ipv6_ib2(ppe->eth, entry);
@@ -286,6 +373,7 @@ static int airoha_ppe_debugfs_regs_show(struct seq_file *m, void *private)
 	static const struct {
 		const char *name;
 		u32 reg;
+		bool v2_only;
 	} regs[] = {
 		{ "GLO_CFG", REG_PPE_GLO_CFG(0) },
 		{ "FLOW_CFG", REG_PPE_PPE_FLOW_CFG(0) },
@@ -302,32 +390,54 @@ static int airoha_ppe_debugfs_regs_show(struct seq_file *m, void *private)
 		{ "BND_AGE1", REG_PPE_BND_AGE1(0) },
 		{ "HASH_SEED", REG_PPE_HASH_SEED(0) },
 		{ "DFT_CPORT", REG_PPE_DFT_CPORT_BASE(0) },
-		{ "TB_HASH_CFG", REG_PPE_TB_HASH_CFG(0) },
+		{ "TB_HASH_CFG", REG_PPE_TB_HASH_CFG(0), true },
 		{ "VPM_TPID", REG_PPE_VPM_TPID(0) },
-		{ "RAM_CTRL", REG_PPE_RAM_CTRL(0) },
+		{ "RAM_CTRL", REG_PPE_RAM_CTRL(0), true },
 	};
 	struct airoha_ppe *ppe = m->private;
 	struct airoha_eth *eth = ppe->eth;
+	bool v1 = !!(eth->soc->ppe_version & AIROHA_FOE_V1);
 	unsigned int i, j;
 
 	seq_printf(m, "flows=%d\n", atomic_read(&eth->flow_table.nelems));
 	seq_printf(m, "offload_setup_done=%u\n",
 		   READ_ONCE(ppe->offload_setup_done));
+	if (v1) {
+		seq_printf(m, "rx_multicast_skip=%u\n",
+			   READ_ONCE(ppe->v1.rx_multicast_skip));
+		seq_printf(m, "rx_keepalive=%u\n",
+			   READ_ONCE(ppe->v1.rx_keepalive));
+		seq_printf(m, "l2_subflows=%u\n",
+			   READ_ONCE(ppe->v1.l2_subflows));
+		seq_printf(m, "l2_subflow_full=%u\n",
+			   READ_ONCE(ppe->v1.l2_subflow_full));
+		seq_printf(m, "l2_lookups=%u\n",
+			   READ_ONCE(ppe->v1.l2_lookups));
+		seq_printf(m, "l2_misses=%u\n", READ_ONCE(ppe->v1.l2_misses));
+	}
 	seq_printf(m, "foe_cpu=%p\n", ppe->foe);
 	seq_printf(m, "foe_dma=%pad\n", &ppe->foe_dma);
 	seq_printf(m, "foe_entries=%u\n", airoha_ppe_get_total_num_entries(ppe));
-	seq_printf(m, "ppe_count=%u\n", eth->soc->num_ppe);
-	seq_printf(m, "sram_entries_per_ppe=%u\n",
-		   eth->soc->ppe_sram_entries);
+	if (!v1) {
+		seq_printf(m, "ppe_count=%u\n", eth->soc->num_ppe);
+		seq_printf(m, "sram_entries_per_ppe=%u\n",
+			   eth->soc->ppe_sram_entries);
+	}
 
 	for (i = 0; i < eth->soc->num_ppe; i++) {
 		u32 offset = REG_PPE_GLO_CFG(i) - REG_PPE_GLO_CFG(0);
 
 		seq_printf(m, "[ppe%u]\n", i);
-		for (j = 0; j < ARRAY_SIZE(regs); j++)
+		for (j = 0; j < ARRAY_SIZE(regs); j++) {
+			if (v1 && regs[j].v2_only)
+				continue;
 			seq_printf(m, "%s=%08x\n", regs[j].name,
 				   airoha_fe_rr(eth, regs[j].reg + offset));
+		}
 	}
+	if (v1)
+		seq_printf(m, "CACHE_GATE=%08x\n",
+			   airoha_fe_rr(eth, REG_PPE_CACHE_GATE));
 	for (i = 1; i <= eth->soc->max_gdm_ports; i++)
 		seq_printf(m, "GDM%u_FWD_CFG=%08x\n", i,
 			   airoha_fe_rr(eth, REG_GDM_FWD_CFG(i)));

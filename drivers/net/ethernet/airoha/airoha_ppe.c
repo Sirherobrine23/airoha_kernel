@@ -1308,7 +1308,17 @@ static int airoha_ppe_foe_read_entry_locked(struct airoha_ppe *ppe,
 int airoha_ppe_debugfs_read_entry(struct airoha_ppe *ppe, u32 index,
 				  struct airoha_foe_entry *entry)
 {
-	int err;
+	int err = 0;
+
+	if (ppe->eth->soc->ppe_version & AIROHA_FOE_V1) {
+		if (index >= PPE_DRAM_NUM_ENTRIES)
+			return -EINVAL;
+
+		spin_lock_bh(&ppe_lock);
+		airoha_ppe_v1_read_entry(ppe, index, entry);
+		spin_unlock_bh(&ppe_lock);
+		return 0;
+	}
 
 	if (index >= airoha_ppe_get_total_num_entries(ppe))
 		return -EINVAL;
@@ -1336,6 +1346,35 @@ int airoha_ppe_debugfs_get_flows(struct airoha_ppe *ppe,
 	if (!rtnl_trylock())
 		return -EBUSY;
 	mutex_lock(&flow_offload_mutex);
+
+	if (eth->soc->ppe_version & AIROHA_FOE_V1) {
+		capacity = 0;
+		spin_lock_bh(&ppe_lock);
+		hlist_for_each_entry(flow, &ppe->pending_flows, v1_list)
+			capacity++;
+		if (!capacity) {
+			spin_unlock_bh(&ppe_lock);
+			goto out_unlock;
+		}
+		entries = kvcalloc(capacity, sizeof(*entries), GFP_ATOMIC);
+		if (!entries) {
+			spin_unlock_bh(&ppe_lock);
+			err = -ENOMEM;
+			goto out_unlock;
+		}
+		hlist_for_each_entry(flow, &ppe->pending_flows, v1_list) {
+			entries[n].cookie = flow->cookie;
+			entries[n].hash = flow->hash;
+			entries[n].type = flow->type;
+			memcpy(&entries[n].data, &flow->data,
+			       sizeof(flow->data));
+			n++;
+		}
+		spin_unlock_bh(&ppe_lock);
+		*snapshot = entries;
+		*count = n;
+		goto out_unlock;
+	}
 
 	capacity = atomic_read(&eth->flow_table.nelems);
 	if (!capacity)
