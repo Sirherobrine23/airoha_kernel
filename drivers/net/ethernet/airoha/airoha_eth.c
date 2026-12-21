@@ -1609,44 +1609,87 @@ static void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
 	}
 }
 
+/* QDMA consumes the raw bus address of the reserved payload region. */
+static int airoha_qdma_get_fwd_mem(struct airoha_eth *eth, int id)
+{
+	struct device_node *node = eth->dev->of_node, *np;
+	struct reserved_mem *rmem;
+	const char *name = id ? "qdma1-buf" : "qdma0-buf";
+	int index;
+
+	index = of_property_match_string(node, "memory-region-names", name);
+	if (index < 0)
+		return 0;
+
+	np = of_parse_phandle(node, "memory-region", index);
+	if (!np)
+		return dev_err_probe(eth->dev, -EINVAL,
+				     "invalid %s phandle\n", name);
+
+	rmem = of_reserved_mem_lookup(np);
+	of_node_put(np);
+	if (!rmem)
+		return dev_err_probe(eth->dev, -EINVAL,
+				     "invalid %s reserved memory\n", name);
+
+	if (!rmem->size || upper_32_bits(rmem->base) ||
+	    rmem->size - 1 > U32_MAX - rmem->base)
+		return dev_err_probe(eth->dev, -ERANGE,
+				     "%s must be below 4 GiB\n", name);
+
+	eth->qdma[id].fwd_mem = rmem;
+
+	return 0;
+}
+
+static int airoha_qdma_get_fwd_regions(struct airoha_eth *eth)
+{
+	struct reserved_mem *lan, *wan;
+	int i, err;
+
+	for (i = 0; i < AIROHA_MAX_NUM_QDMA; i++) {
+		err = airoha_qdma_get_fwd_mem(eth, i);
+		if (err)
+			return err;
+	}
+
+	lan = eth->qdma[0].fwd_mem;
+	wan = eth->qdma[1].fwd_mem;
+	if (lan && wan && (u64)lan->base < (u64)wan->base + wan->size &&
+	    (u64)wan->base < (u64)lan->base + lan->size)
+		return dev_err_probe(eth->dev, -EINVAL,
+				     "overlapping QDMA memory-regions\n");
+
+	return 0;
+}
+
 static int airoha_qdma_init_hfwd_queues(struct airoha_qdma *qdma)
 {
-	int size, index, num_desc = HW_DSCP_NUM;
+	int size, num_desc = HW_DSCP_NUM;
+	struct reserved_mem *rmem = qdma->fwd_mem;
 	struct airoha_eth *eth = qdma->eth;
 	int id = qdma - &eth->qdma[0];
 	u32 status, buf_size;
 	dma_addr_t dma_addr;
-	const char *name;
-
-	name = devm_kasprintf(eth->dev, GFP_KERNEL, "qdma%d-buf", id);
-	if (!name)
-		return -ENOMEM;
 
 	buf_size = id ? AIROHA_MAX_PACKET_SIZE / 2 : AIROHA_MAX_PACKET_SIZE;
-	index = of_property_match_string(eth->dev->of_node,
-					 "memory-region-names", name);
-	if (index >= 0) {
-		struct reserved_mem *rmem;
-		struct device_node *np;
+	if (rmem) {
+		u64 count;
 
-		/* Consume reserved memory for hw forwarding buffers queue if
-		 * available in the DTS
-		 */
-		np = of_parse_phandle(eth->dev->of_node, "memory-region",
-				      index);
-		if (!np)
-			return -ENODEV;
+		if (!IS_ALIGNED(rmem->base, buf_size) ||
+		    !IS_ALIGNED(rmem->size, buf_size))
+			return dev_err_probe(eth->dev, -EINVAL,
+					     "unaligned QDMA%d memory-region\n",
+					     id);
 
-		rmem = of_reserved_mem_lookup(np);
-		of_node_put(np);
-		if (!rmem)
-			return -ENODEV;
+		count = div_u64(rmem->size, buf_size);
+		if (!count || count > FIELD_MAX(HW_FWD_DESC_NUM_MASK))
+			return dev_err_probe(eth->dev, -ERANGE,
+					     "invalid QDMA%d HWFWD descriptor count\n",
+					     id);
 
 		dma_addr = rmem->base;
-		/* Compute the number of hw descriptors according to the
-		 * reserved memory size and the payload buffer size
-		 */
-		num_desc = div_u64(rmem->size, buf_size);
+		num_desc = count;
 	} else {
 		size = buf_size * num_desc;
 		if (!dmam_alloc_coherent(eth->dev, size, &dma_addr,
@@ -1885,14 +1928,21 @@ static int airoha_qdma_init_irq_banks(struct platform_device *pdev,
 	for (i = 0; i < eth->soc->irq_banks; i++) {
 		struct airoha_irq_bank *irq_bank = &qdma->irq_banks[i];
 		int err, irq_index = 4 * id + i;
+		char irq_name[16];
 		const char *name;
 
 		spin_lock_init(&irq_bank->irq_lock);
 		irq_bank->qdma = qdma;
 
-		irq_bank->irq = platform_get_irq(pdev, irq_index);
+		snprintf(irq_name, sizeof(irq_name), "%s%d",
+			 id ? "wan" : "lan", i);
+		irq_bank->irq = platform_get_irq_byname_optional(pdev, irq_name);
+		if (irq_bank->irq == -ENXIO)
+			irq_bank->irq = platform_get_irq(pdev, irq_index);
 		if (irq_bank->irq < 0)
-			return irq_bank->irq;
+			return dev_err_probe(eth->dev, irq_bank->irq,
+					     "failed to get QDMA%d IRQ bank %d (%s)\n",
+					     id, i, irq_name);
 
 		name = devm_kasprintf(eth->dev, GFP_KERNEL,
 				      KBUILD_MODNAME ".%d", irq_index);
@@ -1960,6 +2010,9 @@ static void airoha_qdma_cleanup(struct airoha_eth *eth,
 {
 	int i;
 
+	if (!qdma->eth)
+		return;
+
 	if (test_bit(DEV_STATE_INITIALIZED, &eth->state)) {
 		u32 status;
 
@@ -1998,9 +2051,12 @@ static int airoha_hw_init(struct platform_device *pdev,
 	int err, i;
 
 	/* disable xsi */
-	err = reset_control_bulk_assert(eth->soc->num_xsi_rsts, eth->xsi_rsts);
-	if (err)
-		return err;
+	if (eth->soc->num_xsi_rsts) {
+		err = reset_control_bulk_assert(eth->soc->num_xsi_rsts,
+						eth->xsi_rsts);
+		if (err)
+			return err;
+	}
 
 	err = reset_control_bulk_assert(ARRAY_SIZE(eth->rsts), eth->rsts);
 	if (err)
@@ -4179,6 +4235,53 @@ static int airoha_register_gdm_devices(struct airoha_eth *eth)
 	return 0;
 }
 
+static void airoha_eth_cleanup(struct airoha_eth *eth)
+{
+	int i;
+
+	if (test_and_clear_bit(DEV_STATE_NAPI_STARTED, &eth->state)) {
+		for (i = 0; i < ARRAY_SIZE(eth->qdma); i++) {
+			if (eth->qdma[i].eth) {
+				airoha_qdma_stop_napi(&eth->qdma[i]);
+				airoha_qdma_tx_cleanup(&eth->qdma[i]);
+			}
+		}
+	}
+
+	if (eth->ports) {
+		for (i = 0; i < eth->soc->max_gdm_ports; i++) {
+			struct airoha_gdm_port *port = eth->ports[i];
+			int j;
+
+			if (!port)
+				continue;
+
+			for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
+				struct airoha_gdm_dev *dev = port->devs[j];
+				struct net_device *netdev;
+
+				if (!dev)
+					continue;
+
+				netdev = netdev_from_priv(dev);
+				if (netdev->reg_state == NETREG_REGISTERED)
+					unregister_netdev(netdev);
+				of_node_put(netdev->dev.of_node);
+				netdev->dev.of_node = NULL;
+			}
+			airoha_metadata_dst_free(port);
+		}
+	}
+
+	if (test_bit(DEV_STATE_INITIALIZED, &eth->state))
+		airoha_hw_cleanup(eth);
+
+	if (eth->napi_dev) {
+		free_netdev(eth->napi_dev);
+		eth->napi_dev = NULL;
+	}
+}
+
 static int airoha_probe(struct platform_device *pdev)
 {
 	struct reset_control_bulk_data *xsi_rsts;
@@ -4195,17 +4298,24 @@ static int airoha_probe(struct platform_device *pdev)
 		return -EINVAL;
 
 	eth->dev = &pdev->dev;
+	platform_set_drvdata(pdev, eth);
 
 	err = dma_set_mask_and_coherent(eth->dev, DMA_BIT_MASK(32));
 	if (err) {
 		dev_err(eth->dev, "failed configuring DMA mask\n");
-		return err;
+		goto error;
 	}
 
+	err = airoha_qdma_get_fwd_regions(eth);
+	if (err)
+		goto error;
+
 	eth->fe_regs = devm_platform_ioremap_resource_byname(pdev, "fe");
-	if (IS_ERR(eth->fe_regs))
-		return dev_err_probe(eth->dev, PTR_ERR(eth->fe_regs),
-				     "failed to iomap fe regs\n");
+	if (IS_ERR(eth->fe_regs)) {
+		err = dev_err_probe(eth->dev, PTR_ERR(eth->fe_regs),
+				    "failed to iomap fe regs\n");
+		goto error;
+	}
 
 	eth->rsts[0].id = "fe";
 	eth->rsts[1].id = "pdma";
@@ -4215,44 +4325,62 @@ static int airoha_probe(struct platform_device *pdev)
 						    eth->rsts);
 	if (err) {
 		dev_err(eth->dev, "failed to get bulk reset lines\n");
-		return err;
+		goto error;
 	}
 
-	xsi_rsts = devm_kcalloc(eth->dev,
-				eth->soc->num_xsi_rsts, sizeof(*xsi_rsts),
-				GFP_KERNEL);
-	if (!xsi_rsts)
-		return -ENOMEM;
+	if (eth->soc->num_xsi_rsts) {
+		xsi_rsts = devm_kcalloc(eth->dev,
+					eth->soc->num_xsi_rsts,
+					sizeof(*xsi_rsts), GFP_KERNEL);
+		if (!xsi_rsts) {
+			err = -ENOMEM;
+			goto error;
+		}
 
-	eth->xsi_rsts = xsi_rsts;
-	for (i = 0; i < eth->soc->num_xsi_rsts; i++)
-		eth->xsi_rsts[i].id = eth->soc->xsi_rsts_names[i];
+		eth->xsi_rsts = xsi_rsts;
+		for (i = 0; i < eth->soc->num_xsi_rsts; i++)
+			eth->xsi_rsts[i].id = eth->soc->xsi_rsts_names[i];
 
-	err = devm_reset_control_bulk_get_exclusive(eth->dev,
-						    eth->soc->num_xsi_rsts,
-						    eth->xsi_rsts);
-	if (err) {
-		dev_err(eth->dev, "failed to get bulk xsi reset lines\n");
-		return err;
+		err = devm_reset_control_bulk_get_exclusive(eth->dev,
+							    eth->soc->num_xsi_rsts,
+							    eth->xsi_rsts);
+		if (err) {
+			dev_err(eth->dev, "failed to get bulk xsi reset lines\n");
+			goto error;
+		}
 	}
 
 	eth->ports = devm_kcalloc(eth->dev, eth->soc->max_gdm_ports,
 				  sizeof(*eth->ports), GFP_KERNEL);
-	if (!eth->ports)
-		return -ENOMEM;
+	if (!eth->ports) {
+		err = -ENOMEM;
+		goto error;
+	}
 
 	eth->napi_dev = alloc_netdev_dummy(0);
-	if (!eth->napi_dev)
-		return -ENOMEM;
+	if (!eth->napi_dev) {
+		err = -ENOMEM;
+		goto error;
+	}
 
 	/* Enable threaded NAPI by default */
 	eth->napi_dev->threaded = true;
 	strscpy(eth->napi_dev->name, "qdma_eth", sizeof(eth->napi_dev->name));
-	platform_set_drvdata(pdev, eth);
+
+	for_each_available_child_of_node(pdev->dev.of_node, np) {
+		if (!of_device_is_compatible(np, "airoha,eth-mac"))
+			continue;
+
+		err = airoha_alloc_gdm_port(eth, np);
+		if (err) {
+			of_node_put(np);
+			goto error;
+		}
+	}
 
 	err = airoha_hw_init(pdev, eth);
 	if (err)
-		goto error_netdev_free;
+		goto error;
 
 	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++) {
 		airoha_qdma_start_napi(&eth->qdma[i]);
@@ -4260,95 +4388,28 @@ static int airoha_probe(struct platform_device *pdev)
 				GLOBAL_CFG_TX_DMA_EN_MASK |
 				GLOBAL_CFG_RX_DMA_EN_MASK);
 	}
-
-	for_each_child_of_node(pdev->dev.of_node, np) {
-		if (!of_device_is_compatible(np, "airoha,eth-mac"))
-			continue;
-
-		if (!of_device_is_available(np))
-			continue;
-
-		err = airoha_alloc_gdm_port(eth, np);
-		if (err) {
-			of_node_put(np);
-			goto error_napi_stop;
-		}
-	}
+	set_bit(DEV_STATE_NAPI_STARTED, &eth->state);
 
 	err = airoha_register_gdm_devices(eth);
 	if (err)
-		goto error_napi_stop;
+		goto error;
 
 	return 0;
 
-error_napi_stop:
-	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++) {
-		airoha_qdma_stop_napi(&eth->qdma[i]);
-		airoha_qdma_tx_cleanup(&eth->qdma[i]);
-	}
-
-	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
-		struct airoha_gdm_port *port = eth->ports[i];
-		int j;
-
-		if (!port)
-			continue;
-
-		for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
-			struct airoha_gdm_dev *dev = port->devs[j];
-			struct net_device *netdev;
-
-			if (!dev)
-				continue;
-
-			netdev = netdev_from_priv(dev);
-			if (netdev->reg_state == NETREG_REGISTERED)
-				unregister_netdev(netdev);
-			of_node_put(netdev->dev.of_node);
-		}
-		airoha_metadata_dst_free(port);
-	}
-	airoha_hw_cleanup(eth);
-error_netdev_free:
-	free_netdev(eth->napi_dev);
+error:
+	airoha_eth_cleanup(eth);
 	platform_set_drvdata(pdev, NULL);
-
 	return err;
 }
 
 static void airoha_remove(struct platform_device *pdev)
 {
 	struct airoha_eth *eth = platform_get_drvdata(pdev);
-	int i;
 
-	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++) {
-		airoha_qdma_stop_napi(&eth->qdma[i]);
-		airoha_qdma_tx_cleanup(&eth->qdma[i]);
-	}
+	if (!eth || !eth->soc)
+		return;
 
-	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
-		struct airoha_gdm_port *port = eth->ports[i];
-		int j;
-
-		if (!port)
-			continue;
-
-		for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
-			struct airoha_gdm_dev *dev = port->devs[j];
-			struct net_device *netdev;
-
-			if (!dev)
-				continue;
-
-			netdev = netdev_from_priv(dev);
-			unregister_netdev(netdev);
-			of_node_put(netdev->dev.of_node);
-		}
-		airoha_metadata_dst_free(port);
-	}
-	airoha_hw_cleanup(eth);
-
-	free_netdev(eth->napi_dev);
+	airoha_eth_cleanup(eth);
 	platform_set_drvdata(pdev, NULL);
 }
 

@@ -12,6 +12,8 @@
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/netdevice.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/platform_device.h>
 #include <linux/reset.h>
 #include <linux/soc/airoha/airoha_offload.h>
 #include <net/dsa.h>
@@ -122,6 +124,7 @@ enum {
 enum {
 	DEV_STATE_INITIALIZED,
 	DEV_STATE_REGISTERED,
+	DEV_STATE_NAPI_STARTED,
 };
 
 enum {
@@ -603,6 +606,8 @@ struct airoha_qdma {
 	struct airoha_queue *q_rx;
 
 	DECLARE_BITMAP(qos_channel_map, AIROHA_NUM_QOS_CHANNELS);
+
+	struct reserved_mem *fwd_mem;
 };
 
 enum airoha_dev_flags {
