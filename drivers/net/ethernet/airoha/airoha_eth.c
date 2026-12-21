@@ -20,6 +20,7 @@
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/ipv6.h>
+#include <linux/log2.h>
 #include <linux/mdio.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -7558,8 +7559,21 @@ static int airoha_qdma_set_trtcm_token_bucket(struct airoha_qdma *qdma,
 	if (err)
 		return err;
 
-	val = max_t(u32, bucket_size, MIN_TOKEN_SIZE);
-	val = min_t(u32, __fls(val), MAX_TOKEN_SIZE_OFFSET);
+	if (airoha_is(qdma->eth, 7523) &&
+	    addr == REG_EGRESS_TRTCM_CFG &&
+	    !(config & TRTCM_PKT_MODE)) {
+		/*
+		 * EN7523 QDMA egress trTCM byte-mode hardware encodes bucket
+		 * size as (1024 << shift) bytes (CBS 32 KiB -> 5, PBS 64 KiB -> 6).
+		 */
+		u32 blocks = DIV_ROUND_UP(max_t(u32, bucket_size, 1024U), 1024U);
+
+		val = blocks <= 1 ? 0 : min_t(u32, ilog2(blocks - 1) + 1,
+					      MAX_TOKEN_SIZE_OFFSET);
+	} else {
+		val = max_t(u32, bucket_size, MIN_TOKEN_SIZE);
+		val = min_t(u32, __fls(val), MAX_TOKEN_SIZE_OFFSET);
+	}
 
 	return airoha_qdma_set_trtcm_param(qdma, channel, addr,
 					   TRTCM_BUCKETSIZE_SHIFT_MODE,
