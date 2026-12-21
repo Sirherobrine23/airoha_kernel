@@ -181,6 +181,7 @@ struct airoha_lddla_ops {
 	u16 (*tx_power_refresh)(struct airoha_lddla *lddla);
 	u16 (*rx_power_refresh)(struct airoha_lddla *lddla);
 	void (*diag_show)(struct airoha_lddla *lddla, struct seq_file *s);
+	int (*tx_enable)(struct airoha_lddla *lddla, bool enable);
 	int (*tx_rearm)(struct airoha_lddla *lddla);
 	int (*tx_timing_calibrate)(struct airoha_lddla *lddla);
 	int (*set_mode)(struct airoha_lddla *lddla, int pon_mode);
@@ -228,6 +229,9 @@ struct airoha_lddla {
 	u8 bob[AIROHA_LDDLA_BOB_MAX_SIZE];
 	size_t bob_len;
 	bool bob_valid;
+	bool ready;
+	bool tx_enabled;
+	bool tx_fault_latched;
 	enum airoha_lddla_bob_source bob_source;
 	enum airoha_lddla_bob_endian bob_source_endian;
 	u32 bob_magic;
