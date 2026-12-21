@@ -109,7 +109,7 @@ static u32 airoha_ppe_get_num_entries_shift(u32 entries)
 	case 512:
 		return 7;
 	default:
-		return __ffs(PPE_DRAM_NUM_ENTRIES >> 10);
+		return __ffs(entries >> 10);
 	}
 }
 
