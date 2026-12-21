@@ -995,16 +995,22 @@ void xpon_ploam_notify_signal(struct xpon_device *xpon, bool signal_ok)
 		}
 	} else {
 		if (!signal_ok) {
-			if (p->state == GPON_O5_OPERATION)
+			if (p->state == GPON_O5_OPERATION) {
+				/*
+				 * A Popup copy that came before O6 must not
+				 * hide the next ones.
+				 */
+				p->dedup_prev_valid = false;
 				ploam_gpon_set_state_locked(xpon,
 							    GPON_O6_POPUP);
-			else if (p->state == GPON_O3_SERIAL_NUMBER ||
-				 p->state == GPON_O4_RANGING)
+			} else if (p->state == GPON_O3_SERIAL_NUMBER ||
+				   p->state == GPON_O4_RANGING) {
 				ploam_gpon_deactivate_locked(xpon,
 							     GPON_O1_INITIAL);
-			else if (p->state == GPON_O2_STANDBY)
+			} else if (p->state == GPON_O2_STANDBY) {
 				ploam_gpon_set_state_locked(xpon,
 							    GPON_O1_INITIAL);
+			}
 		} else if (p->state == GPON_O1_INITIAL) {
 			ploam_gpon_set_state_locked(xpon, GPON_O2_STANDBY);
 		}
