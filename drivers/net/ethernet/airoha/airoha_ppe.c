@@ -281,6 +281,7 @@ void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
 static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 {
 	struct airoha_eth *eth = ppe->eth;
+	bool v1 = !!(eth->soc->ppe_version & AIROHA_FOE_V1);
 	u32 sram_ppe_num_data_entries = eth->soc->ppe_sram_entries;
 	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
 	u32 sram_tb_size, dram_num_entries;
@@ -548,20 +549,40 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 						8000));
 		}
 
-		airoha_fe_rmw(eth, REG_PPE_BIND_RATE(i),
-			      PPE_BIND_RATE_L2B_BIND_MASK |
-			      PPE_BIND_RATE_BIND_MASK,
-			      FIELD_PREP(PPE_BIND_RATE_L2B_BIND_MASK, 0x1e) |
-			      FIELD_PREP(PPE_BIND_RATE_BIND_MASK, 0x1e));
+		if (!v1) {
+			airoha_fe_rmw(eth, REG_PPE_BIND_RATE(i),
+				      PPE_BIND_RATE_L2B_BIND_MASK |
+				      PPE_BIND_RATE_BIND_MASK,
+				      FIELD_PREP(PPE_BIND_RATE_L2B_BIND_MASK,
+						 0x1e) |
+				      FIELD_PREP(PPE_BIND_RATE_BIND_MASK,
+						 0x1e));
 
-		airoha_fe_rmw(eth, REG_PPE_UNBIND_AGE(i),
-			      PPE_UNBIND_AGE_MIN_PACKETS_MASK |
-			      PPE_UNBIND_AGE_DELTA_MASK,
-			      FIELD_PREP(PPE_UNBIND_AGE_MIN_PACKETS_MASK, 1) |
-			      FIELD_PREP(PPE_UNBIND_AGE_DELTA_MASK, 30));
+			airoha_fe_rmw(eth, REG_PPE_UNBIND_AGE(i),
+				      PPE_UNBIND_AGE_MIN_PACKETS_MASK |
+				      PPE_UNBIND_AGE_DELTA_MASK,
+				      FIELD_PREP(PPE_UNBIND_AGE_MIN_PACKETS_MASK,
+						 1) |
+				      FIELD_PREP(PPE_UNBIND_AGE_DELTA_MASK,
+						 30));
 
-		airoha_fe_wr(eth, REG_PPE_HASH_SEED(i), PPE_HASH_SEED);
-		airoha_fe_set(eth, REG_PPE_GLO_CFG(i), PPE_GLO_CFG_EN_MASK);
+			airoha_fe_wr(eth, REG_PPE_HASH_SEED(i), PPE_HASH_SEED);
+			airoha_fe_clear(eth, REG_PPE_PPE_FLOW_CFG(i),
+					PPE_FLOW_CFG_IP6_6RD_MASK);
+			airoha_fe_set(eth, REG_PPE_GLO_CFG(i),
+				      PPE_GLO_CFG_EN_MASK);
+		}
+	}
+
+	if (v1) {
+		airoha_set_gdm_port_fwd_cfg(eth,
+					    REG_GDM_FWD_CFG(AIROHA_GDM1_IDX),
+					    FE_PSE_PORT_PPE1);
+		airoha_set_gdm_port_fwd_cfg(eth,
+					    REG_GDM_FWD_CFG(AIROHA_GDM2_IDX),
+					    FE_PSE_PORT_PPE1);
+		WRITE_ONCE(ppe->offload_setup_done, true);
+		return;
 	}
 
 	for (i = 0; i < eth->soc->max_gdm_ports; i++) {
@@ -2438,44 +2459,85 @@ static int airoha_ppe_entry_idle_time(struct airoha_ppe *ppe,
 }
 
 static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
-					   struct flow_cls_offload *f)
+					   struct flow_cls_offload *f,
+					   const void *owner)
 {
+	bool v1 = !!(eth->soc->ppe_version & AIROHA_FOE_V1);
 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+	struct airoha_ppe *ppe = eth->ppe;
 	struct airoha_flow_table_entry *e;
 	struct airoha_flow_data data = {};
+	struct flow_match_basic basic;
 	struct net_device *odev = NULL;
 	struct flow_action_entry *act;
+	__be32 orig_src_addr = 0, orig_dst_addr = 0;
+	__be16 orig_src_port = 0, orig_dst_port = 0;
 	u8 l4proto = 0, priority = 0;
 	struct airoha_foe_entry hwe;
 	int err, i, offload_type;
-	u16 addr_type = 0;
+	u16 addr_type = 0, l2_vlan = 0;
+
+	if (v1 && !ppe)
+		return -EOPNOTSUPP;
 
 	if (rhashtable_lookup(&eth->flow_table, &f->cookie,
 			      airoha_flow_table_params))
 		return -EEXIST;
 
-	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
-		return -EOPNOTSUPP;
+	if (v1) {
+		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ETH_ADDRS) &&
+		    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
+			addr_type = 0;
+		} else {
+			if (!flow_rule_match_key(rule,
+						 FLOW_DISSECTOR_KEY_BASIC) ||
+			    !flow_rule_match_key(rule,
+						 FLOW_DISSECTOR_KEY_PORTS)) {
+				NL_SET_ERR_MSG_MOD(f->common.extack,
+						   "FoE v1 requires TCP/UDP 5-tuple flows");
+				return -EOPNOTSUPP;
+			}
 
-	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
-		struct flow_match_control match;
+			flow_rule_match_basic(rule, &basic);
+			l4proto = basic.key->ip_proto;
+			if (l4proto != IPPROTO_TCP && l4proto != IPPROTO_UDP)
+				return -EOPNOTSUPP;
+			if (basic.mask->n_proto != htons(0xffff) ||
+			    basic.mask->ip_proto != 0xff)
+				return -EOPNOTSUPP;
 
-		flow_rule_match_control(rule, &match);
-		addr_type = match.key->addr_type;
-		if (flow_rule_has_control_flags(match.mask->flags,
-						f->common.extack))
+			if (basic.key->n_proto == htons(ETH_P_IP))
+				addr_type = FLOW_DISSECTOR_KEY_IPV4_ADDRS;
+			else if (basic.key->n_proto == htons(ETH_P_IPV6))
+				addr_type = FLOW_DISSECTOR_KEY_IPV6_ADDRS;
+			else
+				return -EOPNOTSUPP;
+
+			if (!flow_action_basic_hw_stats_check(&rule->action,
+							      f->common.extack))
+				return -EOPNOTSUPP;
+		}
+	} else {
+		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
 			return -EOPNOTSUPP;
-	} else {
-		return -EOPNOTSUPP;
-	}
 
-	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC)) {
-		struct flow_match_basic match;
+		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
+			struct flow_match_control match;
 
-		flow_rule_match_basic(rule, &match);
-		l4proto = match.key->ip_proto;
-	} else {
-		return -EOPNOTSUPP;
+			flow_rule_match_control(rule, &match);
+			addr_type = match.key->addr_type;
+			if (flow_rule_has_control_flags(match.mask->flags,
+							f->common.extack))
+				return -EOPNOTSUPP;
+		} else {
+			return -EOPNOTSUPP;
+		}
+
+		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC))
+			return -EOPNOTSUPP;
+
+		flow_rule_match_basic(rule, &basic);
+		l4proto = basic.key->ip_proto;
 	}
 
 	switch (addr_type) {
@@ -2485,10 +2547,26 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
 			struct flow_match_eth_addrs match;
 
 			flow_rule_match_eth_addrs(rule, &match);
+			if (v1 && (!is_broadcast_ether_addr(match.mask->src) ||
+				   !is_broadcast_ether_addr(match.mask->dst) ||
+				   !is_valid_ether_addr(match.key->src) ||
+				   !is_valid_ether_addr(match.key->dst))) {
+				NL_SET_ERR_MSG_MOD(f->common.extack,
+						   "FoE v1 L2 flows require exact unicast MACs");
+				return -EOPNOTSUPP;
+			}
 			memcpy(data.eth.h_dest, match.key->dst, ETH_ALEN);
 			memcpy(data.eth.h_source, match.key->src, ETH_ALEN);
 		} else {
 			return -EOPNOTSUPP;
+		}
+		if (v1 && flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
+			struct flow_match_vlan match;
+
+			flow_rule_match_vlan(rule, &match);
+			if (match.mask->vlan_id != VLAN_VID_MASK)
+				return -EOPNOTSUPP;
+			l2_vlan = match.key->vlan_id;
 		}
 		break;
 	case FLOW_DISSECTOR_KEY_IPV4_ADDRS:
@@ -2514,8 +2592,12 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
 			odev = act->dev;
 			break;
 		case FLOW_ACTION_CSUM:
+			if (v1 && offload_type == PPE_PKT_TYPE_BRIDGE)
+				return -EOPNOTSUPP;
 			break;
 		case FLOW_ACTION_VLAN_PUSH:
+			if (v1)
+				return -EOPNOTSUPP;
 			if (data.vlan.num == 2 ||
 			    act->vlan.proto != htons(ETH_P_8021Q))
 				return -EOPNOTSUPP;
@@ -2527,11 +2609,13 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
 		case FLOW_ACTION_VLAN_POP:
 			break;
 		case FLOW_ACTION_PPPOE_PUSH:
-			if (data.pppoe.num == 1 || data.vlan.num == 2)
+			if (v1 && offload_type == PPE_PKT_TYPE_BRIDGE)
+				return -EOPNOTSUPP;
+			if (!v1 && (data.pppoe.num == 1 || data.vlan.num == 2))
 				return -EOPNOTSUPP;
 
 			data.pppoe.sid = act->pppoe.sid;
-			data.pppoe.num++;
+			data.pppoe.num = 1;
 			break;
 		default:
 			return -EOPNOTSUPP;
@@ -2541,6 +2625,9 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
 	if (!is_valid_ether_addr(data.eth.h_source) ||
 	    !is_valid_ether_addr(data.eth.h_dest))
 		return -EINVAL;
+
+	if (v1 && !odev)
+		return -EOPNOTSUPP;
 
 	err = airoha_ppe_foe_entry_prepare(eth, &hwe, odev, offload_type,
 					   &data, l4proto, priority);
@@ -2554,8 +2641,16 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
 			return -EOPNOTSUPP;
 
 		flow_rule_match_ports(rule, &ports);
-		data.src_port = ports.key->src;
-		data.dst_port = ports.key->dst;
+		if (v1 && (ports.mask->src != htons(0xffff) ||
+			   ports.mask->dst != htons(0xffff))) {
+			NL_SET_ERR_MSG_MOD(f->common.extack,
+					   "FoE v1 requires exact TCP/UDP ports");
+			return -EOPNOTSUPP;
+		}
+		orig_src_port = ports.key->src;
+		orig_dst_port = ports.key->dst;
+		data.src_port = orig_src_port;
+		data.dst_port = orig_dst_port;
 	} else if (offload_type != PPE_PKT_TYPE_BRIDGE) {
 		return -EOPNOTSUPP;
 	}
@@ -2563,16 +2658,38 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
 	if (addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS) {
 		struct flow_match_ipv4_addrs addrs;
 
+		if (v1 &&
+		    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS))
+			return -EOPNOTSUPP;
 		flow_rule_match_ipv4_addrs(rule, &addrs);
-		data.v4.src_addr = addrs.key->src;
-		data.v4.dst_addr = addrs.key->dst;
+		if (v1 && (addrs.mask->src != htonl(0xffffffff) ||
+			   addrs.mask->dst != htonl(0xffffffff))) {
+			NL_SET_ERR_MSG_MOD(f->common.extack,
+					   "FoE v1 requires exact IPv4 addresses");
+			return -EOPNOTSUPP;
+		}
+		orig_src_addr = addrs.key->src;
+		orig_dst_addr = addrs.key->dst;
+		data.v4.src_addr = orig_src_addr;
+		data.v4.dst_addr = orig_dst_addr;
 		airoha_ppe_foe_entry_set_ipv4_tuple(&hwe, &data, false);
 	}
 
 	if (addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS) {
 		struct flow_match_ipv6_addrs addrs;
 
+		if (v1 &&
+		    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV6_ADDRS))
+			return -EOPNOTSUPP;
 		flow_rule_match_ipv6_addrs(rule, &addrs);
+		if (v1 && (memchr_inv(&addrs.mask->src, 0xff,
+				      sizeof(addrs.mask->src)) ||
+			   memchr_inv(&addrs.mask->dst, 0xff,
+				      sizeof(addrs.mask->dst)))) {
+			NL_SET_ERR_MSG_MOD(f->common.extack,
+					   "FoE v1 requires exact IPv6 addresses");
+			return -EOPNOTSUPP;
+		}
 
 		data.v6.src_addr = addrs.key->src;
 		data.v6.dst_addr = addrs.key->dst;
@@ -2589,9 +2706,13 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
 		switch (act->mangle.htype) {
 		case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
 		case FLOW_ACT_MANGLE_HDR_TYPE_UDP:
+			if (v1 && addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS)
+				return -EOPNOTSUPP;
 			err = airoha_ppe_flow_mangle_ports(act, &data);
 			break;
 		case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
+			if (v1 && addr_type != FLOW_DISSECTOR_KEY_IPV4_ADDRS)
+				return -EOPNOTSUPP;
 			err = airoha_ppe_flow_mangle_ipv4(act, &data);
 			break;
 		case FLOW_ACT_MANGLE_HDR_TYPE_ETH:
@@ -2617,6 +2738,45 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
 
 	e->cookie = f->cookie;
 	memcpy(&e->data, &hwe, sizeof(e->data));
+
+	if (v1) {
+		if (offload_type == PPE_PKT_TYPE_BRIDGE) {
+			e->type = FLOW_TYPE_L2;
+			INIT_HLIST_HEAD(&e->l2_flows);
+			ether_addr_copy(e->v1_l2_smac, data.eth.h_source);
+			ether_addr_copy(e->v1_l2_dmac, data.eth.h_dest);
+			e->v1_l2_vlan = l2_vlan;
+		} else {
+			e->addr_type = addr_type;
+			if (addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS) {
+				e->src_ip = ntohl(orig_src_addr);
+				e->dest_ip = ntohl(orig_dst_addr);
+			} else {
+				e->src_ip6 = data.v6.src_addr;
+				e->dest_ip6 = data.v6.dst_addr;
+			}
+			e->src_port = ntohs(orig_src_port);
+			e->dest_port = ntohs(orig_dst_port);
+		}
+		e->hash = AIROHA_FOE_V1_INVALID_HASH;
+		e->v1_lastused = jiffies;
+		e->v1_owner = owner;
+		INIT_HLIST_NODE(&e->v1_list);
+
+		err = rhashtable_insert_fast(&eth->flow_table, &e->node,
+					     airoha_flow_table_params);
+		if (err) {
+			kfree(e);
+			return err;
+		}
+
+		spin_lock_bh(&ppe_lock);
+		hlist_add_head(&e->v1_list,
+			       offload_type == PPE_PKT_TYPE_BRIDGE ?
+			       &ppe->v1.l2_flows : &ppe->pending_flows);
+		spin_unlock_bh(&ppe_lock);
+		return 0;
+	}
 
 	err = airoha_ppe_foe_flow_commit_entry(eth->ppe, e);
 	if (err)
@@ -2692,21 +2852,51 @@ void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
 static int airoha_ppe_flow_offload_stats(struct airoha_eth *eth,
 					 struct flow_cls_offload *f)
 {
+	bool v1 = !!(eth->soc->ppe_version & AIROHA_FOE_V1);
+	struct airoha_ppe *ppe = eth->ppe;
 	struct airoha_flow_table_entry *e;
 	u32 idle;
+
+	if (v1 && !ppe)
+		return -EOPNOTSUPP;
 
 	e = rhashtable_lookup(&eth->flow_table, &f->cookie,
 			      airoha_flow_table_params);
 	if (!e)
 		return -ENOENT;
 
-	idle = airoha_ppe_entry_idle_time(eth->ppe, e);
+	if (v1) {
+		unsigned long lastused;
+
+		spin_lock_bh(&ppe_lock);
+		lastused = airoha_ppe_v1_flow_lastused(ppe, e);
+		if (e->type == FLOW_TYPE_L2) {
+			struct airoha_flow_table_entry *sub;
+
+			/* An L2 flow is as recent as its latest subflow. */
+			hlist_for_each_entry(sub, &e->l2_flows,
+					     l2_subflow_node) {
+				unsigned long t;
+
+				t = airoha_ppe_v1_flow_lastused(ppe, sub);
+				if (time_after(t, lastused))
+					lastused = t;
+			}
+		}
+		spin_unlock_bh(&ppe_lock);
+
+		flow_stats_update(&f->stats, 0, 0, 0, lastused,
+				  FLOW_ACTION_HW_STATS_DELAYED);
+		return 0;
+	}
+
+	idle = airoha_ppe_entry_idle_time(ppe, e);
 	f->stats.lastused = jiffies - idle * HZ;
 
 	if (e->hash != 0xffff) {
 		struct airoha_foe_stats64 stats = {};
 
-		airoha_ppe_foe_entry_get_stats(eth->ppe, e->hash, &stats);
+		airoha_ppe_foe_entry_get_stats(ppe, e->hash, &stats);
 		f->stats.pkts += (stats.packets - e->stats.packets);
 		f->stats.bytes += (stats.bytes - e->stats.bytes);
 		e->stats = stats;
@@ -2716,11 +2906,12 @@ static int airoha_ppe_flow_offload_stats(struct airoha_eth *eth,
 }
 
 static int airoha_ppe_flow_offload_cmd(struct airoha_eth *eth,
-				       struct flow_cls_offload *f)
+				       struct flow_cls_offload *f,
+				       const void *owner)
 {
 	switch (f->command) {
 	case FLOW_CLS_REPLACE:
-		return airoha_ppe_flow_offload_replace(eth, f);
+		return airoha_ppe_flow_offload_replace(eth, f, owner);
 	case FLOW_CLS_DESTROY:
 		return airoha_ppe_flow_offload_destroy(eth, f);
 	case FLOW_CLS_STATS:
@@ -2737,6 +2928,34 @@ static int airoha_ppe_flush_sram_entries(struct airoha_ppe *ppe)
 	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
 	struct airoha_foe_entry *hwe = ppe->foe;
 	int i;
+
+	if (ppe->eth->soc->ppe_version & AIROHA_FOE_V1) {
+		u32 gate = airoha_fe_rr(ppe->eth, REG_PPE_CACHE_GATE);
+		u32 val;
+		int err;
+
+		if (!(gate & PPE_CACHE_GATE_EN)) {
+			airoha_fe_wr(ppe->eth, REG_PPE_CACHE_GATE,
+				     PPE_CACHE_GATE_DEFAULT);
+			gate = airoha_fe_rr(ppe->eth, REG_PPE_CACHE_GATE);
+		}
+
+		airoha_fe_wr(ppe->eth, REG_PPE_CACHE_GATE,
+			     gate & ~PPE_CACHE_GATE_EN);
+		airoha_fe_wr(ppe->eth, REG_PPE_RAM_BASE(0),
+			     FIELD_PREP(PPE_CACHE_CTRL_CMD, 4) |
+			     PPE_CACHE_CTRL_REQ);
+		err = read_poll_timeout_atomic(airoha_fe_rr, val,
+					       !(val & PPE_CACHE_CTRL_REQ),
+					       10, 1000, false, ppe->eth,
+					       REG_PPE_RAM_BASE(0));
+		if (err)
+			dev_warn(ppe->eth->dev,
+				 "PPE cache clear-all timed out\n");
+		airoha_fe_wr(ppe->eth, REG_PPE_CACHE_GATE,
+			     gate | PPE_CACHE_GATE_EN);
+		return err;
+	}
 
 	for (i = 0; i < sram_num_entries; i++) {
 		int err;
@@ -2858,7 +3077,7 @@ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data)
 	if (!READ_ONCE(ppe->offload_setup_done))
 		err = airoha_ppe_offload_setup(eth);
 	if (!err)
-		err = airoha_ppe_flow_offload_cmd(eth, type_data);
+		err = airoha_ppe_flow_offload_cmd(eth, type_data, NULL);
 
 	mutex_unlock(&flow_offload_mutex);
 
@@ -2959,6 +3178,333 @@ void airoha_ppe_put_dev(struct airoha_ppe_dev *dev)
 }
 EXPORT_SYMBOL_GPL(airoha_ppe_put_dev);
 
+static void airoha_ppe_v1_read_entry(struct airoha_ppe *ppe, u16 hash,
+				     struct airoha_foe_entry *entry)
+{
+	u32 *slot = airoha_ppe_v1_slot(ppe, hash);
+	int i;
+
+	dma_rmb();
+	for (i = 0; i < AIROHA_FOE_ENTRY_WORDS; i++)
+		entry->words[i] = READ_ONCE(slot[i]);
+}
+
+static void
+airoha_foe_v1_entry_set_bind_metadata(struct airoha_foe_entry *entry)
+{
+	u32 *data = airoha_foe_v1_data(entry);
+	u32 *ib2 = airoha_foe_v1_ib2(entry);
+	u8 port = FIELD_GET(AIROHA_FOE_V1_IB2_PSE_PORT, *ib2);
+
+	entry->ib1 &= ~AIROHA_FOE_V1_IB1_BIND_VLAN_LAYER;
+	entry->ib1 |= FIELD_PREP(AIROHA_FOE_V1_IB1_BIND_VLAN_LAYER, 1);
+
+	*data &= ~AIROHA_FOE_V1_ACTDP;
+	/* LAN QDMA delivers through GDM1. */
+	if (port == AIROHA_FOE_V1_FP_QDMA_LAN)
+		port = FE_PSE_PORT_GDM1;
+	*data |= FIELD_PREP(AIROHA_FOE_V1_ACTDP, port + 6);
+}
+
+static u32 airoha_foe_v1_packet_type(const struct airoha_foe_entry *entry)
+{
+	return FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1);
+}
+
+static void airoha_ppe_v1_commit_entry(struct airoha_ppe *ppe,
+				       struct airoha_foe_entry *entry,
+				       u16 hash,
+				       const struct airoha_foe_entry *lookup_raw)
+{
+	u32 *slot = airoha_ppe_v1_slot(ppe, hash);
+	u16 timestamp = airoha_fe_rr(ppe->eth, REG_FE_FOE_TS) &
+			AIROHA_FOE_IB1_BIND_TIMESTAMP;
+	int i;
+
+	entry->ib1 &= ~AIROHA_FOE_IB1_BIND_TIMESTAMP;
+	entry->ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_TIMESTAMP, timestamp) |
+		      AIROHA_FOE_V1_IB1_BIND_CACHE |
+		      AIROHA_FOE_IB1_BIND_TTL |
+		      AIROHA_FOE_IB1_BIND_KEEPALIVE;
+	airoha_foe_v1_entry_set_bind_metadata(entry);
+
+	if (lookup_raw) {
+		switch (airoha_foe_v1_packet_type(lookup_raw)) {
+		case PPE_PKT_TYPE_IPV4_HNAPT:
+			entry->words[3] = lookup_raw->words[3];
+			fallthrough;
+		case PPE_PKT_TYPE_IPV4_ROUTE:
+			entry->words[1] = lookup_raw->words[1];
+			entry->words[2] = lookup_raw->words[2];
+			break;
+		case PPE_PKT_TYPE_IPV6_ROUTE_5T:
+			for (i = 1; i <= 9; i++)
+				entry->words[i] = lookup_raw->words[i];
+			break;
+		default:
+			break;
+		}
+	}
+
+	for (i = 1; i < AIROHA_FOE_ENTRY_WORDS; i++)
+		WRITE_ONCE(slot[i], entry->words[i]);
+	dma_wmb();
+	WRITE_ONCE(slot[0], entry->words[0]);
+	dma_wmb();
+	airoha_ppe_flush_sram_entries(ppe);
+}
+
+static u32 airoha_ppe_v1_raw_state(const struct airoha_foe_entry *raw)
+{
+	return FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, raw->ib1);
+}
+
+static void airoha_ppe_v1_clear_owner(struct airoha_ppe *ppe, u16 hash)
+{
+	struct airoha_flow_table_entry *owner;
+
+	if (hash == AIROHA_FOE_V1_INVALID_HASH ||
+	    hash >= PPE_DRAM_NUM_ENTRIES)
+		return;
+
+	owner = airoha_ppe_v1_foe_owner(ppe, hash);
+	if (owner) {
+		hlist_del_init(&owner->list);
+		if (owner->hash == hash)
+			owner->hash = AIROHA_FOE_V1_INVALID_HASH;
+	}
+}
+
+static u16
+airoha_ppe_v1_find_bind_way(struct airoha_ppe *ppe,
+			    struct airoha_flow_table_entry *flow, u16 hash,
+			    struct airoha_foe_entry *lookup_raw,
+			    bool *lookup_valid)
+{
+	struct airoha_foe_entry raw[2];
+	u16 way[2] = { hash, hash ^ 1 };
+	u32 state[2];
+	int i;
+
+	*lookup_valid = false;
+
+	for (i = 0; i < ARRAY_SIZE(way); i++) {
+		struct airoha_flow_table_entry *owner;
+
+		if (way[i] >= PPE_DRAM_NUM_ENTRIES)
+			continue;
+		airoha_ppe_v1_read_entry(ppe, way[i], &raw[i]);
+		state[i] = airoha_ppe_v1_raw_state(&raw[i]);
+
+		owner = airoha_ppe_v1_foe_owner(ppe, way[i]);
+		if (owner && state[i] != AIROHA_FOE_STATE_BIND) {
+			airoha_ppe_v1_clear_owner(ppe, way[i]);
+			owner = NULL;
+		}
+		if (owner == flow && state[i] == AIROHA_FOE_STATE_BIND)
+			return way[i];
+	}
+
+	for (i = 0; i < ARRAY_SIZE(way); i++) {
+		if (way[i] >= PPE_DRAM_NUM_ENTRIES ||
+		    airoha_ppe_v1_foe_owner(ppe, way[i]))
+			continue;
+
+		switch (state[i]) {
+		case AIROHA_FOE_STATE_UNBIND:
+			*lookup_raw = raw[i];
+			*lookup_valid = true;
+			return way[i];
+		case AIROHA_FOE_STATE_INVALID:
+			return way[i];
+		default:
+			break;
+		}
+	}
+
+	return AIROHA_FOE_V1_INVALID_HASH;
+}
+
+struct airoha_foe_v1_tuple {
+	u16 addr_type;
+	u8 l4proto;
+	union {
+		struct {
+			u32 src;
+			u32 dest;
+		} v4;
+		struct {
+			struct in6_addr src;
+			struct in6_addr dest;
+		} v6;
+	};
+	u16 src_port;
+	u16 dest_port;
+	u8 smac[ETH_ALEN];
+	u8 dmac[ETH_ALEN];
+	u16 vlan;
+	u16 pppoe_sid;
+	bool pppoe;
+};
+
+static bool airoha_foe_v1_parse_tuple(struct sk_buff *skb,
+				      struct airoha_foe_v1_tuple *tuple)
+{
+	unsigned int len = skb_headlen(skb);
+	const u8 *data = skb->data;
+	unsigned int proto_off = 12, off;
+	u16 proto;
+
+	if (len < ETH_HLEN)
+		return false;
+
+	memset(tuple, 0, sizeof(*tuple));
+	ether_addr_copy(tuple->dmac, data);
+	ether_addr_copy(tuple->smac, data + ETH_ALEN);
+	if (skb_vlan_tag_present(skb))
+		tuple->vlan = skb_vlan_tag_get_id(skb);
+
+	proto = get_unaligned_be16(data + proto_off);
+	if (proto == ETH_P_8021Q || proto == ETH_P_8021AD) {
+		if (len < ETH_HLEN + VLAN_HLEN)
+			return false;
+		tuple->vlan = get_unaligned_be16(data + proto_off + 2) &
+			      VLAN_VID_MASK;
+		proto_off += VLAN_HLEN;
+		proto = get_unaligned_be16(data + proto_off);
+	} else if (proto != ETH_P_IP && proto != ETH_P_IPV6 &&
+		   proto != ETH_P_PPP_SES) {
+		/* Skip MTK in-band special tag at the ethertype position. */
+		if (len < ETH_HLEN + 4)
+			return false;
+		proto_off += 4;
+		proto = get_unaligned_be16(data + proto_off);
+	}
+	off = proto_off + sizeof(__be16);
+
+	if (proto == ETH_P_PPP_SES) {
+		u16 ppp_proto;
+
+		if (len < proto_off + 10)
+			return false;
+		ppp_proto = get_unaligned_be16(data + proto_off + 8);
+		tuple->pppoe = true;
+		tuple->pppoe_sid = get_unaligned_be16(data + proto_off + 4);
+		if (ppp_proto == PPP_IP)
+			proto = ETH_P_IP;
+		else if (ppp_proto == PPP_IPV6)
+			proto = ETH_P_IPV6;
+		else
+			return false;
+		off = proto_off + 10;
+	}
+
+	if (proto == ETH_P_IP) {
+		const u8 *iph, *l4;
+		u8 ihl;
+
+		if (len < off + sizeof(struct iphdr))
+			return false;
+		iph = data + off;
+		if ((iph[0] >> 4) != 4 ||
+		    (iph[9] != IPPROTO_TCP && iph[9] != IPPROTO_UDP))
+			return false;
+		ihl = (iph[0] & 0x0f) * 4;
+		if (ihl < sizeof(struct iphdr) || len < off + ihl + 4)
+			return false;
+
+		l4 = iph + ihl;
+		tuple->addr_type = FLOW_DISSECTOR_KEY_IPV4_ADDRS;
+		tuple->l4proto = iph[9];
+		tuple->v4.src = get_unaligned_be32(iph + offsetof(struct iphdr, saddr));
+		tuple->v4.dest = get_unaligned_be32(iph + offsetof(struct iphdr, daddr));
+		tuple->src_port = get_unaligned_be16(l4);
+		tuple->dest_port = get_unaligned_be16(l4 + 2);
+		return true;
+	}
+
+	if (proto == ETH_P_IPV6) {
+		unsigned short fragoff = 0;
+		unsigned int l4off = off;
+		int flags = 0, nexthdr;
+
+		if (len < off + sizeof(struct ipv6hdr) ||
+		    (data[off] >> 4) != 6)
+			return false;
+
+		nexthdr = ipv6_find_hdr(skb, &l4off, -1, &fragoff, &flags);
+		if ((nexthdr != IPPROTO_TCP && nexthdr != IPPROTO_UDP) ||
+		    (flags & IP6_FH_F_FRAG) || len < l4off + 4)
+			return false;
+
+		tuple->addr_type = FLOW_DISSECTOR_KEY_IPV6_ADDRS;
+		tuple->l4proto = nexthdr;
+		memcpy(&tuple->v6.src,
+		       data + off + offsetof(struct ipv6hdr, saddr),
+		       sizeof(tuple->v6.src));
+		memcpy(&tuple->v6.dest,
+		       data + off + offsetof(struct ipv6hdr, daddr),
+		       sizeof(tuple->v6.dest));
+		tuple->src_port = get_unaligned_be16(data + l4off);
+		tuple->dest_port = get_unaligned_be16(data + l4off + 2);
+		return true;
+	}
+
+	return false;
+}
+
+static bool
+airoha_foe_v1_flow_matches_tuple(const struct airoha_flow_table_entry *flow,
+				 const struct airoha_foe_v1_tuple *tuple)
+{
+	bool flow_udp = !!(flow->data.ib1 & AIROHA_FOE_IB1_BIND_UDP);
+	bool tuple_udp = tuple->l4proto == IPPROTO_UDP;
+
+	if (flow->addr_type != tuple->addr_type ||
+	    flow_udp != tuple_udp ||
+	    flow->src_port != tuple->src_port ||
+	    flow->dest_port != tuple->dest_port)
+		return false;
+
+	if (tuple->addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS)
+		return flow->src_ip == tuple->v4.src &&
+		       flow->dest_ip == tuple->v4.dest;
+
+	if (tuple->addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS)
+		return ipv6_addr_equal(&flow->src_ip6, &tuple->v6.src) &&
+		       ipv6_addr_equal(&flow->dest_ip6, &tuple->v6.dest);
+
+	return false;
+}
+
+static void airoha_ppe_v1_bind_flow(struct airoha_ppe *ppe,
+				    struct airoha_flow_table_entry *flow,
+				    u16 hash)
+{
+	struct airoha_foe_entry entry, lookup_raw = {};
+	bool lookup_valid;
+	u16 bind_hash;
+
+	flow->v1_lastused = jiffies;
+	bind_hash = airoha_ppe_v1_find_bind_way(ppe, flow, hash, &lookup_raw,
+						&lookup_valid);
+	if (bind_hash == AIROHA_FOE_V1_INVALID_HASH)
+		return;
+	if (airoha_ppe_v1_foe_owner(ppe, bind_hash) == flow &&
+	    flow->hash == bind_hash)
+		return;
+
+	entry = flow->data;
+	if (flow->hash != bind_hash)
+		airoha_ppe_foe_remove_flow(ppe, flow);
+
+	airoha_ppe_v1_commit_entry(ppe, &entry, bind_hash,
+				   lookup_valid ? &lookup_raw : NULL);
+	hlist_del_init(&flow->list);
+	hlist_add_head(&flow->list, &ppe->foe_flow[bind_hash]);
+	flow->hash = bind_hash;
+}
+
 int airoha_ppe_init(struct airoha_eth *eth)
 {
 	int foe_size, err, ppe_num_stats_entries;
@@ -3048,7 +3594,8 @@ int airoha_ppe_init(struct airoha_eth *eth)
 	return 0;
 
 error_l2_flow_table_destroy:
-	rhashtable_destroy(&ppe->l2_flows);
+	if (!v1)
+		rhashtable_destroy(&ppe->l2_flows);
 error_flow_table_destroy:
 	rhashtable_destroy(&eth->flow_table);
 
