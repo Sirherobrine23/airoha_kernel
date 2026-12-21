@@ -5870,6 +5870,25 @@ static void airoha_dev_set_xmit_frame_size(struct net_device *netdev)
 
 static int airoha_dev_stop(struct net_device *netdev);
 
+void airoha_eth_init_xpon_bql(struct net_device *netdev, bool reset_subq)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+	unsigned int i;
+
+	if (!airoha_is(dev->eth, 7523) ||
+	    !test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) ||
+	    READ_ONCE(dev->xpon_mode) != XPON_TECH_GPON)
+		return;
+
+	for (i = 0; i < netdev->num_tx_queues; i++) {
+		struct netdev_queue *txq = netdev_get_tx_queue(netdev, i);
+
+		netdev_queue_set_dql_min_limit(txq, EN7523_GPON_BQL_MIN_LIMIT);
+		if (reset_subq)
+			netdev_tx_reset_subqueue(netdev, i);
+	}
+}
+
 static int airoha_dev_open(struct net_device *netdev)
 {
 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
@@ -5927,6 +5946,7 @@ static int airoha_dev_open(struct net_device *netdev)
 			netif_carrier_on(netdev);
 		else
 			netif_carrier_off(netdev);
+		airoha_eth_init_xpon_bql(netdev, true);
 	}
 	if (test_bit(AIROHA_DEV_F_XDSL_MANAGED, &dev->flags)) {
 		unsigned long flags;

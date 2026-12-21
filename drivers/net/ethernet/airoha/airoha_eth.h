@@ -67,6 +67,7 @@ struct airoha_eth;
 #define EN7523_GPON_DBA_RATE_KBPS		0xa00000
 #define EN7523_GPON_DBA_CBS_BYTES		0x8000
 #define EN7523_GPON_DBA_PBS_BYTES		0xffff
+#define EN7523_GPON_BQL_MIN_LIMIT		32768U
 
 #define AIROHA_XPON_TX_OFFLOAD_FEATURES		(NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM | \
 						 NETIF_F_SG | NETIF_F_TSO | NETIF_F_TSO6)
@@ -1814,6 +1815,7 @@ int airoha_eth_xpon_lookup_service(struct airoha_gdm_dev *dev, bool vlan_valid,
 				  struct airoha_xpon_tx_info *info);
 int airoha_qdma_mips_set_xpon_irq(struct airoha_qdma *qdma,
 				  enum xpon_tech mode, bool enable);
+void airoha_eth_init_xpon_bql(struct net_device *netdev, bool reset_subq);
 int airoha_gdm_xpon_start(struct airoha_gdm_dev *dev);
 void airoha_gdm_xpon_stop(struct airoha_gdm_dev *dev);
 int airoha_qdma_set_gpon_dba_report(struct net_device *netdev,

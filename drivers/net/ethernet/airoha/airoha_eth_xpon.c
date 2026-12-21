@@ -549,6 +549,8 @@ out:
 	if (ret)
 		return ret;
 
+	airoha_eth_init_xpon_bql(netdev, !netif_running(netdev));
+
 	if (netif_running(netdev)) {
 		ret = airoha_gdm_xpon_start(dev);
 		if (ret)
