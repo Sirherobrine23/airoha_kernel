@@ -731,6 +731,29 @@ static inline bool airoha_is_7583(struct airoha_eth *eth)
 	return eth->soc->version == 0x7583;
 }
 
+static inline bool airoha_has_lro(struct airoha_eth *eth)
+{
+	return airoha_is_7581(eth) || airoha_is_7583(eth);
+}
+
+static inline int airoha_lro_rxq_offset(struct airoha_eth *eth)
+{
+	return 24;
+}
+
+static inline int airoha_lro_num_rxqs(struct airoha_eth *eth)
+{
+	return AIROHA_MAX_NUM_LRO_QUEUES;
+}
+
+static inline bool airoha_lro_is_rxq(struct airoha_eth *eth, int qid)
+{
+	int off = airoha_lro_rxq_offset(eth);
+
+	return airoha_has_lro(eth) &&
+	       qid >= off && qid < off + airoha_lro_num_rxqs(eth);
+}
+
 static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
 {
 	struct airoha_qdma *qdma = q->qdma;
@@ -740,7 +763,7 @@ static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
 	BUILD_BUG_ON(hweight32(AIROHA_RXQ_LRO_EN_MASK) >
 		     AIROHA_MAX_NUM_LRO_QUEUES);
 
-	return !!(AIROHA_RXQ_LRO_EN_MASK & BIT(qid));
+	return airoha_lro_is_rxq(qdma->eth, qid);
 }
 
 int airoha_get_fe_port(struct airoha_gdm_dev *dev);

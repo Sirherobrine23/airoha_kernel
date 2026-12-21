@@ -447,50 +447,51 @@ static int airoha_fe_mc_vlan_clear(struct airoha_eth *eth)
 	return 0;
 }
 
+static bool airoha_fe_crsn_qsel_is_4bit(struct airoha_eth *eth)
+{
+	return false;
+}
+
+static void airoha_fe_set_crsn_qsel(struct airoha_eth *eth, int cdm,
+				    u8 crsn, u8 qsel)
+{
+	bool four_bit = airoha_fe_crsn_qsel_is_4bit(eth);
+	u32 reasons_per_reg = four_bit ? 8 : 4;
+	u32 width = four_bit ? 4 : 5;
+	u32 shift = (crsn % reasons_per_reg) * (four_bit ? 4 : 8);
+	u32 mask = GENMASK(shift + width - 1, shift);
+	u32 reg = crsn / reasons_per_reg;
+
+	airoha_fe_rmw(eth, REG_CDM_CRSN_QSEL(cdm, reg), mask,
+		      (u32)qsel << shift);
+}
+
 static void airoha_fe_crsn_qsel_init(struct airoha_eth *eth)
 {
-	/* CDM1_CRSN_QSEL */
-	airoha_fe_rmw(eth, REG_CDM_CRSN_QSEL(1, CRSN_22 >> 2),
-		      CDM_CRSN_QSEL_REASON_MASK(CRSN_22),
-		      FIELD_PREP(CDM_CRSN_QSEL_REASON_MASK(CRSN_22),
-				 CDM_CRSN_QSEL_Q1));
-	airoha_fe_rmw(eth, REG_CDM_CRSN_QSEL(1, CRSN_08 >> 2),
-		      CDM_CRSN_QSEL_REASON_MASK(CRSN_08),
-		      FIELD_PREP(CDM_CRSN_QSEL_REASON_MASK(CRSN_08),
-				 CDM_CRSN_QSEL_Q1));
-	airoha_fe_rmw(eth, REG_CDM_CRSN_QSEL(1, CRSN_21 >> 2),
-		      CDM_CRSN_QSEL_REASON_MASK(CRSN_21),
-		      FIELD_PREP(CDM_CRSN_QSEL_REASON_MASK(CRSN_21),
-				 CDM_CRSN_QSEL_Q1));
-	airoha_fe_rmw(eth, REG_CDM_CRSN_QSEL(1, CRSN_24 >> 2),
-		      CDM_CRSN_QSEL_REASON_MASK(CRSN_24),
-		      FIELD_PREP(CDM_CRSN_QSEL_REASON_MASK(CRSN_24),
-				 CDM_CRSN_QSEL_Q6));
-	airoha_fe_rmw(eth, REG_CDM_CRSN_QSEL(1, CRSN_25 >> 2),
-		      CDM_CRSN_QSEL_REASON_MASK(CRSN_25),
-		      FIELD_PREP(CDM_CRSN_QSEL_REASON_MASK(CRSN_25),
-				 CDM_CRSN_QSEL_Q1));
-	/* CDM2_CRSN_QSEL */
-	airoha_fe_rmw(eth, REG_CDM_CRSN_QSEL(2, CRSN_08 >> 2),
-		      CDM_CRSN_QSEL_REASON_MASK(CRSN_08),
-		      FIELD_PREP(CDM_CRSN_QSEL_REASON_MASK(CRSN_08),
-				 CDM_CRSN_QSEL_Q1));
-	airoha_fe_rmw(eth, REG_CDM_CRSN_QSEL(2, CRSN_21 >> 2),
-		      CDM_CRSN_QSEL_REASON_MASK(CRSN_21),
-		      FIELD_PREP(CDM_CRSN_QSEL_REASON_MASK(CRSN_21),
-				 CDM_CRSN_QSEL_Q1));
-	airoha_fe_rmw(eth, REG_CDM_CRSN_QSEL(2, CRSN_22 >> 2),
-		      CDM_CRSN_QSEL_REASON_MASK(CRSN_22),
-		      FIELD_PREP(CDM_CRSN_QSEL_REASON_MASK(CRSN_22),
-				 CDM_CRSN_QSEL_Q1));
-	airoha_fe_rmw(eth, REG_CDM_CRSN_QSEL(2, CRSN_24 >> 2),
-		      CDM_CRSN_QSEL_REASON_MASK(CRSN_24),
-		      FIELD_PREP(CDM_CRSN_QSEL_REASON_MASK(CRSN_24),
-				 CDM_CRSN_QSEL_Q6));
-	airoha_fe_rmw(eth, REG_CDM_CRSN_QSEL(2, CRSN_25 >> 2),
-		      CDM_CRSN_QSEL_REASON_MASK(CRSN_25),
-		      FIELD_PREP(CDM_CRSN_QSEL_REASON_MASK(CRSN_25),
-				 CDM_CRSN_QSEL_Q1));
+	static const struct {
+		u8 crsn;
+		u8 cdm1_qsel;
+		u8 cdm2_qsel;
+	} qsel[] = {
+		{ CRSN_22, CDM_CRSN_QSEL_Q1, CDM_CRSN_QSEL_Q1 },
+		{ CRSN_08, CDM_CRSN_QSEL_Q1, CDM_CRSN_QSEL_Q1 },
+		{ CRSN_21, CDM_CRSN_QSEL_Q1, CDM_CRSN_QSEL_Q1 },
+		{ CRSN_24, CDM_CRSN_QSEL_Q6, CDM_CRSN_QSEL_Q6 },
+		{ CRSN_25, CDM_CRSN_QSEL_Q1, CDM_CRSN_QSEL_Q1 },
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(qsel); i++) {
+		u8 q1 = qsel[i].cdm1_qsel;
+		u8 q2 = qsel[i].cdm2_qsel;
+
+		if (q1 >= eth->soc->rx_ring)
+			q1 = CDM_CRSN_QSEL_Q1;
+		if (q2 >= eth->soc->rx_ring)
+			q2 = CDM_CRSN_QSEL_Q1;
+		airoha_fe_set_crsn_qsel(eth, 1, qsel[i].crsn, q1);
+		airoha_fe_set_crsn_qsel(eth, 2, qsel[i].crsn, q2);
+	}
 }
 
 static void airoha_fe_lro_rxq_enable(struct airoha_eth *eth, int qdma_id,
