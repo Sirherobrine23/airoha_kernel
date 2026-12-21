@@ -831,12 +831,22 @@ int airoha_ppe_init(struct airoha_eth *eth);
 void airoha_ppe_deinit(struct airoha_eth *eth);
 void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
 u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe);
-struct airoha_foe_entry *airoha_ppe_foe_get_entry(struct airoha_ppe *ppe,
-						  u32 hash);
 void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
 				    struct airoha_foe_stats64 *stats);
 
 #ifdef CONFIG_DEBUG_FS
+struct airoha_ppe_flow_snapshot {
+	unsigned long cookie;
+	u32 hash;
+	enum airoha_flow_entry_type type;
+	struct airoha_foe_entry data;
+};
+
+int airoha_ppe_debugfs_read_entry(struct airoha_ppe *ppe, u32 index,
+				  struct airoha_foe_entry *entry);
+int airoha_ppe_debugfs_get_flows(struct airoha_ppe *ppe,
+				 struct airoha_ppe_flow_snapshot **snapshot,
+				 u32 *count);
 int airoha_ppe_debugfs_init(struct airoha_ppe *ppe);
 #else
 static inline int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
