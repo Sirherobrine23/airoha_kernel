@@ -615,6 +615,9 @@ struct airoha_gdm_dev {
 	struct airoha_gdm_port *port;
 	struct airoha_eth *eth;
 
+	/* QDMA and TX completion paths can complete the same queue. */
+	spinlock_t tx_complete_lock;
+
 	DECLARE_BITMAP(qos_sq_bmap, AIROHA_NUM_QOS_CHANNELS);
 	struct {
 		u32 cpu_tx_packets;
@@ -625,11 +628,6 @@ struct airoha_gdm_dev {
 	int nbq;
 
 	struct airoha_hw_stats stats;
-
-	/* Serialize netdev_tx_completed_queue() calls per TX queue during
-	 * QDMA migration.
-	 */
-	spinlock_t txq_lock[AIROHA_NUM_NETDEV_TX_RINGS];
 };
 
 struct airoha_gdm_port {

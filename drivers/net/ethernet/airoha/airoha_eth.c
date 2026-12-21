@@ -624,6 +624,10 @@ static int airoha_fe_init(struct airoha_eth *eth)
 	airoha_fe_wr(eth, REG_FE_CDM1_OQ_MAP3, BIT(28));
 
 	airoha_fe_vip_setup(eth);
+	/* EN7581 TDMA flow control uses the PSE shared buffer. */
+	if (airoha_is_7581(eth))
+		airoha_fe_clear(eth, REG_PSE_FC_CFG,
+				EN7581_PSE_TDMA_SHARE_DIS_MASK);
 	airoha_fe_pse_ports_init(eth);
 
 	airoha_fe_set(eth, REG_GDM_MISC_CFG,
@@ -714,24 +718,36 @@ static int airoha_qdma_fill_rx_queue(struct airoha_queue *q)
 		WRITE_ONCE(desc->msg3, 0);
 	}
 
-	if (nframes)
+	if (nframes) {
+		/* Publish descriptor contents before handing ownership to DMA. */
+		dma_wmb();
 		airoha_qdma_rmw(qdma, REG_RX_CPU_IDX(qid),
 				RX_RING_CPU_IDX_MASK,
 				FIELD_PREP(RX_RING_CPU_IDX_MASK, q->head));
+	}
 
 	return nframes;
 }
 
+static u32 airoha_qdma_get_rx_sport(struct airoha_eth *eth,
+				    struct airoha_qdma_desc *desc)
+{
+	u32 msg1 = le32_to_cpu(READ_ONCE(desc->msg1));
+
+	return FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK, msg1);
+}
+
 static struct airoha_gdm_dev *
-airoha_qdma_get_gdm_dev(struct airoha_eth *eth, struct airoha_qdma_desc *desc)
+airoha_qdma_get_gdm_dev(struct airoha_eth *eth, u32 sport)
 {
 	struct airoha_gdm_port *port;
 	u16 p, d;
 
-	if (eth->soc->ops.get_dev_from_sport(desc, &p, &d))
+	if (!eth->soc->ops.get_dev_from_sport ||
+	    eth->soc->ops.get_dev_from_sport(eth, sport, &p, &d))
 		return ERR_PTR(-ENODEV);
 
-	if (p >= ARRAY_SIZE(eth->ports))
+	if (p >= eth->soc->max_gdm_ports)
 		return ERR_PTR(-ENODEV);
 
 	port = eth->ports[p];
@@ -1058,7 +1074,7 @@ static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
 		done += cur;
 	} while (cur && done < budget);
 
-	if (done < budget && napi_complete(napi)) {
+	if (done < budget && napi_complete_done(napi, done)) {
 		struct airoha_qdma *qdma = q->qdma;
 		int i, qid = q - &qdma->q_rx[0];
 		int intr_reg = qid < RX_DONE_HIGH_OFFSET ? QDMA_INT_REG_IDX1
@@ -1253,93 +1269,122 @@ static void airoha_unmap_xmit_buf(struct airoha_eth *eth,
 	default:
 		break;
 	}
+	e->dma_addr = 0;
+	e->dma_len = 0;
 	e->dma_type = AIROHA_DMA_UNMAPPED;
+}
+
+static void airoha_tx_bql_flush(struct net_device *dev, u16 qid,
+				unsigned int pkts, unsigned int bytes)
+{
+	struct airoha_gdm_dev *gdm;
+
+	if (!dev || !pkts)
+		return;
+
+	gdm = netdev_priv(dev);
+	spin_lock_bh(&gdm->tx_complete_lock);
+	netdev_tx_completed_queue(netdev_get_tx_queue(dev, qid), pkts, bytes);
+	spin_unlock_bh(&gdm->tx_complete_lock);
 }
 
 static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 {
 	struct airoha_tx_irq_queue *irq_q;
+	struct airoha_queue *locked_q = NULL;
+	struct net_device *bql_dev = NULL;
+	struct sk_buff_head free_list;
+	unsigned int bql_pkts = 0, bql_bytes = 0;
 	int id, done = 0, irq_queued;
 	struct airoha_qdma *qdma;
 	struct airoha_eth *eth;
+	struct sk_buff *skb;
+	u16 bql_qid = 0;
 	u32 status, head;
 
 	irq_q = container_of(napi, struct airoha_tx_irq_queue, napi);
 	qdma = irq_q->qdma;
 	id = irq_q - &qdma->q_tx_irq[0];
 	eth = qdma->eth;
+	__skb_queue_head_init(&free_list);
 
 	status = airoha_qdma_rr(qdma, REG_IRQ_STATUS(id));
 	head = FIELD_GET(IRQ_HEAD_IDX_MASK, status);
 	head = head % irq_q->size;
 	irq_queued = FIELD_GET(IRQ_ENTRY_LEN_MASK, status);
+	/* The done queue entries/descriptors precede the producer update. */
+	dma_rmb();
 
 	while (irq_queued > 0 && done < budget) {
-		u32 qid, val = irq_q->q[head];
 		struct airoha_qdma_desc *desc;
 		struct airoha_queue_entry *e;
 		struct airoha_queue *q;
-		u32 index, desc_ctrl;
-		struct sk_buff *skb;
+		u32 qid, val, index, desc_ctrl;
+		int retry;
 
-		if (val == 0xff)
+		/* The IRQ status can become visible before the completion entry
+		 * reaches coherent memory.
+		 */
+		for (retry = 0; retry < 16; retry++) {
+			val = READ_ONCE(irq_q->q[head]);
+			if (val != U32_MAX)
+				break;
+
+			dma_rmb();
+			cpu_relax();
+		}
+		if (val == U32_MAX)
 			break;
 
-		irq_q->q[head] = 0xff; /* mark as done */
-		head = (head + 1) % irq_q->size;
-		irq_queued--;
-		done++;
+		/* Order the descriptor read after the completion queue entry. */
+		dma_rmb();
 
 		qid = FIELD_GET(IRQ_RING_IDX_MASK, val);
-		if (qid >= ARRAY_SIZE(qdma->q_tx))
-			continue;
+		if (qid >= eth->soc->tx_ring)
+			goto consume;
 
 		q = &qdma->q_tx[qid];
 		if (!q->ndesc)
-			continue;
+			goto consume;
 
 		index = FIELD_GET(IRQ_DESC_IDX_MASK, val);
 		if (index >= q->ndesc)
-			continue;
+			goto consume;
 
-		spin_lock_bh(&q->lock);
+		if (locked_q != q) {
+			if (locked_q)
+				spin_unlock_bh(&locked_q->lock);
+			spin_lock_bh(&q->lock);
+			locked_q = q;
+		}
 
 		if (!q->queued)
-			goto unlock;
-
-		desc = &q->desc[index];
-		desc_ctrl = le32_to_cpu(desc->ctrl);
-
-		if (!(desc_ctrl & QDMA_DESC_DONE_MASK) &&
-		    !(desc_ctrl & QDMA_DESC_DROP_MASK))
-			goto unlock;
+			goto consume;
 
 		e = &q->entry[index];
-		skb = e->skb;
-		e->skb = NULL;
+		if (!e->dma_len)
+			goto consume;
 
+		desc = &q->desc[index];
+		desc_ctrl = le32_to_cpu(READ_ONCE(desc->ctrl));
+		if (!(desc_ctrl & (QDMA_DESC_DONE_MASK | QDMA_DESC_DROP_MASK)))
+			break;
+
+		dma_rmb();
+		skb = e->skb;
 		airoha_unmap_xmit_buf(eth, e);
+		e->skb = NULL;
 		list_add_tail(&e->list, &q->tx_list);
 
 		WRITE_ONCE(desc->msg0, 0);
 		WRITE_ONCE(desc->msg1, 0);
 		q->queued--;
 
-		if (skb) {
-			struct airoha_gdm_dev *dev = netdev_priv(skb->dev);
-			u16 qidx = skb_get_queue_mapping(skb);
-			struct netdev_queue *txq;
+		if (skb)
+			__skb_queue_tail(&free_list, skb);
 
-			txq = skb_get_tx_queue(skb->dev, skb);
-
-			spin_lock_bh(&dev->txq_lock[qidx]);
-			netdev_tx_completed_queue(txq, 1, skb->len);
-			spin_unlock_bh(&dev->txq_lock[qidx]);
-
-			dev_kfree_skb_any(skb);
-		}
-
-		if (q->txq_stopped && q->ndesc - q->queued >= q->free_thr) {
+		if (unlikely(q->txq_stopped) &&
+		    q->ndesc - q->queued >= q->free_thr) {
 			/* Since multiple net_device TX queues can share the
 			 * same hw QDMA TX queue, there is no guarantee we have
 			 * inflight packets queued in hw belonging to a
@@ -1350,13 +1395,38 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 			 */
 			airoha_qdma_wake_netdev_txqs(q);
 		}
-
-unlock:
-		spin_unlock_bh(&q->lock);
+consume:
+		WRITE_ONCE(irq_q->q[head], U32_MAX);
+		head = (head + 1) % irq_q->size;
+		irq_queued--;
+		done++;
 	}
+
+	if (locked_q)
+		spin_unlock_bh(&locked_q->lock);
+
+	while ((skb = __skb_dequeue(&free_list)) != NULL) {
+		u16 skb_qid = skb_get_queue_mapping(skb);
+
+		if (bql_dev != skb->dev || bql_qid != skb_qid) {
+			airoha_tx_bql_flush(bql_dev, bql_qid,
+					    bql_pkts, bql_bytes);
+			bql_dev = skb->dev;
+			bql_qid = skb_qid;
+			bql_pkts = 0;
+			bql_bytes = 0;
+		}
+		bql_pkts++;
+		bql_bytes += skb->len;
+		napi_consume_skb(skb, budget);
+	}
+	airoha_tx_bql_flush(bql_dev, bql_qid, bql_pkts, bql_bytes);
 
 	if (done) {
 		int i, len = done >> 7;
+
+		/* Publish empty markers before returning entries to HW. */
+		dma_wmb();
 
 		for (i = 0; i < len; i++)
 			airoha_qdma_rmw(qdma, REG_IRQ_CLEAR_LEN(id),
@@ -1365,7 +1435,7 @@ unlock:
 				IRQ_CLEAR_LEN_MASK, (done & 0x7f));
 	}
 
-	if (done < budget && napi_complete(napi))
+	if (done < budget && napi_complete_done(napi, done))
 		airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX0,
 				       TX_DONE_INT_MASK(id));
 
@@ -1507,10 +1577,15 @@ static void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
 			WRITE_ONCE(desc->msg2, 0);
 
 			if (skb) {
-				struct netdev_queue *txq;
+				if (skb->dev) {
+					struct airoha_gdm_dev *dev = netdev_priv(skb->dev);
+					struct netdev_queue *txq;
 
-				txq = skb_get_tx_queue(skb->dev, skb);
-				netdev_tx_completed_queue(txq, 1, skb->len);
+					txq = skb_get_tx_queue(skb->dev, skb);
+					spin_lock_bh(&dev->tx_complete_lock);
+					netdev_tx_completed_queue(txq, 1, skb->len);
+					spin_unlock_bh(&dev->tx_complete_lock);
+				}
 				dev_kfree_skb_any(skb);
 				e->skb = NULL;
 			}
@@ -1745,16 +1820,22 @@ static irqreturn_t airoha_irq_handler(int irq, void *dev_instance)
 	struct airoha_qdma *qdma = irq_bank->qdma;
 	u32 rx_intr_mask = 0, rx_intr1, rx_intr2;
 	u32 intr[ARRAY_SIZE(irq_bank->irqmask)];
+	u32 pending = 0;
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(intr); i++) {
 		intr[i] = airoha_qdma_rr(qdma, REG_INT_STATUS(i));
 		intr[i] &= irq_bank->irqmask[i];
 		airoha_qdma_wr(qdma, REG_INT_STATUS(i), intr[i]);
+		pending |= intr[i];
 	}
 
-	if (!test_bit(DEV_STATE_INITIALIZED, &qdma->eth->state))
+	if (!pending)
 		return IRQ_NONE;
+
+	if (!test_bit(DEV_STATE_INITIALIZED, &qdma->eth->state) ||
+	    !test_bit(DEV_STATE_NAPI_STARTED, &qdma->eth->state))
+		return IRQ_HANDLED;
 
 	rx_intr1 = intr[1] & RX_DONE_LOW_INT_MASK;
 	if (rx_intr1) {
@@ -2231,10 +2312,17 @@ static void airoha_dev_set_xmit_frame_size(struct net_device *netdev)
 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
 
 	airoha_ppe_set_xmit_frame_size(dev);
-	if (!airoha_is_lan_gdm_dev(dev))
+	if (!airoha_is_lan_gdm_dev(dev)) {
+		/* WAN_MTU0 gates the egress L2 frame length for wan-port
+		 * forwarding (HIT_BIND_EXCEED_MTU). Account for Ethernet
+		 * header, VLAN/PPPoE tags and FCS.
+		 */
+		u32 wan_mtu = netdev->mtu + ETH_HLEN + 2 * VLAN_HLEN +
+			      8 /* PPPoE */ + ETH_FCS_LEN;
+
 		airoha_fe_rmw(dev->eth, REG_WAN_MTU0, WAN_MTU0_MASK,
-			      FIELD_PREP(WAN_MTU0_MASK,
-					 VLAN_ETH_HLEN + netdev->mtu));
+			      FIELD_PREP(WAN_MTU0_MASK, wan_mtu));
+	}
 }
 
 static int airoha_dev_open(struct net_device *netdev)
@@ -2262,8 +2350,10 @@ static int airoha_dev_open(struct net_device *netdev)
 
 	netif_tx_start_all_queues(netdev);
 	err = airoha_set_vip_for_gdm_port(dev, true);
-	if (err)
+	if (err) {
+		netif_tx_disable(netdev);
 		return err;
+	}
 
 	if (netdev_uses_dsa(netdev))
 		airoha_fe_set(qdma->eth, REG_GDM_INGRESS_CFG(port->id),
@@ -2847,6 +2937,8 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
 		q->txq_stopped = true;
 	}
 
+	/* Publish every descriptor before handing ownership to hardware. */
+	dma_wmb();
 	if (netif_xmit_stopped(txq) || !netdev_xmit_more())
 		airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(qid),
 				TX_RING_CPU_IDX_MASK,
@@ -3870,7 +3962,7 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 {
 	struct net_device *netdev;
 	struct airoha_gdm_dev *dev;
-	int err, i;
+	int err;
 	u8 index;
 
 	netdev = devm_alloc_etherdev_mqs(eth->dev, sizeof(*dev),
@@ -3931,8 +4023,7 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 	netdev->dev.of_node = of_node_get(np);
 	dev = netdev_priv(netdev);
 	u64_stats_init(&dev->stats.syncp);
-	for (i = 0; i < AIROHA_NUM_NETDEV_TX_RINGS; i++)
-		spin_lock_init(&dev->txq_lock[i]);
+	spin_lock_init(&dev->tx_complete_lock);
 	dev->port = port;
 	dev->eth = eth;
 	dev->nbq = nbq;
