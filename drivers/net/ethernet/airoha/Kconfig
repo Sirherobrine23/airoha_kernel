@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config NET_VENDOR_AIROHA
 	bool "Airoha devices"
-	depends on ARCH_AIROHA || COMPILE_TEST
+	depends on ARCH_AIROHA || ECONET || COMPILE_TEST
 	help
 	  If you have a Airoha SoC with ethernet, say Y.
 
@@ -9,6 +9,7 @@ if NET_VENDOR_AIROHA
 
 config NET_AIROHA_NPU
 	tristate "Airoha NPU support"
+	depends on ARCH_AIROHA || COMPILE_TEST
 	select WANT_DEV_COREDUMP
 	select REGMAP_MMIO
 	help
@@ -18,7 +19,8 @@ config NET_AIROHA_NPU
 config NET_AIROHA
 	tristate "Airoha SoC Gigabit Ethernet support"
 	depends on NET_DSA || !NET_DSA
-	select NET_AIROHA_NPU
+	depends on OF
+	imply NET_AIROHA_NPU if ARCH_AIROHA
 	select PAGE_POOL
 	help
 	  This driver supports the gigabit ethernet MACs in the
