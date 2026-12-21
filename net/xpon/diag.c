@@ -815,6 +815,12 @@ static void diag_link(struct xpon_device *xpon, bool los, bool carrier,
 		      u32 rx_power_nw, u32 tx_power_nw)
 {
 	atomic_inc(&cnt_link);
+	/* The caller passes no levels when it cannot read them there. */
+	if (!rx_power_nw && !tx_power_nw) {
+		diag_append("xpon%u LINK los=%u carrier=%u\n",
+			    xpon ? xpon->id : 0, los, carrier);
+		return;
+	}
 	diag_append("xpon%u LINK los=%u carrier=%u rx_nw=%u tx_nw=%u\n",
 		    xpon ? xpon->id : 0, los, carrier,
 		    rx_power_nw, tx_power_nw);

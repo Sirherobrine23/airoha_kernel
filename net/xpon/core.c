@@ -853,19 +853,21 @@ static void xpon_update_optical_signal(struct xpon_device *xpon,
 	xpon->state.signal_detect = sd;
 	spin_unlock_irqrestore(&xpon->state_lock, flags);
 
-	if (los != prev_los) {
+	/* The activation FSM comes first: TO2 gives a popup only 100 ms. */
+	if (xpon_mode_is_itu(xpon))
+		xpon_ploam_notify_signal(xpon, sd);
+
+	xpon_sync_netdev_state(xpon);
+	xpon_queue_event(xpon, XPON_EVENT_OPTICAL | XPON_EVENT_CARRIER);
+
+	/* Reading the optical levels is slow I2C; only the tracer wants them. */
+	if (los != prev_los && rcu_access_pointer(xpon_diag_ops)) {
 		struct xpon_optical_telemetry telem = {};
 
 		xpon_optical_get_telemetry(xpon, &telem);
 		xpon_diag_link(xpon, los, cur_carrier,
 			       telem.rx_power_nw, telem.tx_power_nw);
 	}
-
-	if (xpon_mode_is_itu(xpon))
-		xpon_ploam_notify_signal(xpon, sd);
-
-	xpon_sync_netdev_state(xpon);
-	xpon_queue_event(xpon, XPON_EVENT_OPTICAL | XPON_EVENT_CARRIER);
 }
 
 void xpon_refresh_optical_signal(struct xpon_device *xpon)
@@ -996,16 +998,16 @@ void xpon_sync_netdev_state(struct xpon_device *xpon)
 	spin_unlock_irqrestore(&xpon->state_lock, flags);
 
 	if (carrier != prev_carrier) {
-		struct xpon_optical_telemetry telem = {};
-
 		dev_dbg(xpon->parent,
 			"xpon%u: link %s (reg=%s omci=%u rules=%u)\n",
 			xpon->id, carrier ? "up" : "down",
 			xpon_registration_name(st.registration),
 			omci_op, rules);
-		xpon_optical_get_telemetry(xpon, &telem);
-		xpon_diag_link(xpon, st.los, carrier,
-			       telem.rx_power_nw, telem.tx_power_nw);
+		/*
+		 * No optical levels here: the PLOAM FSM reports registration
+		 * changes with its lock held, and reading them is slow I2C.
+		 */
+		xpon_diag_link(xpon, st.los, carrier, 0, 0);
 	}
 
 	xpon_netdev_update_carrier(xpon);
