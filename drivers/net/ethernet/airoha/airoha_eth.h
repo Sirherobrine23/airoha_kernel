@@ -499,11 +499,6 @@ struct airoha_foe_entry {
 	};
 };
 
-struct airoha_foe_stats {
-	u32 bytes;
-	u32 packets;
-};
-
 struct airoha_foe_stats64 {
 	u64 bytes;
 	u64 packets;
