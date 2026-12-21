@@ -2948,7 +2948,18 @@ static void airoha_qdma_wake_netdev_txqs(struct airoha_queue *q)
 
 			netdev = netdev_from_priv(dev);
 			for (j = 0; j < netdev->num_tx_queues; j++) {
-				if (airoha_qdma_get_txq(qdma, j) != qid)
+				bool xpon_dev = test_bit(AIROHA_DEV_F_XPON_MANAGED,
+							 &dev->flags);
+
+				/*
+				 * On xPON-managed netdevs, classifier-selected
+				 * QDMA rings (e.g. q_tx[0]) can receive frames
+				 * from any Linux TX subqueue (e.g. tx-7). Wake
+				 * all subqueues to avoid stranding a stopped
+				 * subqueue.
+				 */
+				if (!xpon_dev &&
+				    airoha_qdma_get_txq(qdma, j) != qid)
 					continue;
 
 				netif_wake_subqueue(netdev, j);
