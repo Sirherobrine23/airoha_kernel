@@ -353,6 +353,7 @@ struct airoha_queue_entry {
 	};
 	dma_addr_t dma_addr;
 	u16 dma_len;
+	bool skip_bql;
 };
 
 struct airoha_queue {

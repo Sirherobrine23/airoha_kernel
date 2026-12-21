@@ -1300,7 +1300,7 @@ static irqreturn_t econet_irq_handler(int irq_num, void *dev_instance)
 }
 
 static int airoha_qdma_tx_enqueue(struct airoha_qdma *qdma, struct sk_buff *skb,
-				  u32 msg0, u32 msg1, int qid)
+				  u32 msg0, u32 msg1, int qid, bool skip_bql)
 {
 	struct airoha_eth *eth = qdma->eth;
 	bool shared_irq = airoha_shared_irq(eth);
@@ -1328,6 +1328,9 @@ static int airoha_qdma_tx_enqueue(struct airoha_qdma *qdma, struct sk_buff *skb,
 		/* Leave one sentinel, plus a reserve for netdevs when WHNAT sends. */
 		if (q->ndesc - q->queued <= AIROHA_WHNAT_TX_RESERVE + nr_frags - 1)
 			return -EAGAIN;
+	} else if (skip_bql) {
+		if (q->queued + nr_frags >= q->ndesc)
+			return -EBUSY;
 	} else {
 		txq = skb_get_tx_queue(skb->dev, skb);
 		if (q->queued + nr_frags >= q->ndesc) {
@@ -1369,6 +1372,7 @@ static int airoha_qdma_tx_enqueue(struct airoha_qdma *qdma, struct sk_buff *skb,
 		if (!shared_irq && !airoha_is(eth, 7523, 7580))
 			airoha_desc_write(eth, &desc->msg2, 0xffff);
 		e->skb = i + 1 == nr_frags ? skb : NULL;
+		e->skip_bql = (i + 1 == nr_frags) && skip_bql;
 	}
 	while (!list_empty(&tx_list))
 		list_del_init(tx_list.next);
@@ -1392,7 +1396,7 @@ static int airoha_qdma_tx_enqueue(struct airoha_qdma *qdma, struct sk_buff *skb,
 	dma_wmb();
 	if (shared_irq) {
 		airoha_qdma_wr(qdma, REG_EN751221_TX_CPU_IDX(qid), index);
-	} else if (!txq || netif_xmit_stopped(txq) || !netdev_xmit_more() ||
+	} else if (skip_bql || !txq || netif_xmit_stopped(txq) || !netdev_xmit_more() ||
 		   airoha_tso_is_v2(eth)) {
 		airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(qid),
 				TX_RING_CPU_IDX_MASK,
@@ -1405,6 +1409,7 @@ unmap:
 	list_for_each_entry(e, &tx_list, list) {
 		airoha_unmap_xmit_buf(eth, e);
 		e->skb = NULL;
+		e->skip_bql = false;
 		if (!shared_irq) {
 			struct airoha_qdma_desc *desc = &q->desc[e - q->entry];
 
@@ -1946,7 +1951,7 @@ int airoha_whnat_qdma_xmit(struct airoha_qdma *qdma, struct sk_buff *skb)
 				GENMASK(9, 0);
 	}
 
-	return airoha_qdma_tx_enqueue(qdma, skb, msg0, msg1, 0);
+	return airoha_qdma_tx_enqueue(qdma, skb, msg0, msg1, 0, false);
 }
 
 int airoha_qdma_mips_set_xpon_irq(struct airoha_qdma *qdma,
@@ -2988,6 +2993,7 @@ void airoha_unmap_xmit_buf(struct airoha_eth *eth,
 	e->dma_addr = 0;
 	e->dma_len = 0;
 	e->dma_type = AIROHA_DMA_UNMAPPED;
+	e->skip_bql = false;
 }
 
 static void airoha_tx_bql_flush(struct net_device *dev, u16 qid,
@@ -3009,9 +3015,10 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 	struct airoha_tx_irq_queue *irq_q;
 	struct airoha_queue *locked_q = NULL;
 	struct net_device *wake_dev = NULL, *bql_dev = NULL;
-	struct sk_buff_head free_list;
+	struct sk_buff_head free_list, oam_free_list;
 	unsigned int bql_pkts = 0, bql_bytes = 0;
 	int id, done = 0, irq_queued;
+	bool skip_bql;
 	struct airoha_qdma *qdma;
 	struct airoha_eth *eth;
 	struct sk_buff *skb;
@@ -3025,6 +3032,7 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 	eth = qdma->eth;
 	shared_irq = airoha_shared_irq(eth);
 	__skb_queue_head_init(&free_list);
+	__skb_queue_head_init(&oam_free_list);
 
 	status = airoha_qdma_rr(qdma, shared_irq ? REG_EN751221_IRQ_STATUS :
 						   REG_IRQ_STATUS(id));
@@ -3098,6 +3106,7 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 
 		dma_rmb();
 		skb = e->skb;
+		skip_bql = e->skip_bql;
 		airoha_unmap_xmit_buf(eth, e);
 		e->skb = NULL;
 		/* TX completions may arrive out of order. */
@@ -3123,7 +3132,8 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
 
 		/* Intermediate TSO/SG descriptors do not own the skb. */
 		if (skb)
-			__skb_queue_tail(&free_list, skb);
+			__skb_queue_tail(skip_bql ? &oam_free_list : &free_list,
+					 skb);
 
 		if (unlikely(q->txq_stopped) &&
 		    q->ndesc - q->queued >= q->free_thr) {
@@ -3171,6 +3181,8 @@ consume:
 		napi_consume_skb(skb, budget);
 	}
 	airoha_tx_bql_flush(bql_dev, bql_qid, bql_pkts, bql_bytes);
+	while ((skb = __skb_dequeue(&oam_free_list)) != NULL)
+		napi_consume_skb(skb, budget);
 
 	/* Only sweep all conduit TX queues when xmit actually stopped one due
 	 * to ring-full pressure; avoiding unconditional 256-queue wakeups keeps
@@ -3340,6 +3352,7 @@ void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
 			struct airoha_queue_entry *e = &q->entry[j];
 			struct airoha_qdma_desc *desc = &q->desc[j];
 			struct sk_buff *skb = e->skb;
+			bool skip_bql = e->skip_bql;
 
 			if (e->dma_type == AIROHA_DMA_UNMAPPED)
 				continue;
@@ -3357,7 +3370,7 @@ void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
 			}
 
 			if (skb) {
-				if (!shared_irq && skb->dev) {
+				if (!shared_irq && !skip_bql && skb->dev) {
 					struct netdev_queue *txq;
 
 					txq = skb_get_tx_queue(skb->dev, skb);
@@ -6834,7 +6847,7 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
 		}
 	}
 
-	ret = airoha_qdma_tx_enqueue(qdma, skb, msg0, msg1, qid);
+	ret = airoha_qdma_tx_enqueue(qdma, skb, msg0, msg1, qid, xpon_oam);
 	if (ret == -EBUSY) {
 		rcu_read_unlock();
 		return NETDEV_TX_BUSY;
