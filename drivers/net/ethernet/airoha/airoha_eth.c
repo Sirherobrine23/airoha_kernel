@@ -2342,7 +2342,7 @@ static int airoha_dev_open(struct net_device *netdev)
 	qdma_id = qdma - &qdma->eth->qdma[0];
 
 	if (qdma->users > 1 && (airoha_fe_lro_is_enabled(qdma->eth, qdma_id) ||
-				(netdev->features & NETIF_F_LRO))) {
+				(netdev->features & NETIF_F_GRO_HW))) {
 		netdev_warn(netdev, "required to disable LRO on QDMA%d\n",
 			    qdma_id);
 		return -EBUSY;
@@ -2371,7 +2371,7 @@ static int airoha_dev_open(struct net_device *netdev)
 	airoha_set_gdm_port_fwd_cfg(qdma->eth, REG_GDM_FWD_CFG(port->id),
 				    pse_port);
 
-	if (netdev->features & NETIF_F_LRO)
+	if (netdev->features & NETIF_F_GRO_HW)
 		airoha_dev_lro_enable(dev);
 
 	return 0;
@@ -2392,7 +2392,7 @@ static int airoha_dev_stop(struct net_device *netdev)
 					    REG_GDM_FWD_CFG(port->id),
 					    FE_PSE_PORT_DROP);
 
-	if (netdev->features & NETIF_F_LRO)
+	if (netdev->features & NETIF_F_GRO_HW)
 		airoha_dev_lro_disable(dev);
 
 	return 0;
@@ -2586,7 +2586,7 @@ static void airoha_dev_set_qdma(struct airoha_gdm_dev *dev)
 	}
 
 	airoha_update_netdev_features(dev);
-	if (netdev->features & NETIF_F_LRO)
+	if (netdev->features & NETIF_F_GRO_HW)
 		airoha_dev_lro_enable(dev);
 }
 
@@ -2747,7 +2747,7 @@ static netdev_features_t airoha_dev_fix_features(struct net_device *netdev,
 
 	qdma = airoha_qdma_deref(dev);
 	if (qdma->users > 1)
-		features &= ~NETIF_F_LRO;
+		features &= ~NETIF_F_GRO_HW;
 
 	return features;
 }
@@ -2757,7 +2757,7 @@ static int airoha_dev_set_features(struct net_device *netdev,
 {
 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
 
-	if (features & NETIF_F_LRO)
+	if (features & NETIF_F_GRO_HW)
 		airoha_dev_lro_enable(dev);
 	else
 		airoha_dev_lro_disable(dev);
@@ -3977,7 +3977,7 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
 	netdev->ethtool_ops = &airoha_ethtool_ops;
 	netdev->max_mtu = AIROHA_MAX_MTU;
 	netdev->watchdog_timeo = 5 * HZ;
-	netdev->hw_features = AIROHA_HW_FEATURES | NETIF_F_LRO;
+	netdev->hw_features = AIROHA_HW_FEATURES | NETIF_F_GRO_HW;
 	netdev->features |= AIROHA_HW_FEATURES;
 	netdev->vlan_features = AIROHA_HW_FEATURES;
 	SET_NETDEV_DEV(netdev, eth->dev);
