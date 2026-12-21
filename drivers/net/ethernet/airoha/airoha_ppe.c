@@ -3505,8 +3505,364 @@ static void airoha_ppe_v1_bind_flow(struct airoha_ppe *ppe,
 	flow->hash = bind_hash;
 }
 
+static struct airoha_flow_table_entry *
+airoha_ppe_v1_l2_lookup(struct airoha_ppe *ppe,
+			const struct airoha_foe_v1_tuple *tuple)
+{
+	struct airoha_flow_table_entry *flow;
+
+	hlist_for_each_entry(flow, &ppe->v1.l2_flows, v1_list) {
+		if (flow->v1_l2_vlan == tuple->vlan &&
+		    ether_addr_equal(flow->v1_l2_smac, tuple->smac) &&
+		    ether_addr_equal(flow->v1_l2_dmac, tuple->dmac))
+			return flow;
+	}
+
+	return NULL;
+}
+
+static void airoha_foe_v1_entry_apply_output(struct airoha_foe_entry *entry,
+					     struct airoha_foe_entry *tmpl)
+{
+	const u32 ib1_mask = AIROHA_FOE_V1_IB1_BIND_VLAN_LAYER |
+			     AIROHA_FOE_V1_IB1_BIND_VLAN_TAG |
+			     AIROHA_FOE_IB1_BIND_VPM;
+	const u32 ib2_mask = AIROHA_FOE_V1_IB2_PSE_PORT |
+			     AIROHA_FOE_V1_IB2_PSE_QOS | AIROHA_FOE_V1_IB2_QID;
+	const u32 data_mask = AIROHA_FOE_V1_SHAPER_ID | AIROHA_FOE_V1_CHANNEL;
+	u32 *ib2 = airoha_foe_v1_ib2(entry), *data = airoha_foe_v1_data(entry);
+
+	entry->ib1 = (entry->ib1 & ~ib1_mask) | (tmpl->ib1 & ib1_mask);
+	*ib2 = (*ib2 & ~ib2_mask) | (*airoha_foe_v1_ib2(tmpl) & ib2_mask);
+	*data = (*data & ~data_mask) | (*airoha_foe_v1_data(tmpl) & data_mask);
+	airoha_foe_v1_l2(entry)[0] = airoha_foe_v1_l2(tmpl)[0];
+}
+
+static struct airoha_flow_table_entry *
+airoha_ppe_v1_l2_subflow(struct airoha_ppe *ppe,
+			 struct airoha_flow_table_entry *parent,
+			 const struct airoha_foe_v1_tuple *tuple)
+{
+	struct airoha_flow_table_entry *flow;
+	struct airoha_flow_data data = {
+		.src_port = cpu_to_be16(tuple->src_port),
+		.dst_port = cpu_to_be16(tuple->dest_port),
+	};
+	struct airoha_foe_entry *entry;
+
+	if (parent->v1_children >= AIROHA_PPE_V1_L2_MAX_SUBFLOWS) {
+		airoha_ppe_foe_remove_l2_flow(ppe, parent, false);
+		airoha_ppe_flush_sram_entries(ppe);
+		if (parent->v1_children >= AIROHA_PPE_V1_L2_MAX_SUBFLOWS) {
+			ppe->v1.l2_subflow_full++;
+			return NULL;
+		}
+	}
+
+	flow = kzalloc_obj(*flow, GFP_ATOMIC);
+	if (!flow)
+		return NULL;
+
+	entry = &flow->data;
+	ether_addr_copy(data.eth.h_source, tuple->smac);
+	ether_addr_copy(data.eth.h_dest, tuple->dmac);
+	if (tuple->pppoe) {
+		data.pppoe.num = 1;
+		data.pppoe.sid = tuple->pppoe_sid;
+	}
+	if (tuple->addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS) {
+		data.v4.src_addr = cpu_to_be32(tuple->v4.src);
+		data.v4.dst_addr = cpu_to_be32(tuple->v4.dest);
+
+		airoha_ppe_foe_entry_prepare(ppe->eth, entry, NULL,
+					     PPE_PKT_TYPE_IPV4_HNAPT, &data,
+					     tuple->l4proto, 0);
+		airoha_ppe_foe_entry_set_ipv4_tuple(entry, &data, false);
+		airoha_ppe_foe_entry_set_ipv4_tuple(entry, &data, true);
+		flow->src_ip = tuple->v4.src;
+		flow->dest_ip = tuple->v4.dest;
+	} else {
+		data.v6.src_addr = tuple->v6.src;
+		data.v6.dst_addr = tuple->v6.dest;
+
+		airoha_ppe_foe_entry_prepare(ppe->eth, entry, NULL,
+					     PPE_PKT_TYPE_IPV6_ROUTE_5T, &data,
+					     tuple->l4proto, 0);
+		airoha_ppe_foe_entry_set_ipv6_tuple(entry, &data);
+		flow->src_ip6 = tuple->v6.src;
+		flow->dest_ip6 = tuple->v6.dest;
+	}
+	airoha_foe_v1_entry_apply_output(entry, &parent->data);
+
+	flow->type = FLOW_TYPE_L2_SUBFLOW;
+	flow->v1_parent = parent;
+	flow->addr_type = tuple->addr_type;
+	flow->src_port = tuple->src_port;
+	flow->dest_port = tuple->dest_port;
+	flow->hash = AIROHA_FOE_V1_INVALID_HASH;
+	flow->v1_lastused = jiffies;
+	flow->v1_owner = parent->v1_owner;
+	hlist_add_head(&flow->l2_subflow_node, &parent->l2_flows);
+	hlist_add_head(&flow->v1_list, &ppe->pending_flows);
+	parent->v1_children++;
+	ppe->v1.l2_subflows++;
+
+	return flow;
+}
+
+void airoha_ppe_v1_check_skb(struct airoha_ppe *ppe, struct sk_buff *skb,
+			     u16 hash, u8 reason)
+{
+	struct airoha_flow_table_entry *flow, *parent;
+	struct airoha_foe_v1_tuple tuple;
+
+	if (!ppe || !READ_ONCE(ppe->offload_setup_done))
+		return;
+
+	if (hash >= PPE_DRAM_NUM_ENTRIES)
+		return;
+
+	if (reason == AIROHA_PPE_CPU_REASON_KEEPALIVE_DUP_OLD_HDR) {
+		WRITE_ONCE(ppe->v1.rx_keepalive,
+			   READ_ONCE(ppe->v1.rx_keepalive) + 1);
+		return;
+	}
+
+	if (reason != AIROHA_PPE_CPU_REASON_NO_FLOW &&
+	    reason != AIROHA_PPE_CPU_REASON_HIT_UNBIND &&
+	    reason != AIROHA_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+		return;
+
+	if (skb_headlen(skb) >= ETH_HLEN &&
+	    is_multicast_ether_addr(skb->data)) {
+		WRITE_ONCE(ppe->v1.rx_multicast_skip,
+			   READ_ONCE(ppe->v1.rx_multicast_skip) + 1);
+		return;
+	}
+
+	if (!airoha_foe_v1_parse_tuple(skb, &tuple))
+		return;
+
+	spin_lock_bh(&ppe_lock);
+	hlist_for_each_entry(flow, &ppe->pending_flows, v1_list) {
+		if (!airoha_foe_v1_flow_matches_tuple(flow, &tuple))
+			continue;
+
+		airoha_ppe_v1_bind_flow(ppe, flow, hash);
+		goto out;
+	}
+
+	if (hlist_empty(&ppe->v1.l2_flows))
+		goto out;
+
+	ppe->v1.l2_lookups++;
+	parent = airoha_ppe_v1_l2_lookup(ppe, &tuple);
+	if (!parent) {
+		ppe->v1.l2_misses++;
+		goto out;
+	}
+
+	flow = airoha_ppe_v1_l2_subflow(ppe, parent, &tuple);
+	if (flow)
+		airoha_ppe_v1_bind_flow(ppe, flow, hash);
+out:
+	spin_unlock_bh(&ppe_lock);
+}
+
+static void airoha_ppe_v1_flush(struct airoha_ppe *ppe)
+{
+	struct airoha_flow_table_entry *flow;
+	struct hlist_node *tmp;
+	HLIST_HEAD(free_flows);
+	HLIST_HEAD(free_l2);
+
+	spin_lock_bh(&ppe_lock);
+	hlist_for_each_entry(flow, &ppe->pending_flows, v1_list) {
+		airoha_ppe_foe_remove_flow(ppe, flow);
+		if (flow->type == FLOW_TYPE_L2_SUBFLOW)
+			hlist_del_init(&flow->l2_subflow_node);
+	}
+	hlist_move_list(&ppe->pending_flows, &free_flows);
+	hlist_move_list(&ppe->v1.l2_flows, &free_l2);
+	spin_unlock_bh(&ppe_lock);
+
+	hlist_for_each_entry_safe(flow, tmp, &free_flows, v1_list) {
+		if (!flow->v1_parent)
+			rhashtable_remove_fast(&ppe->eth->flow_table,
+					       &flow->node,
+					       airoha_flow_table_params);
+		hlist_del_init(&flow->v1_list);
+		kfree(flow);
+	}
+	hlist_for_each_entry_safe(flow, tmp, &free_l2, v1_list) {
+		rhashtable_remove_fast(&ppe->eth->flow_table, &flow->node,
+				       airoha_flow_table_params);
+		hlist_del_init(&flow->v1_list);
+		kfree(flow);
+	}
+
+	memset(ppe->foe, 0,
+	       (size_t)PPE_DRAM_NUM_ENTRIES * PPE_ENTRY_SIZE);
+	dma_wmb();
+	airoha_ppe_flush_sram_entries(ppe);
+}
+
+/* Flush flows belonging to one flow block before its DESTROY callbacks are lost. */
+static void airoha_ppe_v1_flush_owner(struct airoha_ppe *ppe,
+				      const void *owner)
+{
+	struct airoha_flow_table_entry *flow;
+	struct hlist_node *tmp;
+	HLIST_HEAD(free_list);
+
+	spin_lock_bh(&ppe_lock);
+	hlist_for_each_entry_safe(flow, tmp, &ppe->pending_flows, v1_list) {
+		if (flow->v1_owner != owner)
+			continue;
+		airoha_ppe_foe_remove_flow(ppe, flow);
+		if (flow->type == FLOW_TYPE_L2_SUBFLOW)
+			hlist_del_init(&flow->l2_subflow_node);
+		hlist_del_init(&flow->v1_list);
+		hlist_add_head(&flow->v1_list, &free_list);
+	}
+	hlist_for_each_entry_safe(flow, tmp, &ppe->v1.l2_flows, v1_list) {
+		if (flow->v1_owner == owner) {
+			hlist_del_init(&flow->v1_list);
+			hlist_add_head(&flow->v1_list, &free_list);
+		}
+	}
+	airoha_ppe_flush_sram_entries(ppe);
+	spin_unlock_bh(&ppe_lock);
+
+	hlist_for_each_entry_safe(flow, tmp, &free_list, v1_list) {
+		if (!flow->v1_parent)
+			rhashtable_remove_fast(&ppe->eth->flow_table,
+					       &flow->node,
+					       airoha_flow_table_params);
+		hlist_del_init(&flow->v1_list);
+		kfree(flow);
+	}
+}
+
+static unsigned long
+airoha_ppe_v1_flow_lastused(struct airoha_ppe *ppe,
+			    struct airoha_flow_table_entry *flow)
+{
+	u32 ib1, state, idle;
+	unsigned long lastused;
+	u16 hash = flow->hash;
+
+	lockdep_assert_held(&ppe_lock);
+	if (!READ_ONCE(ppe->offload_setup_done) ||
+	    hash == AIROHA_FOE_V1_INVALID_HASH ||
+	    hash >= PPE_DRAM_NUM_ENTRIES ||
+	    airoha_ppe_v1_foe_owner(ppe, hash) != flow)
+		return flow->v1_lastused;
+
+	dma_rmb();
+	ib1 = READ_ONCE(airoha_ppe_v1_slot(ppe, hash)[0]);
+	state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, ib1);
+	if (state != AIROHA_FOE_STATE_BIND && state != AIROHA_FOE_STATE_FIN)
+		return flow->v1_lastused;
+
+	idle = airoha_ppe_get_entry_idle_time(ppe, ib1);
+	lastused = jiffies - idle * HZ;
+	if (time_after(lastused, flow->v1_lastused))
+		flow->v1_lastused = lastused;
+
+	return flow->v1_lastused;
+}
+
+struct airoha_ppe_block_priv {
+	struct net_device *dev;
+	struct airoha_ppe *ppe;
+};
+
+static void airoha_ppe_block_priv_release(void *cb_priv)
+{
+	kfree(cb_priv);
+}
+
+static int airoha_ppe_tc_block_cb(enum tc_setup_type type, void *type_data,
+				  void *cb_priv)
+{
+	struct airoha_ppe_block_priv *priv = cb_priv;
+	struct net_device *dev = priv->dev;
+	struct airoha_ppe *ppe = priv->ppe;
+	int ret;
+
+	if (!ppe || !tc_can_offload(dev) || type != TC_SETUP_CLSFLOWER)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&flow_offload_mutex);
+	ret = airoha_ppe_flow_offload_cmd(ppe->eth, type_data, priv);
+	mutex_unlock(&flow_offload_mutex);
+	return ret;
+}
+
+int airoha_ppe_setup_tc(struct airoha_ppe *ppe, struct net_device *dev,
+			enum tc_setup_type type, void *type_data)
+{
+	flow_setup_cb_t *cb = airoha_ppe_tc_block_cb;
+	struct airoha_ppe_block_priv *priv;
+	struct flow_block_offload *offload = type_data;
+	struct flow_block_cb *block_cb;
+
+	if (!ppe || (type != TC_SETUP_BLOCK && type != TC_SETUP_FT))
+		return -EOPNOTSUPP;
+
+	if (offload->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
+		return -EOPNOTSUPP;
+
+	offload->driver_block_list = &ppe->block_cb_list;
+	switch (offload->command) {
+	case FLOW_BLOCK_BIND:
+		block_cb = flow_block_cb_lookup(offload->block, cb, dev);
+		if (block_cb) {
+			flow_block_cb_incref(block_cb);
+			return 0;
+		}
+		/* Reassert GDM ingress routing overwritten by ndo_init(). */
+		airoha_set_gdm_port_fwd_cfg(ppe->eth,
+					    REG_GDM_FWD_CFG(AIROHA_GDM1_IDX),
+					    FE_PSE_PORT_PPE1);
+		airoha_set_gdm_port_fwd_cfg(ppe->eth,
+					    REG_GDM_FWD_CFG(AIROHA_GDM2_IDX),
+					    FE_PSE_PORT_PPE1);
+		priv = kzalloc_obj(*priv);
+		if (!priv)
+			return -ENOMEM;
+		priv->dev = dev;
+		priv->ppe = ppe;
+		block_cb = flow_block_cb_alloc(cb, dev, priv,
+					       airoha_ppe_block_priv_release);
+		if (IS_ERR(block_cb)) {
+			kfree(priv);
+			return PTR_ERR(block_cb);
+		}
+		flow_block_cb_incref(block_cb);
+		flow_block_cb_add(block_cb, offload);
+		list_add_tail(&block_cb->driver_list, &ppe->block_cb_list);
+		return 0;
+	case FLOW_BLOCK_UNBIND:
+		block_cb = flow_block_cb_lookup(offload->block, cb, dev);
+		if (!block_cb)
+			return -ENOENT;
+		if (!flow_block_cb_decref(block_cb)) {
+			priv = flow_block_cb_priv(block_cb);
+			airoha_ppe_v1_flush_owner(ppe, priv);
+			flow_block_cb_remove(block_cb, offload);
+			list_del(&block_cb->driver_list);
+		}
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
 int airoha_ppe_init(struct airoha_eth *eth)
 {
+	bool v1 = !!(eth->soc->ppe_version & AIROHA_FOE_V1);
 	int foe_size, err, ppe_num_stats_entries;
 	u32 ppe_num_entries;
 	struct airoha_ppe *ppe;
