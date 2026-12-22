@@ -837,13 +837,13 @@ int xpon_omci_send_dying_gasp(struct xpon_device *xpon)
 	if (!up)
 		return -ENETDOWN;
 
-	/* Autonomous ONU-G Alarm notification (TID=0, MT=16, ME=256/0, bit 0 = power) */
+	/* Autonomous ONU-G Alarm notification (TID=0, MT=16, ME=256/0) */
 	put_unaligned_be16(0, &pdu[0]);
 	pdu[2] = OMCI_MT_ALARM;
 	pdu[3] = XPON_OMCI_BASELINE_DEV_ID;
 	put_unaligned_be16(OMCI_ME_ONU_G, &pdu[4]);
 	put_unaligned_be16(0, &pdu[6]);
-	pdu[8] = BIT(7); /* Alarm 0: Equipment/Powering alarm */
+	pdu[8] = BIT(0); /* alarm 7, dying gasp: alarm 0 is the top bit (G.988 9.1.1) */
 	pdu[43] = 0x28;
 
 	omci_send_pdu(ctx, pdu, sizeof(pdu), omcc_gem_port, false, false, 0);
