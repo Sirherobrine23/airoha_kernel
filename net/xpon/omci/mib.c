@@ -2229,8 +2229,13 @@ void omci_mib_refresh_identity(struct xpon_omci_ctx *ctx)
 
 	obj = omci_mib_find(ctx, OMCI_ME_ONU2_G, 0);
 	if (obj) {
-		omci_mib_write_attr(obj, 0, id.equipment_id,
-				    strnlen(id.equipment_id, XPON_EQUIP_ID_LEN));
+		u8 equip[XPON_EQUIP_ID_LEN];
+
+		/* Space-padded, as stock ONUs send it: Nokia OLTs compare all 20 bytes */
+		memset(equip, ' ', sizeof(equip));
+		memcpy(equip, id.equipment_id,
+		       strnlen(id.equipment_id, sizeof(equip)));
+		omci_mib_write_attr(obj, 0, equip, sizeof(equip));
 		omci_mib_write_attr(obj, 1, &omcc_ver, 1);
 	}
 
