@@ -1397,9 +1397,10 @@ void xpon_device_unregister(struct xpon_device *xpon)
 	xpon->registered = false;
 	mutex_unlock(&xpon_list_lock);
 
+	/* first, as it queues reconcile_work */
+	cancel_delayed_work_sync(&xpon->regwd_work);
 	cancel_work_sync(&xpon->reconcile_work);
 	cancel_work_sync(&xpon->dying_gasp_work);
-	cancel_delayed_work_sync(&xpon->regwd_work);
 
 	if (xpon->phy_sub) {
 		xpon_phy_unsubscribe(xpon->phy_sub);
