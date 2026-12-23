@@ -1128,6 +1128,102 @@ void xpon_report_omcc(struct xpon_device *xpon, u16 onu_id,
 }
 EXPORT_SYMBOL_GPL(xpon_report_omcc);
 
+/*
+ * Registration watchdog. Light present but no registration for
+ * XPON_REGWD_MIN_S restarts the PON: MAC and PHY, the path boot and an
+ * admin down/up take, so the PHY is calibrated again from scratch. It
+ * covers an ONU left in O1/O2/O3 after a LOS (a PHY that never relocks on
+ * the short reconnect, a signal event lost in a race, a TO1 loop the OLT
+ * never answers), which otherwise only a reboot cleared. The vendor SDK
+ * resets MAC and PHY after 20 TO1 expiries for the same reason.
+ * The limit doubles after each restart, up to XPON_REGWD_MAX_S, and goes
+ * back to the minimum at O5. Emergency stop never counts: that is the OLT
+ * (Disable_Serial_Number) or our own hold keeping upstream dark on purpose.
+ */
+#define XPON_REGWD_POLL_S	10
+#define XPON_REGWD_MIN_S	120
+#define XPON_REGWD_MAX_S	960
+
+static void xpon_regwd_work(struct work_struct *work)
+{
+	struct xpon_device *xpon = container_of(to_delayed_work(work),
+						struct xpon_device, regwd_work);
+	enum xpon_registration_state reg;
+	unsigned long flags;
+	bool los;
+
+	if (READ_ONCE(xpon->unregistering))
+		return;
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	reg = xpon->state.registration;
+	los = xpon->state.los;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+	if (!xpon->regwd_limit_s)
+		xpon->regwd_limit_s = XPON_REGWD_MIN_S;
+
+	/* We stopped it, so keep trying until it runs again */
+	if (READ_ONCE(xpon->hw_started))
+		xpon->regwd_retry = false;
+	else if (xpon->regwd_retry)
+		xpon_schedule_reconcile(xpon);
+
+	if (reg == XPON_REGISTRATION_OPERATIONAL) {
+		xpon->regwd_stuck_s = 0;
+		xpon->regwd_limit_s = XPON_REGWD_MIN_S;
+	} else if (!READ_ONCE(xpon->hw_started) || los ||
+		   reg == XPON_REGISTRATION_EMERGENCY_STOP ||
+		   !xpon_mode_is_itu(xpon)) {
+		xpon->regwd_stuck_s = 0;
+	} else {
+		xpon->regwd_stuck_s += XPON_REGWD_POLL_S;
+	}
+
+	if (xpon->regwd_stuck_s >= xpon->regwd_limit_s) {
+		mutex_lock(&xpon->mode_lock);
+		/* it may have registered or been stopped while we waited */
+		spin_lock_irqsave(&xpon->state_lock, flags);
+		reg = xpon->state.registration;
+		los = xpon->state.los;
+		spin_unlock_irqrestore(&xpon->state_lock, flags);
+		xpon->regwd_stuck_s = 0;
+		if (!xpon->hw_started || READ_ONCE(xpon->unregistering) || los ||
+		    reg == XPON_REGISTRATION_OPERATIONAL ||
+		    reg == XPON_REGISTRATION_EMERGENCY_STOP) {
+			mutex_unlock(&xpon->mode_lock);
+			goto again;
+		}
+
+		dev_warn(xpon->parent,
+			 "xpon%u: light but no registration for %u s (state %u), restarting the PON (restart %u)\n",
+			 xpon->id, xpon->regwd_limit_s, reg,
+			 xpon->regwd_restarts + 1);
+		xpon->regwd_limit_s = min(xpon->regwd_limit_s * 2,
+					  (unsigned int)XPON_REGWD_MAX_S);
+		xpon->regwd_restarts++;
+
+		xpon_hw_stop_locked(xpon);
+		if (xpon_hw_start_locked(xpon)) {
+			dev_err(xpon->parent,
+				"xpon%u: PON restart failed, retrying every %u s\n",
+				xpon->id, XPON_REGWD_POLL_S);
+			xpon->regwd_retry = true;
+		}
+		mutex_unlock(&xpon->mode_lock);
+
+		xpon_schedule_reconcile(xpon);
+		xpon_sync_netdev_state(xpon);
+		xpon_queue_event(xpon, XPON_EVENT_READINESS |
+				 XPON_EVENT_REGISTRATION | XPON_EVENT_CARRIER);
+	}
+
+again:
+	if (!READ_ONCE(xpon->unregistering))
+		schedule_delayed_work(&xpon->regwd_work,
+				      XPON_REGWD_POLL_S * HZ);
+}
+
 static void xpon_dying_gasp_work(struct work_struct *work)
 {
 	struct xpon_device *xpon =
@@ -1215,6 +1311,7 @@ struct xpon_device *xpon_device_alloc(struct device *parent,
 	INIT_WORK(&xpon->reconcile_work, xpon_reconcile_work);
 	INIT_WORK(&xpon->notify_work, xpon_notify_work);
 	INIT_WORK(&xpon->dying_gasp_work, xpon_dying_gasp_work);
+	INIT_DELAYED_WORK(&xpon->regwd_work, xpon_regwd_work);
 
 	xpon->state.mode = desc->modes[0];
 	xpon->mode_selected = true;
@@ -1272,6 +1369,7 @@ int xpon_device_register(struct xpon_device *xpon)
 	xpon_phy_bind_init(xpon);
 	xpon_optical_init(xpon);
 	xpon_schedule_reconcile(xpon);
+	schedule_delayed_work(&xpon->regwd_work, XPON_REGWD_POLL_S * HZ);
 
 	dev_info(xpon->parent, "xpon%u (%s) registered\n",
 		 xpon->id, xpon->desc->name);
@@ -1301,6 +1399,7 @@ void xpon_device_unregister(struct xpon_device *xpon)
 
 	cancel_work_sync(&xpon->reconcile_work);
 	cancel_work_sync(&xpon->dying_gasp_work);
+	cancel_delayed_work_sync(&xpon->regwd_work);
 
 	if (xpon->phy_sub) {
 		xpon_phy_unsubscribe(xpon->phy_sub);

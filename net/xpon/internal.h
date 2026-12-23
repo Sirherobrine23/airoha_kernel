@@ -238,6 +238,13 @@ struct xpon_device {
 	struct work_struct dying_gasp_work;
 	struct blocking_notifier_head notifier;
 
+	/* Registration watchdog: light present, no registration */
+	struct delayed_work regwd_work;
+	unsigned int regwd_stuck_s;
+	unsigned int regwd_limit_s;
+	u32 regwd_restarts;
+	bool regwd_retry;	/* a restart failed to start again */
+
 	/* LEDs */
 	struct led_classdev *pon_led;
 	struct led_classdev *los_led;
