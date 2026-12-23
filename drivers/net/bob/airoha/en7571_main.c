@@ -621,7 +621,7 @@ static int en7571_probe(struct i2c_client *client)
 	 */
 	if (ret == -ENXIO) {
 		dev_info_once(dev, "no ACK yet, deferring the probe\n");
-		return -EPROBE_DEFER;
+		return dev_err_probe(dev, -EPROBE_DEFER, "no ACK yet\n");
 	}
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "I2C probe failed\n");
