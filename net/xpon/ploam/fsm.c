@@ -392,9 +392,24 @@ static void ploam_to2_work(struct work_struct *work)
 		container_of(work, struct xpon_ploam_state, to2_work.work);
 	struct xpon_device *xpon = container_of(p, struct xpon_device, ploam);
 
+	unsigned long flags;
+	bool sd;
+
 	mutex_lock(&p->lock);
-	if (p->active && !p->is_xgs && p->state == GPON_O6_POPUP)
+	if (p->active && !p->is_xgs && p->state == GPON_O6_POPUP) {
 		ploam_gpon_deactivate_locked(xpon, GPON_O1_INITIAL);
+		/*
+		 * Light back before TO2 ran out: its LOS-clear event came in
+		 * O6, where it does nothing, and no other event follows, so
+		 * the ONU sat in O1 for good. The vendor SDK checks LOS at TO2
+		 * expiry for the same case.
+		 */
+		spin_lock_irqsave(&xpon->state_lock, flags);
+		sd = xpon->state.signal_detect;
+		spin_unlock_irqrestore(&xpon->state_lock, flags);
+		if (sd)
+			ploam_gpon_set_state_locked(xpon, GPON_O2_STANDBY);
+	}
 	mutex_unlock(&p->lock);
 }
 
