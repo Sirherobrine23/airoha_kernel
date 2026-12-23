@@ -2253,17 +2253,13 @@ void omci_mib_refresh_identity(struct xpon_omci_ctx *ctx)
 
 void omci_mib_sync_ctc_extension(struct xpon_omci_ctx *ctx)
 {
-	static const u16 ctc_classes[] = {
-		OMCI_ME_CTC_OLT_LOCATION,
-		OMCI_ME_CTC_ONU_CAPABILITY,
-		OMCI_ME_CTC_LOID_AUTH,
-	};
+	const struct omci_me_class_desc *desc;
 	struct xpon_device *xpon = ctx->xpon;
 	struct xpon_identity id;
 	struct omci_me_obj *obj;
 	bool enable;
 	u8 onu_type, u8v;
-	size_t i;
+	unsigned long idx;
 
 	mutex_lock(&xpon->cfg_lock);
 	enable = xpon->cfg.ctc_extension;
@@ -2301,14 +2297,16 @@ void omci_mib_sync_ctc_extension(struct xpon_omci_ctx *ctx)
 			omci_mib_write_attr(obj, 3, &u8v, 1);
 		}
 	} else {
-		for (i = 0; i < ARRAY_SIZE(ctc_classes); i++) {
-			obj = xa_erase(&ctx->mib,
-				       omci_mib_key(ctc_classes[i], 0));
-			if (obj) {
-				kfree(obj);
-				if (ctx->mib_objects)
-					ctx->mib_objects--;
-			}
+		/* also what the OLT created, or the upload still lists it */
+		xa_for_each(&ctx->mib, idx, obj) {
+			desc = omci_find_class_profile(ctx->profile_effective,
+						       obj->class_id);
+			if (!desc || !(desc->flags & OMCI_ME_F_CTC))
+				continue;
+			xa_erase(&ctx->mib, idx);
+			kfree(obj);
+			if (ctx->mib_objects)
+				ctx->mib_objects--;
 		}
 	}
 }
