@@ -213,6 +213,8 @@ void xpon_config_refresh_from_netdev(struct xpon_device *xpon)
 	}
 	mutex_unlock(&xpon->cfg_lock);
 
+	if (updated)
+		xpon_omci_config_changed(xpon);
 	if (updated && xpon->ops->set_identity)
 		xpon->ops->set_identity(xpon, &id_copy);
 	if (updated)
