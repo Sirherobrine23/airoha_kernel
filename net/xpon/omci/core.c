@@ -76,6 +76,20 @@ static bool omci_should_fake_result(const struct xpon_omci_ctx *ctx,
 	       !!(ctx->profile_quirks & OMCI_OLT_QUIRK_FAKE_UNSUPPORTED_OK);
 }
 
+/*
+ * The CTC vendor MEs exist only while the CTC extension is on. With it off,
+ * answer them as unknown MEs, as an ONU without CTC support does. An
+ * "unknown instance" or a faked OK says the ONU knows the class.
+ */
+static bool omci_ctc_hidden(const struct xpon_omci_ctx *ctx, u16 class_id)
+{
+	const struct omci_me_class_desc *desc =
+		omci_find_class_profile(ctx->profile_effective, class_id);
+
+	return desc && (desc->flags & OMCI_ME_F_CTC) &&
+	       !READ_ONCE(ctx->xpon->cfg.ctc_extension);
+}
+
 static void omci_note_fake_response(struct xpon_omci_ctx *ctx, u8 mt,
 				    u16 class_id, u16 entity_id, u8 orig_rc,
 				    bool permissive, bool fake)
@@ -268,6 +282,12 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 	    ctx->veip_slot_detected == XPON_VEIP_SLOT_AUTO)
 		omci_mib_autodetect_veip_slot(ctx, mt, class_id, entity_id,
 					      content, content_len);
+
+	if (omci_ctc_hidden(ctx, class_id)) {
+		ctx->unsupported++;
+		*rc_out = OMCI_RC_UNKNOWN_ME;
+		goto respond;
+	}
 
 	switch (mt) {
 	case OMCI_MT_MIB_RESET:
@@ -587,6 +607,7 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 		break;
 	}
 
+respond:
 	if (mt != OMCI_MT_MIB_UPLOAD && mt != OMCI_MT_MIB_UPLOAD_NEXT &&
 	    mt != OMCI_MT_GET_ALL_ALARMS && *rc_out != OMCI_RC_OK) {
 		const struct omci_me_class_desc *err_desc =
