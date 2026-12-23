@@ -1542,7 +1542,8 @@ struct airoha_eth_soc_data {
 enum airoha_tso_version {
 	AIROHA_TSO_NONE,
 	AIROHA_TSO_V1,
-	AIROHA_TSO_V2,
+	AIROHA_TSO_V2,		/* separate PDMA (TDMA) engine */
+	AIROHA_TSO_V2_QDMA,	/* segmented by the QDMA, no PDMA ring */
 };
 
 struct airoha_tso;

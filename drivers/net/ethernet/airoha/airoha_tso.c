@@ -106,8 +106,14 @@ enum airoha_tso_version airoha_tso_version(struct airoha_eth *eth)
 	case 0x7528:
 	case 0x7580:
 		return AIROHA_TSO_V1;
-	case 0x7523:
 	case 0x7581:
+		/* On AN7581 the PDMA path's HWF hand-off sometimes leaves its
+		 * 16-byte message words at the head of the frame, and TCO then
+		 * checksums them in, so the receiver takes them as payload.
+		 * The QDMA segments without going through that ring.
+		 */
+		return AIROHA_TSO_V2_QDMA;
+	case 0x7523:
 	case 0x7583:
 	case 0x7552:
 		return AIROHA_TSO_V2;
