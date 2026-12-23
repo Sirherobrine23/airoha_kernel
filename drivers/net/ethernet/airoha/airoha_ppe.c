@@ -1004,8 +1004,11 @@ static int airoha_ppe_vlan_path(struct airoha_eth *eth, struct flow_rule *rule,
 	if (!airoha_ppe_vlan_affected(path))
 		return 0;
 
+	/* GPON flows need the GEM/T-CONT tags in the FOE, see
+	 * airoha_ppe_foe_entry_prepare(). AN7581 takes the same tags as EN7523.
+	 */
 	if (!(eth->soc->ppe_version & AIROHA_FOE_V1) &&
-	    !airoha_is(eth, 7523, 7552))
+	    !airoha_is(eth, 7523, 7552, 7581))
 		return -EOPNOTSUPP;
 
 	if (path->ingress_xpon && path->egress_xpon)
@@ -2007,7 +2010,11 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 				return -EINVAL;
 			}
 
-			if (airoha_is(eth, 7523, 7552) &&
+			/* Without the GEM/T-CONT tags a bound upstream frame
+			 * leaves GDM2 untagged and the OLT drops it: TCP
+			 * stalls as soon as its ACKs bind.
+			 */
+			if (airoha_is(eth, 7523, 7552, 7581) &&
 			    test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) &&
 			    dev->xpon_mode == XPON_TECH_GPON) {
 				int ret;
@@ -2145,7 +2152,7 @@ wlan_done:
 		l2->etype = BIT(dsa_port);
 		l2->etype |= !data->vlan.num ? BIT(15) : 0;
 	} else if (xpon_flow) {
-		/* EN7523 reuses the FOE EtherType field as the GPON GEM tag. */
+		/* The FOE EtherType field carries the GPON GEM tag. */
 		l2->etype = xpon.gem_port_id;
 	} else if (data->pppoe.num) {
 		l2->etype = ETH_P_PPP_SES;
