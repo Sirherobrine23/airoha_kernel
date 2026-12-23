@@ -230,6 +230,7 @@ static void ploam_gpon_hold_locked(struct xpon_device *xpon, unsigned int ms)
 
 	ploam_gpon_deactivate_locked(xpon, GPON_O7_EMERGENCY_STOP);
 	p->hold = true;
+	p->identity_hold = false;
 	mod_delayed_work(system_wq, &p->hold_work, msecs_to_jiffies(ms));
 }
 
