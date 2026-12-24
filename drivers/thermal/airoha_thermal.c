@@ -28,10 +28,19 @@
 #define AN7583_DOUT_TADC			0x2f0
 
 #define EN7523_PLLRG_PROTECT			0x264
+#define EN7523_SCU_XTAL_SEL			0x254
+#define   EN7523_PKG_TYPE_MASK			GENMASK(15, 14)
 #define EN7523_MUX_TADC				0x2ec
+#define   EN7523_MUX_TADC_RESET_N		BIT(7)
+#define   EN7523_MUX_TADC_MODE_MASK		GENMASK(6, 0)
+#define   EN7523_MUX_TADC_MODE_TEMP		0x70
 #define EN7523_DOUT_TADC			0x2f0
-#define EN7523_CODE_30_DEFAULT_E2		0x87ef
-#define EN7523_CODE_30_DEFAULT_E3		0x7bae
+#define EN7523_NP_SCU_PDIDR			0x5c
+#define   EN7523_PDID_MASK			GENMASK(15, 0)
+#define EN7523_EFUSE_TEMP_MASK			GENMASK(15, 0)
+#define EN7523_EFUSE_TEMP_MAX			0xf000
+#define EN7523_CODE_30_DEFAULT_E2		0x878d
+#define EN7523_CODE_30_DEFAULT_E3		0x7aa7
 #define EN7523_BIAS_E2QFP			0x82
 #define EN7523_BIAS_E2BGA			0x16e
 #define EN7523_BIAS_E3BGA			0x15a
@@ -343,28 +352,26 @@ static const unsigned int an7583_thermal_offset[AN7583_ADC_MUX_MAX] = {
 	[AN7583_CPU_TEMP_SENSOR] = 344,
 };
 
-static const unsigned int en7523_SLOPE_7523_X100_E2[1] = {1810};
-static const unsigned int en7523_SLOPE_7523_X100_E3[1] = {1750};
-static const unsigned int en7523_CODE_30_DEFAULT_7523_E2[1] = {34799};
-static const unsigned int en7523_CODE_30_DEFAULT_7523_E3[1] = {31662};
-static const unsigned int en7523_CODE_30_BIAS_E2QFP[1] = {130};
-static const unsigned int en7523_CODE_30_BIAS_E2BGA[1] = {366};
-static const unsigned int en7523_CODE_30_BIAS_E3BGA[1] = {346};
-
-static u32 get_pdid(struct airoha_thermal_priv *priv)
+static u32 en7523_get_pdid(void)
 {
-	u32 val;
-	regmap_read(priv->chip_scu, 0x5c, &val);
-	return val & 0xffff;
+	struct regmap *np_scu;
+	u32 val = 0;
+
+	np_scu = syscon_regmap_lookup_by_compatible("airoha,en7523-scu");
+	if (IS_ERR(np_scu))
+		return 0;
+
+	regmap_read(np_scu, EN7523_NP_SCU_PDIDR, &val);
+	return FIELD_GET(EN7523_PDID_MASK, val);
 }
 
-static u32 get_pkg_type(struct airoha_thermal_priv *priv)
+static u32 en7523_get_pkg_type(struct airoha_thermal_priv *priv)
 {
-	u32 val;
-	regmap_read(priv->chip_scu, 0x254, &val);
-	return (val >> 14) & 0x3;
-}
+	u32 val = 0;
 
+	regmap_read(priv->chip_scu, EN7523_SCU_XTAL_SEL, &val);
+	return FIELD_GET(EN7523_PKG_TYPE_MASK, val);
+}
 
 static int airoha_get_thermal_ADC(struct airoha_thermal_priv *priv)
 {
@@ -1132,58 +1139,31 @@ static int en7523_thermal_probe(struct platform_device *pdev,
 				struct airoha_thermal_priv *priv)
 {
 	struct device *dev = &pdev->dev;
-	u32 pdid, pkg, efuse_val, val;
-	int ret;
+	u32 pdid, pkg, efuse_val = 0, iddq = 0, pllrg = 0;
+	bool efuse_valid;
+	void __iomem *base;
+	int i, ret;
 
-	ret = en7581_thermal_probe(pdev, priv);
-	if (ret)
-		return ret;
+	base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(base))
+		return PTR_ERR(base);
 
-	// set_chip_scu_data(PLLRG_PROTECT,  0x80);
-	regmap_write(priv->chip_scu, priv->pllrg_protect,
-		priv->pllrg_protect_key);
+	priv->map = devm_regmap_init_mmio(dev, base,
+					  &en7581_thermal_regmap_config);
+	if (IS_ERR(priv->map))
+		return PTR_ERR(priv->map);
 
-	// set_chip_scu_data(EN7523_MUX_TADC,  (get_chip_scu_data(EN7523_MUX_TADC) &(~(0x1 <<7)) ) | (0x0<<7) );
-	regmap_read(priv->chip_scu, EN7523_MUX_TADC, &val);
-	val &= (~(0x1 <<7)) | (0x0<<7);
-	regmap_write(priv->chip_scu, EN7523_MUX_TADC, val);
+	priv->chip_scu = syscon_regmap_lookup_by_phandle(dev->of_node,
+							 "airoha,chip-scu");
+	if (IS_ERR(priv->chip_scu))
+		return dev_err_probe(dev, PTR_ERR(priv->chip_scu),
+				     "failed to get chip SCU\n");
 
-	// set_chip_scu_data(EN7523_MUX_TADC,  (get_chip_scu_data(EN7523_MUX_TADC) &(~(0x1 <<7)) ) | (0x1<<7) );
-	regmap_read(priv->chip_scu, EN7523_MUX_TADC, &val);
-	val &= (~(0x1 <<7)) | (0x1<<7);
-	regmap_write(priv->chip_scu, EN7523_MUX_TADC, val);
-
-	// set_chip_scu_data(EN7523_MUX_TADC,  (get_chip_scu_data(EN7523_MUX_TADC) &(~(0x7f <<0)) ) | (0x70<<0) );
-	regmap_read(priv->chip_scu, EN7523_MUX_TADC, &val);
-	val &= (~(0x7f <<0)) | (0x70<<0);
-	regmap_write(priv->chip_scu, EN7523_MUX_TADC, val);
-
-	// Get Pkg info
-	pdid = get_pdid(priv);
-	pkg = get_pkg_type(priv);
-	regmap_read(priv->map, EN7581_EFUSE_TEMP_OFFSET_REG, &efuse_val);
-
-	if (pdid == 2) {
-		priv->default_slope = EN7523_SLOPE_E2;
-		priv->default_offset = (pkg == EN7523_PKG_BGA) ?
-					EN7523_BIAS_E2BGA : EN7523_BIAS_E2QFP;
-
-		if (efuse_val)
-			priv->default_offset += efuse_val;
-		else
-			priv->default_offset += EN7523_CODE_30_DEFAULT_E2;
-	} else {
-		priv->default_slope = EN7523_SLOPE_E3;
-		priv->default_offset = EN7523_BIAS_E3BGA;
-
-		if (efuse_val)
-			priv->default_offset += efuse_val;
-		else
-			priv->default_offset += EN7523_CODE_30_DEFAULT_E3;
-	}
-
-	for (int i = 0; i < AIROHA_THERMAL_FIELD_MAX; i++) {
+	for (i = 0; i < AIROHA_THERMAL_FIELD_MAX; i++) {
 		struct regmap_field *field;
+
+		if (i == AIROHA_THERMAL_MUX_SENSOR)
+			continue;
 
 		field = devm_regmap_field_alloc(dev, priv->chip_scu,
 						en7523_chip_scu_fields[i]);
@@ -1192,6 +1172,53 @@ static int en7523_thermal_probe(struct platform_device *pdev,
 
 		priv->chip_scu_fields[i] = field;
 	}
+
+	/* Unlock PLLRG_PROTECT, reset TADC and select temperature mode */
+	ret = regmap_read(priv->chip_scu, priv->pllrg_protect, &pllrg);
+	if (ret)
+		return ret;
+
+	ret = regmap_write(priv->chip_scu, priv->pllrg_protect,
+			   priv->pllrg_protect_key);
+	if (ret)
+		return ret;
+
+	regmap_clear_bits(priv->chip_scu, EN7523_MUX_TADC,
+			  EN7523_MUX_TADC_RESET_N);
+	regmap_set_bits(priv->chip_scu, EN7523_MUX_TADC,
+			EN7523_MUX_TADC_RESET_N);
+	regmap_update_bits(priv->chip_scu, EN7523_MUX_TADC,
+			   EN7523_MUX_TADC_MODE_MASK,
+			   EN7523_MUX_TADC_MODE_TEMP);
+
+	regmap_write(priv->chip_scu, priv->pllrg_protect, pllrg);
+
+	usleep_range(4 * USEC_PER_MSEC, 5 * USEC_PER_MSEC);
+
+	pdid = en7523_get_pdid();
+	pkg = en7523_get_pkg_type(priv);
+	regmap_read(priv->map, EN7581_EFUSE_TEMP_OFFSET_REG, &efuse_val);
+	regmap_read(priv->map, EN7581_EFUSE_TEMP_CPU_SENSOR_REG, &iddq);
+
+	efuse_val = FIELD_GET(EN7523_EFUSE_TEMP_MASK, efuse_val);
+	efuse_valid = efuse_val && iddq && efuse_val < EN7523_EFUSE_TEMP_MAX;
+
+	if (pdid == 2) {
+		priv->default_slope = EN7523_SLOPE_E2;
+		priv->default_offset = (pkg == EN7523_PKG_BGA) ?
+					EN7523_BIAS_E2BGA : EN7523_BIAS_E2QFP;
+		priv->default_offset += efuse_valid ?
+					efuse_val : EN7523_CODE_30_DEFAULT_E2;
+	} else {
+		priv->default_slope = EN7523_SLOPE_E3;
+		priv->default_offset = EN7523_BIAS_E3BGA;
+		priv->default_offset += efuse_valid ?
+					efuse_val : EN7523_CODE_30_DEFAULT_E3;
+	}
+
+	dev_info(dev, "pkg rev %d, pkg %d", pdid, pkg);
+	if (!efuse_valid)
+		dev_info(dev, "missing/invalid thermal calibration EFUSE, using default offset\n");
 
 	return 0;
 }
