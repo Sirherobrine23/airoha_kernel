@@ -21,6 +21,9 @@
 #define MTK_PHY_LED_BCR				0x21
 #define   MTK_PHY_LED_BCR_DEFAULT		0x800a
 
+#define MTK_PHY_LED_ON_DUR			0x22
+#define MTK_PHY_LED_BLK_DUR			0x23
+
 #define MTK_PHY_LED0_ON_CTRL			0x24
 #define MTK_PHY_LED1_ON_CTRL			0x26
 #define   MTK_GPHY_LED_ON_MASK			GENMASK(6, 0)

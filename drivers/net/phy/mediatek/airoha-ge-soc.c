@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0+
 #include <linux/bitfield.h>
 #include <linux/delay.h>
+#include <linux/limits.h>
+#include <linux/math.h>
 #include <linux/mfd/syscon.h>
+#include <linux/minmax.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regmap.h>
@@ -14,6 +17,20 @@
 
 #define AIROHA_DEFAULT_PORT0_ADDR		0x9
 #define AIROHA_PHY_MAX_LEDS			2
+
+/*
+ * MDIO_MMD_VEND2 LED duration registers (0x22/0x23) count in units of
+ * 32.768 us (1024 / 31.25 MHz = 512 / 15625 ms), up to 0xffff ticks
+ * (~2147 ms). Default matches en8801s / en8811h: 64 ms nominal period
+ * (2048 ticks ~= 67.1 ms) with 50% duty cycle (1024 ticks ~= 33.5 ms).
+ */
+#define AIROHA_PHY_LED_DUR_UNIT			1024
+#define AIROHA_PHY_LED_DUR_BLINK_64MS		1
+#define AIROHA_PHY_LED_DUR_DEFAULT		(AIROHA_PHY_LED_DUR_UNIT << \
+						 AIROHA_PHY_LED_DUR_BLINK_64MS)
+#define AIROHA_PHY_LED_TICK_NUM			15625U
+#define AIROHA_PHY_LED_TICK_DEN			512U
+#define AIROHA_PHY_LED_DUR_MAX_MS		2147U
 
 enum airoha_mdi_resister_type {
 	MDI_0R,
@@ -2778,6 +2795,28 @@ restore:
 	return ret;
 }
 
+static int airoha_phy_led_set_dur(struct phy_device *phydev,
+				  u16 on_dur, u16 blk_dur)
+{
+	int ret;
+
+	ret = phy_write_mmd(phydev, MDIO_MMD_VEND2, MTK_PHY_LED_BLK_DUR,
+			    blk_dur);
+	if (ret)
+		return ret;
+
+	return phy_write_mmd(phydev, MDIO_MMD_VEND2, MTK_PHY_LED_ON_DUR,
+			     on_dur);
+}
+
+static int airoha_phy_led_dur_init(struct phy_device *phydev)
+{
+	u16 blink_duration = AIROHA_PHY_LED_DUR_DEFAULT;
+
+	return airoha_phy_led_set_dur(phydev, blink_duration >> 1,
+				      blink_duration);
+}
+
 static int en7512_phy_probe(struct phy_device *phydev)
 {
 	struct mtk_socphy_priv *priv;
@@ -2819,6 +2858,10 @@ static int en7512_phy_config_init(struct phy_device *phydev)
 	__phy_write(phydev, 0x14, 0x3a14);
 
 	ret = phy_restore_page(phydev, ret, 0);
+	if (ret)
+		return ret;
+
+	ret = airoha_phy_led_dur_init(phydev);
 	if (ret)
 		return ret;
 
@@ -3020,6 +3063,9 @@ static int en7528_en7580_phy_config_init(struct phy_device *phydev)
 		ret = en7528_phy_config_init(phydev);
 	mutex_unlock(&shared->calib_lock);
 
+	if (!ret)
+		ret = airoha_phy_led_dur_init(phydev);
+
 	return ret;
 }
 
@@ -3070,6 +3116,9 @@ static int en751627_phy_config_init(struct phy_device *phydev)
 
 out:
 	mutex_unlock(&shared->calib_lock);
+	if (!ret)
+		ret = airoha_phy_led_dur_init(phydev);
+
 	return ret;
 }
 
@@ -3110,7 +3159,7 @@ static int en7523_phy_config_init(struct phy_device *phydev)
 	en7523_phy_apply_normal_init(phydev);
 	en7523_phy_apply_sdk_final_profile(phydev);
 
-	return 0;
+	return airoha_phy_led_dur_init(phydev);
 }
 
 static int an7581_phy_config_init(struct phy_device *phydev)
@@ -3327,7 +3376,7 @@ static int an7581_phy_config_init(struct phy_device *phydev)
 		}
 	}
 
-	return 0;
+	return airoha_phy_led_dur_init(phydev);
 }
 
 static int an7581_phy_probe(struct phy_device *phydev)
@@ -3389,6 +3438,104 @@ static int an7581_phy_led_polarity_set(struct phy_device *phydev, int index,
 	return phy_modify_mmd(phydev, MDIO_MMD_VEND2, index ?
 			      MTK_PHY_LED1_ON_CTRL : MTK_PHY_LED0_ON_CTRL,
 			      MTK_PHY_LED_ON_POLARITY, val);
+}
+
+static int airoha_phy_led_blink_set(struct phy_device *phydev, u8 index,
+				    unsigned long *delay_on,
+				    unsigned long *delay_off)
+{
+	u32 on_ticks, off_ticks, blk_ticks;
+	int ret;
+
+	if (index >= AIROHA_PHY_MAX_LEDS || !delay_on || !delay_off)
+		return -EINVAL;
+
+	if (*delay_on == 0 && *delay_off == 0) {
+		blk_ticks = AIROHA_PHY_LED_DUR_DEFAULT;
+		on_ticks = blk_ticks >> 1;
+		off_ticks = blk_ticks - on_ticks;
+	} else if (*delay_on == 0 || *delay_off == 0) {
+		return -EINVAL;
+	} else {
+		if (*delay_on > AIROHA_PHY_LED_DUR_MAX_MS ||
+		    *delay_off > AIROHA_PHY_LED_DUR_MAX_MS ||
+		    *delay_on + *delay_off > AIROHA_PHY_LED_DUR_MAX_MS)
+			return -EINVAL;
+
+		on_ticks = DIV_ROUND_CLOSEST((u32)*delay_on * AIROHA_PHY_LED_TICK_NUM,
+					     AIROHA_PHY_LED_TICK_DEN);
+		off_ticks = DIV_ROUND_CLOSEST((u32)*delay_off * AIROHA_PHY_LED_TICK_NUM,
+					      AIROHA_PHY_LED_TICK_DEN);
+		on_ticks = max_t(u32, on_ticks, 1);
+		off_ticks = max_t(u32, off_ticks, 1);
+		blk_ticks = on_ticks + off_ticks;
+		if (blk_ticks > U16_MAX)
+			return -EINVAL;
+	}
+
+	ret = airoha_phy_led_set_dur(phydev, on_ticks, blk_ticks);
+	if (ret)
+		return ret;
+
+	ret = mtk_phy_hw_led_blink_set(phydev, index, true);
+	if (ret)
+		return ret;
+
+	ret = mtk_phy_hw_led_on_set(phydev, index, MTK_GPHY_LED_ON_MASK, false);
+	if (ret)
+		return ret;
+
+	*delay_on = DIV_ROUND_CLOSEST(on_ticks * AIROHA_PHY_LED_TICK_DEN,
+				      AIROHA_PHY_LED_TICK_NUM);
+	*delay_off = DIV_ROUND_CLOSEST(off_ticks * AIROHA_PHY_LED_TICK_DEN,
+				       AIROHA_PHY_LED_TICK_NUM);
+
+	return 0;
+}
+
+static int airoha_phy_led_brightness_set(struct phy_device *phydev, u8 index,
+					 enum led_brightness value)
+{
+	struct mtk_socphy_priv *priv = phydev->priv;
+	bool was_blinking;
+	int ret;
+
+	if (index >= AIROHA_PHY_MAX_LEDS)
+		return -EINVAL;
+
+	was_blinking = test_bit(MTK_PHY_LED_STATE_FORCE_BLINK + (index ? 16 : 0),
+				&priv->led_state);
+	ret = mt798x_phy_led_brightness_set(phydev, index, value);
+	if (ret)
+		return ret;
+
+	if (was_blinking &&
+	    !test_bit(MTK_PHY_LED_STATE_FORCE_BLINK + (index ? 0 : 16),
+		      &priv->led_state))
+		return airoha_phy_led_dur_init(phydev);
+
+	return 0;
+}
+
+static int airoha_phy_led_hw_control_set(struct phy_device *phydev, u8 index,
+					 unsigned long rules)
+{
+	struct mtk_socphy_priv *priv = phydev->priv;
+	int ret;
+
+	if (index >= AIROHA_PHY_MAX_LEDS)
+		return -EINVAL;
+
+	clear_bit(MTK_PHY_LED_STATE_FORCE_BLINK + (index ? 16 : 0),
+		  &priv->led_state);
+	if (!test_bit(MTK_PHY_LED_STATE_FORCE_BLINK + (index ? 0 : 16),
+		      &priv->led_state)) {
+		ret = airoha_phy_led_dur_init(phydev);
+		if (ret)
+			return ret;
+	}
+
+	return mt798x_phy_led_hw_control_set(phydev, index, rules);
 }
 
 static int an7583_phy_config_init(struct phy_device *phydev)
@@ -3511,7 +3658,7 @@ static int an7583_phy_config_init(struct phy_device *phydev)
 	/* EEE keep only Pair A ON */
 	phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x630, 0x006E);
 
-	return 0;
+	return airoha_phy_led_dur_init(phydev);
 }
 
 static int an7552_phy_config_init(struct phy_device *phydev)
@@ -3615,6 +3762,9 @@ static int an7552_phy_config_init(struct phy_device *phydev)
 	ret = 0;
 out:
 	mutex_unlock(&shared->calib_lock);
+	if (!ret)
+		ret = airoha_phy_led_dur_init(phydev);
+
 	return ret;
 }
 
@@ -3640,10 +3790,10 @@ static struct phy_driver mtk_socphy_driver[] = {
 		.probe		= an7581_phy_probe,
 		.read_page	= mtk_phy_read_page,
 		.write_page	= mtk_phy_write_page,
-		.led_blink_set = mt798x_phy_led_blink_set,
-		.led_brightness_set = mt798x_phy_led_brightness_set,
+		.led_blink_set = airoha_phy_led_blink_set,
+		.led_brightness_set = airoha_phy_led_brightness_set,
 		.led_hw_is_supported = mt798x_phy_led_hw_is_supported,
-		.led_hw_control_set = mt798x_phy_led_hw_control_set,
+		.led_hw_control_set = airoha_phy_led_hw_control_set,
 		.led_hw_control_get = mt798x_phy_led_hw_control_get,
 		.led_polarity_set = an7581_phy_led_polarity_set,
 	},
@@ -3654,10 +3804,10 @@ static struct phy_driver mtk_socphy_driver[] = {
 		.config_intr	= genphy_no_config_intr,
 		.handle_interrupt = genphy_handle_interrupt_no_ack,
 		.probe		= en7512_phy_probe,
-		.led_blink_set	= mt798x_phy_led_blink_set,
-		.led_brightness_set = mt798x_phy_led_brightness_set,
+		.led_blink_set	= airoha_phy_led_blink_set,
+		.led_brightness_set = airoha_phy_led_brightness_set,
 		.led_hw_is_supported = mt798x_phy_led_hw_is_supported,
-		.led_hw_control_set = mt798x_phy_led_hw_control_set,
+		.led_hw_control_set = airoha_phy_led_hw_control_set,
 		.led_hw_control_get = mt798x_phy_led_hw_control_get,
 		.led_polarity_set = an7581_phy_led_polarity_set,
 		.read_page	= mtk_phy_read_page,
@@ -3670,10 +3820,10 @@ static struct phy_driver mtk_socphy_driver[] = {
 		.config_intr	= genphy_no_config_intr,
 		.handle_interrupt = genphy_handle_interrupt_no_ack,
 		.probe		= an7581_phy_probe,
-		.led_blink_set	= mt798x_phy_led_blink_set,
-		.led_brightness_set = mt798x_phy_led_brightness_set,
+		.led_blink_set	= airoha_phy_led_blink_set,
+		.led_brightness_set = airoha_phy_led_brightness_set,
 		.led_hw_is_supported = mt798x_phy_led_hw_is_supported,
-		.led_hw_control_set = mt798x_phy_led_hw_control_set,
+		.led_hw_control_set = airoha_phy_led_hw_control_set,
 		.led_hw_control_get = mt798x_phy_led_hw_control_get,
 		.led_polarity_set = an7581_phy_led_polarity_set,
 		.read_page	= mtk_phy_read_page,
@@ -3686,10 +3836,10 @@ static struct phy_driver mtk_socphy_driver[] = {
 		.config_intr	= genphy_no_config_intr,
 		.handle_interrupt = genphy_handle_interrupt_no_ack,
 		.probe		= an7581_phy_probe,
-		.led_blink_set	= mt798x_phy_led_blink_set,
-		.led_brightness_set = mt798x_phy_led_brightness_set,
+		.led_blink_set	= airoha_phy_led_blink_set,
+		.led_brightness_set = airoha_phy_led_brightness_set,
 		.led_hw_is_supported = mt798x_phy_led_hw_is_supported,
-		.led_hw_control_set = mt798x_phy_led_hw_control_set,
+		.led_hw_control_set = airoha_phy_led_hw_control_set,
 		.led_hw_control_get = mt798x_phy_led_hw_control_get,
 		.led_polarity_set = an7581_phy_led_polarity_set,
 		.read_page	= mtk_phy_read_page,
@@ -3702,10 +3852,10 @@ static struct phy_driver mtk_socphy_driver[] = {
 		.config_intr	= genphy_no_config_intr,
 		.handle_interrupt = genphy_handle_interrupt_no_ack,
 		.probe		= an7581_phy_probe,
-		.led_blink_set	= mt798x_phy_led_blink_set,
-		.led_brightness_set = mt798x_phy_led_brightness_set,
+		.led_blink_set	= airoha_phy_led_blink_set,
+		.led_brightness_set = airoha_phy_led_brightness_set,
 		.led_hw_is_supported = mt798x_phy_led_hw_is_supported,
-		.led_hw_control_set = mt798x_phy_led_hw_control_set,
+		.led_hw_control_set = airoha_phy_led_hw_control_set,
 		.led_hw_control_get = mt798x_phy_led_hw_control_get,
 		.led_polarity_set = an7581_phy_led_polarity_set,
 		.read_page	= mtk_phy_read_page,
@@ -3718,6 +3868,12 @@ static struct phy_driver mtk_socphy_driver[] = {
 		.probe = an7581_phy_probe,
 		.config_intr = genphy_no_config_intr,
 		.handle_interrupt = genphy_handle_interrupt_no_ack,
+		.led_blink_set = airoha_phy_led_blink_set,
+		.led_brightness_set = airoha_phy_led_brightness_set,
+		.led_hw_is_supported = mt798x_phy_led_hw_is_supported,
+		.led_hw_control_set = airoha_phy_led_hw_control_set,
+		.led_hw_control_get = mt798x_phy_led_hw_control_get,
+		.led_polarity_set = an7581_phy_led_polarity_set,
 		.read_page = mtk_phy_read_page,
 		.write_page = mtk_phy_write_page,
 	},
@@ -3726,10 +3882,10 @@ static struct phy_driver mtk_socphy_driver[] = {
 		.name		= "Airoha AN7583 PHY",
 		.config_init	= an7583_phy_config_init,
 		.probe		= an7581_phy_probe,
-		.led_blink_set	= mt798x_phy_led_blink_set,
-		.led_brightness_set = mt798x_phy_led_brightness_set,
+		.led_blink_set	= airoha_phy_led_blink_set,
+		.led_brightness_set = airoha_phy_led_brightness_set,
 		.led_hw_is_supported = mt798x_phy_led_hw_is_supported,
-		.led_hw_control_set = mt798x_phy_led_hw_control_set,
+		.led_hw_control_set = airoha_phy_led_hw_control_set,
 		.led_hw_control_get = mt798x_phy_led_hw_control_get,
 		.led_polarity_set = an7581_phy_led_polarity_set,
 		.read_page	= mtk_phy_read_page,
