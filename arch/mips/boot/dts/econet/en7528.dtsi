@@ -575,6 +575,24 @@
 			#phy-cells = <1>;
 		};
 
+		reg_3p3v: regulator-3p3v {
+			compatible = "regulator-fixed";
+			regulator-name = "fixed-3.3V";
+			regulator-min-microvolt = <3300000>;
+			regulator-max-microvolt = <3300000>;
+			regulator-boot-on;
+			regulator-always-on;
+		};
+	
+		reg_5v: regulator-5v {
+			compatible = "regulator-fixed";
+			regulator-name = "fixed-5V";
+			regulator-min-microvolt = <5000000>;
+			regulator-max-microvolt = <5000000>;
+			regulator-boot-on;
+			regulator-always-on;
+		};
+
 		usb0: usb@1fb90000 {
 			compatible = "econet,en7528-xhci";
 			reg = <0x1fb90000 0x3e00>,
@@ -583,6 +601,8 @@
 			interrupts = <GIC_SHARED 17 IRQ_TYPE_LEVEL_HIGH>;
 			phys = <&usb_phy PHY_TYPE_USB2>, <&usb_phy PHY_TYPE_USB3>;
 			usb3-lpm-capable;
+			vusb33-supply = <&reg_3p3v>;
+			vbus-supply = <&reg_5v>;
 			status = "disabled";
 		};
 

@@ -627,6 +627,42 @@
 			nvmem-cell-names = "u2-intr", "u3-intr", "tx-imp", "rx-imp";
 		};
 
+		reg_3p3v_usb0: regulator-3p3v_usb0 {
+			compatible = "regulator-fixed";
+			regulator-name = "fixed-3.3V";
+			regulator-min-microvolt = <3300000>;
+			regulator-max-microvolt = <3300000>;
+			regulator-boot-on;
+			regulator-always-on;
+		};
+
+		reg_5v_usb0: regulator-5v_usb0 {
+			compatible = "regulator-fixed";
+			regulator-name = "fixed-5V";
+			regulator-min-microvolt = <5000000>;
+			regulator-max-microvolt = <5000000>;
+			regulator-boot-on;
+			regulator-always-on;
+		};
+
+		reg_3p3v_usb1: regulator-3p3v_usb1 {
+			compatible = "regulator-fixed";
+			regulator-name = "fixed-3.3V";
+			regulator-min-microvolt = <3300000>;
+			regulator-max-microvolt = <3300000>;
+			regulator-boot-on;
+			regulator-always-on;
+		};
+
+		reg_5v_usb1: regulator-5v_usb1 {
+			compatible = "regulator-fixed";
+			regulator-name = "fixed-5V";
+			regulator-min-microvolt = <5000000>;
+			regulator-max-microvolt = <5000000>;
+			regulator-boot-on;
+			regulator-always-on;
+		};
+
 		usb0: usb@1fb90000 {
 			compatible = "econet,en7580-xhci";
 			reg = <0x1fb90000 0x4000>,
@@ -636,6 +672,8 @@
 			interrupt-names = "host";
 			phys = <&usb_phy PHY_TYPE_USB2>, <&usb_phy PHY_TYPE_USB3>;
 			phy-names = "usb2-phy", "usb3-phy";
+			vusb33-supply = <&reg_3p3v_usb0>;
+			vbus-supply = <&reg_5v_usb0>;
 			usb3-lpm-capable;
 			status = "disabled";
 		};
@@ -649,6 +687,8 @@
 			interrupt-names = "host";
 			phys = <&usb_phy1 PHY_TYPE_USB2>, <&usb_phy1 PHY_TYPE_USB3>;
 			phy-names = "usb2-phy", "usb3-phy";
+			vusb33-supply = <&reg_3p3v_usb1>;
+			vbus-supply = <&reg_5v_usb1>;
 			usb3-lpm-capable;
 			status = "disabled";
 		};

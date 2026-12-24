@@ -612,6 +612,24 @@
 			status = "disabled";
 		};
 
+		reg_3p3v: regulator-3p3v {
+			compatible = "regulator-fixed";
+			regulator-name = "fixed-3.3V";
+			regulator-min-microvolt = <3300000>;
+			regulator-max-microvolt = <3300000>;
+			regulator-boot-on;
+			regulator-always-on;
+		};
+
+		reg_5v: regulator-5v {
+			compatible = "regulator-fixed";
+			regulator-name = "fixed-5V";
+			regulator-min-microvolt = <5000000>;
+			regulator-max-microvolt = <5000000>;
+			regulator-boot-on;
+			regulator-always-on;
+		};
+
 		usb0: usb@1fab0000 {
 			compatible = "mediatek,mtk-xhci";
 			reg = <0x0 0x1fab0000 0x0 0x3e00>,
@@ -621,6 +639,9 @@
 
 			phys = <&usb0_u2 PHY_TYPE_USB2>, <&usb1_u2 PHY_TYPE_USB2>,
 			       <&usb0_u3 PHY_TYPE_USB3>;
+
+			vusb33-supply = <&reg_3p3v>;
+			vbus-supply = <&reg_5v>;
 
 			status = "disabled";
 		};
@@ -977,7 +998,7 @@
 					reg = <0>;
 					phy-mode = "internal";
 					status = "disabled";
-	
+
 					phys = <&xpon_phy>;
 					phy-names = "xpon";
 				};
