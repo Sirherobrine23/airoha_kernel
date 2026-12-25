@@ -103,7 +103,6 @@ struct airoha_xpon {
 	u8 xepon_wan_mode;
 
 	/* Cached GPON / XGS-PON state */
-	u8 hw_reg_id[XPON_REG_ID_LEN];
 	u8 aes_key[16];
 	u32 byte_delay;
 	u8 bit_delay;
@@ -1002,7 +1001,7 @@ static int xgs_integrity_init(struct airoha_xpon *p)
 	xgs_wr(p, XGSPON_MAC_VS_SN, get_unaligned_be32(id.serial_number + 4));
 	for (i = 0; i < 9; i++)
 		xgs_wr(p, XGSPON_MAC_REG_ID + i * 4,
-		       get_unaligned_be32(p->hw_reg_id + (8 - i) * 4));
+		       get_unaligned_be32(id.reg_id + (8 - i) * 4));
 	for (i = 0; i < 4; i++) {
 		xgs_wr(p, XGSPON_MAC_MSK + i * 4,
 		       get_unaligned_be32(default_msk + (3 - i) * 4));
@@ -2141,15 +2140,14 @@ static void gpon_fastpath_assign_onu_id(struct airoha_xpon *p,
 					const u8 raw[GPON_PLOAM_BODY_LEN])
 {
 	u8 onu_id;
-	struct xpon_identity id;
-	xpon_device_get_identity(p->xpon, &id);
 
 	if (raw[0] != GPON_PLOAM_ONU_BCAST ||
 	    raw[1] != GPON_PLOAM_DOWN_ASSIGN_ONU_ID)
 		return;
 	if ((gpon_rr(p, GPON_ACTIVATION_ST) & 0x7) != GPON_O3_SERIAL_NUMBER)
 		return;
-	if (memcmp(raw + 3, id.serial_number, sizeof(id.serial_number)))
+	if (get_unaligned_be32(raw + 3) != gpon_rr(p, GPON_VENDOR_ID) ||
+	    get_unaligned_be32(raw + 7) != gpon_rr(p, GPON_VS_SN))
 		return;
 
 	onu_id = raw[2] & ONU_ID_MASK;
@@ -2246,8 +2244,9 @@ static void airoha_dying_gasp_reenable_work(struct work_struct *work)
 	struct airoha_xpon *p = container_of(work, struct airoha_xpon,
 					     dying_gasp_reenable_work.work);
 
-	regmap_set_bits(p->scu, XPON_SCU_DYING_GASP,
-			XPON_SCU_DYING_GASP_STATUS);
+	if (p->scu)
+		regmap_set_bits(p->scu, XPON_SCU_DYING_GASP,
+				XPON_SCU_DYING_GASP_STATUS);
 	if (atomic_xchg(&p->dying_gasp_irq_disabled, 0))
 		enable_irq(p->dying_gasp_irq);
 }
@@ -2256,8 +2255,9 @@ static irqreturn_t airoha_dying_gasp_irq(int irq, void *data)
 {
 	struct airoha_xpon *p = data;
 
-	regmap_set_bits(p->scu, XPON_SCU_DYING_GASP,
-			XPON_SCU_DYING_GASP_STATUS);
+	if (p->scu)
+		regmap_set_bits(p->scu, XPON_SCU_DYING_GASP,
+				XPON_SCU_DYING_GASP_STATUS);
 
 	/*
 	 * The gasp GIC SPI is level-high and stays asserted while DC power is
