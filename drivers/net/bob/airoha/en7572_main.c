@@ -507,6 +507,9 @@ static const struct airoha_lddla_ops en7572_ops = {
 	.tx_power_refresh = en7572_tx_power_refresh,
 	.rx_power_refresh = en7572_rx_power_refresh,
 	.diag_show	= en7572_diag_show,
+	.get_sset_count	= en7572_get_sset_count,
+	.get_strings	= en7572_get_strings,
+	.get_stats	= en7572_get_stats,
 };
 
 static const struct airoha_lddla_ops en7573_ops = {
@@ -526,6 +529,9 @@ static const struct airoha_lddla_ops en7573_ops = {
 	.tx_power_refresh = en7572_tx_power_refresh,
 	.rx_power_refresh = en7572_rx_power_refresh,
 	.diag_show	= en7572_diag_show,
+	.get_sset_count	= en7572_get_sset_count,
+	.get_strings	= en7572_get_strings,
+	.get_stats	= en7572_get_stats,
 };
 
 /* ------------------------------------------------------------------ */

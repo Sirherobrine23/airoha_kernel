@@ -15,6 +15,7 @@
 #include <linux/jiffies.h>
 #include <linux/kref.h>
 #include <linux/list.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/property.h>
@@ -180,8 +181,88 @@ static struct attribute *xpon_phy_attrs[] = {
 	NULL,
 };
 
+#define XPON_PHY_DEBUG_LINE_LEN	73
+
+static bool xpon_phy_has_debug_stats(const struct xpon_phy *phy)
+{
+	return phy->ops->get_sset_count && phy->ops->get_strings &&
+	       phy->ops->get_debug_stats;
+}
+
+static ssize_t debug_stats_read(struct file *filp, struct kobject *kobj,
+				const struct bin_attribute *attr, char *buf,
+				loff_t off, size_t count)
+{
+	struct xpon_phy *phy = container_of(kobj_to_dev(kobj),
+					    struct xpon_phy, dev);
+	size_t total, idx, written = 0;
+	u8 *names = NULL;
+	u64 *values = NULL;
+	u32 rem;
+	int cnt, ret;
+
+	if (off < 0 || !count)
+		return 0;
+
+	cnt = xpon_phy_get_sset_count(phy);
+	if (cnt == -EOPNOTSUPP || cnt == 0)
+		return 0;
+	if (cnt < 0)
+		return cnt;
+	if (off >= (loff_t)cnt * XPON_PHY_DEBUG_LINE_LEN)
+		return 0;
+
+	ret = xpon_phy_get_debug_stats(phy, &names, &values, &total);
+	if (ret)
+		return ret;
+	if (off >= (loff_t)total * XPON_PHY_DEBUG_LINE_LEN)
+		goto out;
+
+	idx = div_u64_rem((u64)off, XPON_PHY_DEBUG_LINE_LEN, &rem);
+	while (written < count && idx < total) {
+		char line[XPON_PHY_DEBUG_LINE_LEN + 1];
+		size_t chunk;
+
+		scnprintf(line, sizeof(line), "%-31.31s: %20llu 0x%016llx\n",
+			  names + idx * ETH_GSTRING_LEN,
+			  values[idx], values[idx]);
+		chunk = min_t(size_t, count - written,
+			      XPON_PHY_DEBUG_LINE_LEN - rem);
+		memcpy(buf + written, line + rem, chunk);
+		written += chunk;
+		rem = 0;
+		idx++;
+	}
+
+out:
+	kfree(names);
+	kfree(values);
+	return written;
+}
+static BIN_ATTR_RO(debug_stats, 0);
+
+static const struct bin_attribute *const xpon_phy_bin_attrs[] = {
+	&bin_attr_debug_stats,
+	NULL,
+};
+
+static umode_t xpon_phy_bin_attr_is_visible(struct kobject *kobj,
+					    const struct bin_attribute *attr,
+					    int n)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct xpon_phy *phy = container_of(dev, struct xpon_phy, dev);
+
+	if (attr == &bin_attr_debug_stats)
+		return xpon_phy_has_debug_stats(phy) ? 0444 : 0;
+
+	return 0;
+}
+
 static const struct attribute_group xpon_phy_group = {
 	.attrs = xpon_phy_attrs,
+	.bin_attrs = xpon_phy_bin_attrs,
+	.is_bin_visible = xpon_phy_bin_attr_is_visible,
 };
 
 static const struct attribute_group *xpon_phy_groups[] = {
@@ -895,6 +976,138 @@ int xpon_phy_take_bip(struct xpon_phy *phy, u32 *count)
 	return phy->ops->take_bip(phy, count);
 }
 EXPORT_SYMBOL_GPL(xpon_phy_take_bip);
+
+int xpon_phy_get_sset_count(struct xpon_phy *phy)
+{
+	int ret = -EOPNOTSUPP;
+
+	if (!phy)
+		return -EINVAL;
+
+	mutex_lock(&phy->op_lock);
+	if (!phy->registered)
+		ret = -ENODEV;
+	else if (xpon_phy_has_debug_stats(phy))
+		ret = phy->ops->get_sset_count(phy);
+	mutex_unlock(&phy->op_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(xpon_phy_get_sset_count);
+
+int xpon_phy_get_strings(struct xpon_phy *phy, u8 *data, size_t count)
+{
+	int cnt, ret = -EOPNOTSUPP;
+
+	if (!phy || (!data && count))
+		return -EINVAL;
+
+	mutex_lock(&phy->op_lock);
+	if (!phy->registered) {
+		ret = -ENODEV;
+	} else if (xpon_phy_has_debug_stats(phy)) {
+		cnt = phy->ops->get_sset_count(phy);
+		if (cnt < 0)
+			ret = cnt;
+		else if (count < (size_t)cnt)
+			ret = -ENOSPC;
+		else {
+			if (cnt > 0)
+				phy->ops->get_strings(phy, data);
+			ret = cnt;
+		}
+	}
+	mutex_unlock(&phy->op_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(xpon_phy_get_strings);
+
+int xpon_phy_get_debug_values(struct xpon_phy *phy, u64 *data, size_t count)
+{
+	int cnt, ret = -EOPNOTSUPP;
+
+	if (!phy || (!data && count))
+		return -EINVAL;
+
+	mutex_lock(&phy->op_lock);
+	if (!phy->registered) {
+		ret = -ENODEV;
+	} else if (xpon_phy_has_debug_stats(phy)) {
+		cnt = phy->ops->get_sset_count(phy);
+		if (cnt < 0) {
+			ret = cnt;
+		} else if (count < (size_t)cnt) {
+			ret = -ENOSPC;
+		} else if (cnt == 0) {
+			ret = 0;
+		} else {
+			ret = phy->ops->get_debug_stats(phy, data);
+			if (!ret)
+				ret = cnt;
+		}
+	}
+	mutex_unlock(&phy->op_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(xpon_phy_get_debug_values);
+
+int xpon_phy_get_debug_stats(struct xpon_phy *phy, u8 **names, u64 **values,
+			     size_t *count)
+{
+	u8 *n = NULL;
+	u64 *v = NULL;
+	int cnt, ret = 0;
+
+	if (!phy || !names || !values || !count)
+		return -EINVAL;
+
+	*names = NULL;
+	*values = NULL;
+	*count = 0;
+
+	mutex_lock(&phy->op_lock);
+	if (!phy->registered) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	if (!xpon_phy_has_debug_stats(phy)) {
+		ret = -EOPNOTSUPP;
+		goto out_unlock;
+	}
+	cnt = phy->ops->get_sset_count(phy);
+	if (cnt <= 0) {
+		ret = cnt < 0 ? cnt : 0;
+		goto out_unlock;
+	}
+
+	n = kcalloc(cnt, ETH_GSTRING_LEN, GFP_KERNEL);
+	v = kcalloc(cnt, sizeof(*v), GFP_KERNEL);
+	if (!n || !v) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+
+	phy->ops->get_strings(phy, n);
+	ret = phy->ops->get_debug_stats(phy, v);
+	if (ret)
+		goto out_free;
+
+	mutex_unlock(&phy->op_lock);
+	*names = n;
+	*values = v;
+	*count = cnt;
+	return 0;
+
+out_free:
+	kfree(n);
+	kfree(v);
+out_unlock:
+	mutex_unlock(&phy->op_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(xpon_phy_get_debug_stats);
 
 static int __init xpon_phy_core_init(void)
 {

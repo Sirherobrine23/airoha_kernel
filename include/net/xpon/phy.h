@@ -6,7 +6,9 @@
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/kconfig.h>
+#include <linux/string.h>
 #include <linux/types.h>
+#include <uapi/linux/ethtool.h>
 
 struct device;
 struct fwnode_handle;
@@ -226,7 +228,18 @@ struct xpon_phy_ops {
 			 u32 mask);
 	/* Atomic-safe read-and-clear BIP counter for periodic BER timers. */
 	int (*take_bip)(struct xpon_phy *phy, u32 *count);
+
+	/* Ethtool-style debug counters & hardware register dumps */
+	int (*get_sset_count)(struct xpon_phy *phy);
+	void (*get_strings)(struct xpon_phy *phy, u8 *data);
+	int (*get_debug_stats)(struct xpon_phy *phy, u64 *data);
 };
+
+static inline void xpon_phy_debug_put_str(u8 **data, const char *str)
+{
+	strscpy_pad((char *)*data, str, ETH_GSTRING_LEN);
+	*data += ETH_GSTRING_LEN;
+}
 
 struct xpon_phy_consumer_ops {
 	void (*attached)(void *priv, struct xpon_phy *phy);
@@ -287,6 +300,11 @@ int xpon_phy_get_status(struct xpon_phy *phy, struct xpon_phy_status *status);
 int xpon_phy_get_stats(struct xpon_phy *phy, struct xpon_phy_stats *stats,
 		       u32 mask);
 int xpon_phy_take_bip(struct xpon_phy *phy, u32 *count);
+int xpon_phy_get_sset_count(struct xpon_phy *phy);
+int xpon_phy_get_strings(struct xpon_phy *phy, u8 *data, size_t count);
+int xpon_phy_get_debug_values(struct xpon_phy *phy, u64 *data, size_t count);
+int xpon_phy_get_debug_stats(struct xpon_phy *phy, u8 **names, u64 **values,
+			     size_t *count);
 #else
 static inline struct xpon_phy *
 devm_xpon_phy_register(struct device *dev, const struct xpon_phy_desc *desc,
@@ -446,6 +464,29 @@ static inline int xpon_phy_get_stats(struct xpon_phy *phy,
 }
 
 static inline int xpon_phy_take_bip(struct xpon_phy *phy, u32 *count)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int xpon_phy_get_sset_count(struct xpon_phy *phy)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int xpon_phy_get_strings(struct xpon_phy *phy, u8 *data,
+				       size_t count)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int xpon_phy_get_debug_values(struct xpon_phy *phy, u64 *data,
+					    size_t count)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int xpon_phy_get_debug_stats(struct xpon_phy *phy, u8 **names,
+					   u64 **values, size_t *count)
 {
 	return -EOPNOTSUPP;
 }

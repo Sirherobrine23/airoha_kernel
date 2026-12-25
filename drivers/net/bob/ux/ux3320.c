@@ -509,12 +509,88 @@ static const struct bob_desc ux3320_desc = {
 	.telemetry_cache_ms = 1000,
 };
 
+static const char *const ux3320_debug_names[] = {
+	"ux_calibrated",
+	"ux_mode_set",
+	"ux_tx_requested",
+	"ux_calib_retries",
+	"a2_temp_raw",
+	"a2_vcc_raw",
+	"a2_tx_bias_raw",
+	"a2_tx_power_raw",
+	"a2_rx_power_raw",
+	"a2_status",
+	"a2_alarm_flags",
+	"a2_warn_flags",
+	"bank3_lut_ctrl",
+	"bank3_loop_mode",
+};
+
+static int ux3320_get_sset_count(struct bob_device *bob)
+{
+	return ARRAY_SIZE(ux3320_debug_names);
+}
+
+static void ux3320_get_strings(struct bob_device *bob, u8 *data)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(ux3320_debug_names); i++)
+		bob_debug_put_str(&data, ux3320_debug_names[i]);
+}
+
+static int ux3320_get_stats(struct bob_device *bob, u64 *data)
+{
+	struct ux3320 *priv = bob_get_drvdata(bob);
+	u8 a2[0x16] = {};
+	u8 lut_ctrl = 0, loop_mode = 0;
+	int ret, restore;
+
+	mutex_lock(&priv->lock);
+	ret = ux3320_read(priv, 0x60, a2, sizeof(a2));
+	if (ret)
+		goto out_unlock;
+
+	ret = ux3320_write(priv, UX3320_PAGE_SELECT, 3);
+	if (!ret)
+		ret = ux3320_read(priv, UX3320_LUT_CTRL, &lut_ctrl, 1);
+	if (!ret)
+		ret = ux3320_read(priv, UX3320_LOOP_MODE, &loop_mode, 1);
+	restore = ux3320_write(priv, UX3320_PAGE_SELECT, 0);
+	if (!ret)
+		ret = restore;
+	if (ret)
+		goto out_unlock;
+
+	*data++ = priv->calibrated;
+	*data++ = priv->mode_set;
+	*data++ = priv->tx_requested;
+	*data++ = priv->calib_retries;
+	*data++ = get_unaligned_be16(&a2[0x00]);
+	*data++ = get_unaligned_be16(&a2[0x02]);
+	*data++ = get_unaligned_be16(&a2[0x04]);
+	*data++ = get_unaligned_be16(&a2[0x06]);
+	*data++ = get_unaligned_be16(&a2[0x08]);
+	*data++ = a2[0x0e];
+	*data++ = get_unaligned_be16(&a2[0x10]);
+	*data++ = get_unaligned_be16(&a2[0x14]);
+	*data++ = lut_ctrl;
+	*data++ = loop_mode;
+
+out_unlock:
+	mutex_unlock(&priv->lock);
+	return ret;
+}
+
 static const struct bob_ops ux3320_ops = {
 	.set_mode = ux3320_set_mode,
 	.tx_enable = ux3320_tx_enable,
 	.tx_rearm = ux3320_tx_rearm,
 	.get_state = ux3320_get_state,
 	.get_telemetry = ux3320_get_telemetry,
+	.get_sset_count = ux3320_get_sset_count,
+	.get_strings = ux3320_get_strings,
+	.get_stats = ux3320_get_stats,
 };
 
 static void ux3320_quiesce(void *data)

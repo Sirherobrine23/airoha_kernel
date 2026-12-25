@@ -6,7 +6,9 @@
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/kconfig.h>
+#include <linux/string.h>
 #include <linux/types.h>
+#include <uapi/linux/ethtool.h>
 
 struct attribute_group;
 struct bob_device;
@@ -197,7 +199,16 @@ struct bob_ops {
 	int (*read_page)(struct bob_device *bob, u8 i2c_addr, u8 page,
 			 u8 offset, void *buf, size_t len);
 	void (*diag_show)(struct bob_device *bob, struct seq_file *s);
+	int (*get_sset_count)(struct bob_device *bob);
+	void (*get_strings)(struct bob_device *bob, u8 *data);
+	int (*get_stats)(struct bob_device *bob, u64 *data);
 };
+
+static inline void bob_debug_put_str(u8 **data, const char *str)
+{
+	strscpy_pad((char *)*data, str, ETH_GSTRING_LEN);
+	*data += ETH_GSTRING_LEN;
+}
 
 struct bob_consumer_ops {
 	void (*attached)(void *priv, struct bob_device *bob);
@@ -244,6 +255,11 @@ int bob_get_telemetry(struct bob_device *bob, struct bob_telemetry *telem);
 void bob_invalidate_telemetry(struct bob_device *bob);
 int bob_read_page(struct bob_device *bob, u8 i2c_addr, u8 page,
 		  u8 offset, void *buf, size_t len);
+int bob_get_sset_count(struct bob_device *bob);
+int bob_get_strings(struct bob_device *bob, u8 *data, size_t count);
+int bob_get_stats(struct bob_device *bob, u64 *data, size_t count);
+int bob_get_debug_stats(struct bob_device *bob, u8 **names, u64 **values,
+			size_t *count);
 const char *bob_protocol_name(enum bob_protocol protocol);
 #else
 static inline struct bob_device *
@@ -372,6 +388,29 @@ static inline void bob_invalidate_telemetry(struct bob_device *bob)
 
 static inline int bob_read_page(struct bob_device *bob, u8 i2c_addr, u8 page,
 				u8 offset, void *buf, size_t len)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int bob_get_sset_count(struct bob_device *bob)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int bob_get_strings(struct bob_device *bob, u8 *data,
+				  size_t count)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int bob_get_stats(struct bob_device *bob, u64 *data,
+				size_t count)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int bob_get_debug_stats(struct bob_device *bob, u8 **names,
+				      u64 **values, size_t *count)
 {
 	return -EOPNOTSUPP;
 }

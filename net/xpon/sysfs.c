@@ -10,6 +10,7 @@
 
 #include <linux/device.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
@@ -1189,6 +1190,153 @@ static const struct attribute_group xpon_agent_group = {
 	.attrs = xpon_agent_attrs,
 };
 
+/* ---------------- debug/ (MAC / PHY / BoB stats) ---------------- */
+
+#define XPON_DEBUG_LINE_LEN		73
+#define XPON_DEBUG_COMBINED_LINE_LEN	77
+
+static const char *xpon_debug_source_prefix(u8 source)
+{
+	switch (source) {
+	case XPON_DEBUG_SOURCE_MAC:
+		return "mac";
+	case XPON_DEBUG_SOURCE_PHY:
+		return "phy";
+	case XPON_DEBUG_SOURCE_BOB:
+		return "bob";
+	default:
+		return "unk";
+	}
+}
+
+static ssize_t xpon_debug_bin_read(struct xpon_device *xpon, u32 comp_mask,
+				   bool prefixed, char *buf, loff_t off,
+				   size_t count)
+{
+	size_t line_len = prefixed ? XPON_DEBUG_COMBINED_LINE_LEN :
+				     XPON_DEBUG_LINE_LEN;
+	struct xpon_debug_stats_snap snap;
+	size_t total, idx, item_idx, written = 0;
+	unsigned int sec_idx;
+	u32 rem;
+	int ret;
+
+	if (off < 0 || !count)
+		return 0;
+
+	total = xpon_debug_stats_count(xpon, comp_mask);
+	if (!total || off >= (loff_t)total * line_len)
+		return 0;
+
+	ret = xpon_debug_stats_collect(xpon, comp_mask, &snap);
+	if (ret)
+		return ret;
+	if (!snap.total || off >= (loff_t)snap.total * line_len)
+		goto out;
+
+	idx = div_u64_rem((u64)off, line_len, &rem);
+	sec_idx = 0;
+	item_idx = 0;
+	while (sec_idx < snap.num_sections &&
+	       idx >= snap.sections[sec_idx].count) {
+		idx -= snap.sections[sec_idx].count;
+		sec_idx++;
+	}
+	item_idx = idx;
+
+	while (written < count && sec_idx < snap.num_sections) {
+		const struct xpon_debug_stat_section *sec =
+			&snap.sections[sec_idx];
+
+		if (item_idx >= sec->count) {
+			sec_idx++;
+			item_idx = 0;
+			continue;
+		}
+
+		{
+			char line[XPON_DEBUG_COMBINED_LINE_LEN + 1];
+			const char *name = sec->names +
+					   item_idx * ETH_GSTRING_LEN;
+			u64 val = sec->values[item_idx];
+			size_t chunk;
+
+			if (prefixed) {
+				char label[36];
+
+				scnprintf(label, sizeof(label), "%s.%.31s",
+					  xpon_debug_source_prefix(sec->source),
+					  name);
+				scnprintf(line, sizeof(line),
+					  "%-35.35s: %20llu 0x%016llx\n",
+					  label, val, val);
+			} else {
+				scnprintf(line, sizeof(line),
+					  "%-31.31s: %20llu 0x%016llx\n",
+					  name, val, val);
+			}
+			chunk = min_t(size_t, count - written, line_len - rem);
+			memcpy(buf + written, line + rem, chunk);
+			written += chunk;
+			rem = 0;
+			item_idx++;
+		}
+	}
+
+out:
+	xpon_debug_stats_free(&snap);
+	return written;
+}
+
+static ssize_t mac_read(struct file *filp, struct kobject *kobj,
+			const struct bin_attribute *attr, char *buf,
+			loff_t off, size_t count)
+{
+	return xpon_debug_bin_read(dev_to_xpon(kobj_to_dev(kobj)),
+				   XPON_DEBUG_COMP_MAC, false, buf, off, count);
+}
+static BIN_ATTR_RO(mac, 0);
+
+static ssize_t phy_read(struct file *filp, struct kobject *kobj,
+			const struct bin_attribute *attr, char *buf,
+			loff_t off, size_t count)
+{
+	return xpon_debug_bin_read(dev_to_xpon(kobj_to_dev(kobj)),
+				   XPON_DEBUG_COMP_PHY, false, buf, off, count);
+}
+static BIN_ATTR_RO(phy, 0);
+
+static ssize_t bob_read(struct file *filp, struct kobject *kobj,
+			const struct bin_attribute *attr, char *buf,
+			loff_t off, size_t count)
+{
+	return xpon_debug_bin_read(dev_to_xpon(kobj_to_dev(kobj)),
+				   XPON_DEBUG_COMP_BOB, false, buf, off, count);
+}
+static BIN_ATTR_RO(bob, 0);
+
+static ssize_t stats_read(struct file *filp, struct kobject *kobj,
+			  const struct bin_attribute *attr, char *buf,
+			  loff_t off, size_t count)
+{
+	return xpon_debug_bin_read(dev_to_xpon(kobj_to_dev(kobj)),
+				   XPON_DEBUG_COMP_ALL, true, buf, off, count);
+}
+static BIN_ATTR_RO(stats, 0);
+
+static const struct bin_attribute *const xpon_debug_bin_attrs[] = {
+	&bin_attr_mac,
+	&bin_attr_phy,
+	&bin_attr_bob,
+	&bin_attr_stats,
+	NULL,
+};
+
+static const struct attribute_group xpon_debug_group = {
+	.name = "debug",
+	.bin_attrs = xpon_debug_bin_attrs,
+};
+
 static const struct attribute_group *xpon_dev_groups[] = {
 	&xpon_root_group,
 	&xpon_config_group,
@@ -1202,6 +1350,7 @@ static const struct attribute_group *xpon_dev_groups[] = {
 	&xpon_oam_group,
 	&xpon_tables_group,
 	&xpon_agent_group,
+	&xpon_debug_group,
 	NULL,
 };
 

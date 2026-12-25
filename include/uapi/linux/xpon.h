@@ -193,6 +193,13 @@ enum xpon_rule_dir_uapi {
 	XPON_UAPI_RULE_BIDIR = 3,
 };
 
+enum xpon_debug_source_uapi {
+	XPON_DEBUG_SOURCE_UNSPEC = 0,
+	XPON_DEBUG_SOURCE_MAC,
+	XPON_DEBUG_SOURCE_PHY,
+	XPON_DEBUG_SOURCE_BOB,
+};
+
 /* Unified Generic Netlink commands for the entire xPON subsystem */
 enum xpon_cmd {
 	XPON_CMD_UNSPEC = 0,
@@ -251,6 +258,9 @@ enum xpon_cmd {
 	XPON_CMD_OAM_UNBIND,
 	XPON_CMD_OAM_TX,
 	XPON_CMD_OAM_RX,
+
+	/* Debug counters & register dumps (MAC / PHY / BoB) */
+	XPON_CMD_DEBUG_STATS_GET,
 
 	__XPON_CMD_MAX,
 };
@@ -437,6 +447,11 @@ enum xpon_attr {
 	XPON_ATTR_FALLBACK_KERNEL,	/* u8: restore kernel owner on unbind */
 
 	XPON_ATTR_VEIP_SLOT,		/* u8: effective VEIP slot (0x00..0x7f) */
+
+	/* Debug counters & register dumps (MAC / PHY / BoB) */
+	XPON_ATTR_DEBUG_SOURCE,		/* u8: enum xpon_debug_source_uapi */
+	XPON_ATTR_DEBUG_NAME,		/* string (<= 31 chars) */
+	XPON_ATTR_DEBUG_VALUE,		/* u64 */
 
 	__XPON_ATTR_MAX,
 };

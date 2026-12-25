@@ -90,6 +90,7 @@ static const struct nla_policy xpon_genl_policy[XPON_ATTR_MAX + 1] = {
 	[XPON_ATTR_ATTR_DATA]		= { .type = NLA_BINARY, .len = 256 },
 	[XPON_ATTR_FALLBACK_KERNEL]	= { .type = NLA_U8 },
 	[XPON_ATTR_VEIP_SLOT]		= { .type = NLA_U8 },
+	[XPON_ATTR_DEBUG_SOURCE]	= { .type = NLA_U8 },
 };
 
 static struct genl_family xpon_genl_family;
@@ -1410,6 +1411,124 @@ static int xpon_nl_oam_tx(struct sk_buff *skb, struct genl_info *info)
 	return xpon_nl_ctrl_tx(info, false);
 }
 
+struct xpon_debug_dump_ctx {
+	struct xpon_device *xpon;
+	struct xpon_debug_stats_snap snap;
+	unsigned int sec_idx;
+	size_t item_idx;
+};
+
+static int xpon_nl_debug_stats_start(struct netlink_callback *cb)
+{
+	const struct genl_info *info = genl_info_dump(cb);
+	struct nlattr **attrs = info ? info->attrs : NULL;
+	struct xpon_debug_dump_ctx *ctx;
+	u32 comp_mask = XPON_DEBUG_COMP_ALL;
+	struct xpon_device *xpon;
+	int ret;
+
+	xpon = attrs ? genl_resolve_dev(attrs) : xpon_find_by_id(0);
+	if (!xpon)
+		return -ENODEV;
+
+	if (attrs && attrs[XPON_ATTR_DEBUG_SOURCE]) {
+		switch (nla_get_u8(attrs[XPON_ATTR_DEBUG_SOURCE])) {
+		case XPON_DEBUG_SOURCE_UNSPEC:
+			comp_mask = XPON_DEBUG_COMP_ALL;
+			break;
+		case XPON_DEBUG_SOURCE_MAC:
+			comp_mask = XPON_DEBUG_COMP_MAC;
+			break;
+		case XPON_DEBUG_SOURCE_PHY:
+			comp_mask = XPON_DEBUG_COMP_PHY;
+			break;
+		case XPON_DEBUG_SOURCE_BOB:
+			comp_mask = XPON_DEBUG_COMP_BOB;
+			break;
+		default:
+			xpon_device_put(xpon);
+			return -EINVAL;
+		}
+	}
+
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx) {
+		xpon_device_put(xpon);
+		return -ENOMEM;
+	}
+
+	ret = xpon_debug_stats_collect(xpon, comp_mask, &ctx->snap);
+	if (ret) {
+		kfree(ctx);
+		xpon_device_put(xpon);
+		return ret;
+	}
+
+	ctx->xpon = xpon;
+	cb->args[0] = (long)ctx;
+	return 0;
+}
+
+static int xpon_nl_debug_stats_dump(struct sk_buff *skb,
+				    struct netlink_callback *cb)
+{
+	struct xpon_debug_dump_ctx *ctx =
+		(struct xpon_debug_dump_ctx *)cb->args[0];
+
+	if (!ctx)
+		return 0;
+
+	while (ctx->sec_idx < ctx->snap.num_sections) {
+		const struct xpon_debug_stat_section *sec =
+			&ctx->snap.sections[ctx->sec_idx];
+
+		while (ctx->item_idx < sec->count) {
+			char name[ETH_GSTRING_LEN];
+			void *hdr;
+
+			memcpy(name, sec->names + ctx->item_idx * ETH_GSTRING_LEN,
+			       ETH_GSTRING_LEN);
+			name[ETH_GSTRING_LEN - 1] = '\0';
+
+			hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
+					  cb->nlh->nlmsg_seq, &xpon_genl_family,
+					  NLM_F_MULTI, XPON_CMD_DEBUG_STATS_GET);
+			if (!hdr)
+				return skb->len;
+
+			if (put_dev_ident(skb, ctx->xpon) ||
+			    nla_put_u8(skb, XPON_ATTR_DEBUG_SOURCE, sec->source) ||
+			    nla_put_string(skb, XPON_ATTR_DEBUG_NAME, name) ||
+			    nla_put_u64_64bit(skb, XPON_ATTR_DEBUG_VALUE,
+					      sec->values[ctx->item_idx],
+					      XPON_ATTR_PAD)) {
+				genlmsg_cancel(skb, hdr);
+				return skb->len;
+			}
+			genlmsg_end(skb, hdr);
+			ctx->item_idx++;
+		}
+		ctx->sec_idx++;
+		ctx->item_idx = 0;
+	}
+
+	return skb->len;
+}
+
+static int xpon_nl_debug_stats_done(struct netlink_callback *cb)
+{
+	struct xpon_debug_dump_ctx *ctx =
+		(struct xpon_debug_dump_ctx *)cb->args[0];
+
+	if (ctx) {
+		xpon_debug_stats_free(&ctx->snap);
+		xpon_device_put(ctx->xpon);
+		kfree(ctx);
+		cb->args[0] = 0;
+	}
+	return 0;
+}
+
 static const struct genl_ops xpon_genl_ops[] = {
 	{ .cmd = XPON_CMD_DEV_GET, .doit = xpon_nl_dev_get, .dumpit = xpon_nl_dev_dump },
 	{ .cmd = XPON_CMD_MODE_SET, .doit = xpon_nl_mode_set, .flags = GENL_ADMIN_PERM },
@@ -1449,6 +1568,12 @@ static const struct genl_ops xpon_genl_ops[] = {
 	{ .cmd = XPON_CMD_OAM_BIND, .doit = xpon_nl_oam_bind, .flags = GENL_ADMIN_PERM },
 	{ .cmd = XPON_CMD_OAM_UNBIND, .doit = xpon_nl_oam_unbind, .flags = GENL_ADMIN_PERM },
 	{ .cmd = XPON_CMD_OAM_TX, .doit = xpon_nl_oam_tx, .flags = GENL_ADMIN_PERM },
+	{
+		.cmd = XPON_CMD_DEBUG_STATS_GET,
+		.start = xpon_nl_debug_stats_start,
+		.dumpit = xpon_nl_debug_stats_dump,
+		.done = xpon_nl_debug_stats_done,
+	},
 };
 
 static struct genl_family xpon_genl_family = {

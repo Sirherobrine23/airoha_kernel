@@ -18,6 +18,7 @@
 #include <linux/jiffies.h>
 #include <linux/kref.h>
 #include <linux/list.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/property.h>
@@ -264,6 +265,83 @@ static struct attribute *bob_attrs[] = {
 	NULL,
 };
 
+#define BOB_DEBUG_LINE_LEN	73
+
+static bool bob_has_debug_stats(const struct bob_device *bob)
+{
+	return bob->ops->get_sset_count && bob->ops->get_strings &&
+	       bob->ops->get_stats;
+}
+
+static ssize_t debug_stats_read(struct file *filp, struct kobject *kobj,
+				const struct bin_attribute *attr, char *buf,
+				loff_t off, size_t count)
+{
+	struct bob_device *bob = container_of(kobj_to_dev(kobj),
+					      struct bob_device, dev);
+	size_t total, idx, written = 0;
+	u8 *names = NULL;
+	u64 *values = NULL;
+	u32 rem;
+	int cnt, ret;
+
+	if (off < 0 || !count)
+		return 0;
+
+	cnt = bob_get_sset_count(bob);
+	if (cnt == -EOPNOTSUPP || cnt == 0)
+		return 0;
+	if (cnt < 0)
+		return cnt;
+	if (off >= (loff_t)cnt * BOB_DEBUG_LINE_LEN)
+		return 0;
+
+	ret = bob_get_debug_stats(bob, &names, &values, &total);
+	if (ret)
+		return ret;
+	if (off >= (loff_t)total * BOB_DEBUG_LINE_LEN)
+		goto out;
+
+	idx = div_u64_rem((u64)off, BOB_DEBUG_LINE_LEN, &rem);
+	while (written < count && idx < total) {
+		char line[BOB_DEBUG_LINE_LEN + 1];
+		size_t chunk;
+
+		scnprintf(line, sizeof(line), "%-31.31s: %20llu 0x%016llx\n",
+			  names + idx * ETH_GSTRING_LEN,
+			  values[idx], values[idx]);
+		chunk = min_t(size_t, count - written,
+			      BOB_DEBUG_LINE_LEN - rem);
+		memcpy(buf + written, line + rem, chunk);
+		written += chunk;
+		rem = 0;
+		idx++;
+	}
+
+out:
+	kfree(names);
+	kfree(values);
+	return written;
+}
+static BIN_ATTR_RO(debug_stats, 0);
+
+static const struct bin_attribute *const bob_bin_attrs[] = {
+	&bin_attr_debug_stats,
+	NULL,
+};
+
+static umode_t bob_bin_attr_is_visible(struct kobject *kobj,
+				       const struct bin_attribute *attr, int n)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct bob_device *bob = container_of(dev, struct bob_device, dev);
+
+	if (attr == &bin_attr_debug_stats)
+		return bob_has_debug_stats(bob) ? 0444 : 0;
+
+	return 0;
+}
+
 static umode_t bob_attr_is_visible(struct kobject *kobj,
 				   struct attribute *attr, int n)
 {
@@ -290,7 +368,9 @@ static umode_t bob_attr_is_visible(struct kobject *kobj,
 
 static const struct attribute_group bob_attr_group = {
 	.attrs = bob_attrs,
+	.bin_attrs = bob_bin_attrs,
 	.is_visible = bob_attr_is_visible,
+	.is_bin_visible = bob_bin_attr_is_visible,
 };
 
 static const struct attribute_group *bob_attr_groups[] = {
@@ -919,6 +999,138 @@ int bob_read_page(struct bob_device *bob, u8 i2c_addr, u8 page,
 	return ret;
 }
 EXPORT_SYMBOL_GPL(bob_read_page);
+
+int bob_get_sset_count(struct bob_device *bob)
+{
+	int ret = -EOPNOTSUPP;
+
+	if (!bob)
+		return -EINVAL;
+
+	mutex_lock(&bob->op_lock);
+	if (!bob->registered)
+		ret = -ENODEV;
+	else if (bob_has_debug_stats(bob))
+		ret = bob->ops->get_sset_count(bob);
+	mutex_unlock(&bob->op_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(bob_get_sset_count);
+
+int bob_get_strings(struct bob_device *bob, u8 *data, size_t count)
+{
+	int cnt, ret = -EOPNOTSUPP;
+
+	if (!bob || (!data && count))
+		return -EINVAL;
+
+	mutex_lock(&bob->op_lock);
+	if (!bob->registered) {
+		ret = -ENODEV;
+	} else if (bob_has_debug_stats(bob)) {
+		cnt = bob->ops->get_sset_count(bob);
+		if (cnt < 0)
+			ret = cnt;
+		else if (count < (size_t)cnt)
+			ret = -ENOSPC;
+		else {
+			if (cnt > 0)
+				bob->ops->get_strings(bob, data);
+			ret = cnt;
+		}
+	}
+	mutex_unlock(&bob->op_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(bob_get_strings);
+
+int bob_get_stats(struct bob_device *bob, u64 *data, size_t count)
+{
+	int cnt, ret = -EOPNOTSUPP;
+
+	if (!bob || (!data && count))
+		return -EINVAL;
+
+	mutex_lock(&bob->op_lock);
+	if (!bob->registered) {
+		ret = -ENODEV;
+	} else if (bob_has_debug_stats(bob)) {
+		cnt = bob->ops->get_sset_count(bob);
+		if (cnt < 0) {
+			ret = cnt;
+		} else if (count < (size_t)cnt) {
+			ret = -ENOSPC;
+		} else if (cnt == 0) {
+			ret = 0;
+		} else {
+			ret = bob->ops->get_stats(bob, data);
+			if (!ret)
+				ret = cnt;
+		}
+	}
+	mutex_unlock(&bob->op_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(bob_get_stats);
+
+int bob_get_debug_stats(struct bob_device *bob, u8 **names, u64 **values,
+			size_t *count)
+{
+	u8 *n = NULL;
+	u64 *v = NULL;
+	int cnt, ret = 0;
+
+	if (!bob || !names || !values || !count)
+		return -EINVAL;
+
+	*names = NULL;
+	*values = NULL;
+	*count = 0;
+
+	mutex_lock(&bob->op_lock);
+	if (!bob->registered) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	if (!bob_has_debug_stats(bob)) {
+		ret = -EOPNOTSUPP;
+		goto out_unlock;
+	}
+	cnt = bob->ops->get_sset_count(bob);
+	if (cnt <= 0) {
+		ret = cnt < 0 ? cnt : 0;
+		goto out_unlock;
+	}
+
+	n = kcalloc(cnt, ETH_GSTRING_LEN, GFP_KERNEL);
+	v = kcalloc(cnt, sizeof(*v), GFP_KERNEL);
+	if (!n || !v) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+
+	bob->ops->get_strings(bob, n);
+	ret = bob->ops->get_stats(bob, v);
+	if (ret)
+		goto out_free;
+
+	mutex_unlock(&bob->op_lock);
+	*names = n;
+	*values = v;
+	*count = cnt;
+	return 0;
+
+out_free:
+	kfree(n);
+	kfree(v);
+out_unlock:
+	mutex_unlock(&bob->op_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(bob_get_debug_stats);
 
 static int __init bob_init(void)
 {

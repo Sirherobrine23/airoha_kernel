@@ -146,6 +146,14 @@ struct airoha_xpon {
 	bool epon_reset_pending;
 	u16 epon_sync_time;
 
+	/* Debug IRQ and event counters */
+	atomic64_t gpon_irq_stats[32];
+	atomic64_t xgs_irq_stats[32];
+	atomic64_t epon_irq_stats[32];
+	atomic64_t dying_gasp_irq_cnt;
+	atomic64_t gpon_ploam_rx_drops;
+	atomic64_t epon_recoveries;
+
 	/* Optional Time of Day PTP hardware clock */
 	struct airoha_xpon_tod *tod;
 };
@@ -1377,6 +1385,7 @@ static void epon_recover(struct airoha_xpon *p)
 {
 	int i;
 
+	atomic64_inc(&p->epon_recoveries);
 	p->epon_cmd_llid = -1;
 	p->epon_reset_pending = true;
 	/* SDK recovery resets the MAC after draining its QDMA channels. */
@@ -1758,6 +1767,13 @@ static void epon_handle_irq(struct airoha_xpon *p)
 	status = epon_rr(p, EPON_INT_STATUS) & epon_rr(p, EPON_INT_EN);
 	llid_irqs = (status >> 1) & 0xff;
 	epon_wr(p, EPON_INT_STATUS, status);
+	{
+		unsigned long bits = status;
+		int bit;
+
+		for_each_set_bit(bit, &bits, 32)
+			atomic64_inc(&p->epon_irq_stats[bit]);
+	}
 	if (AIROHA_XGSPON(p->eth)) {
 		u32 extra = epon_rr(p, XEPON_EN7580_INT_STATUS3) &
 			    epon_rr(p, XEPON_EN7580_INT_EN3);
@@ -2170,6 +2186,13 @@ static irqreturn_t airoha_xpon_mac_irq(int irq, void *data)
 		if (!st)
 			return IRQ_NONE;
 		gpon_wr(p, GPON_INT_STATUS, st);
+		{
+			unsigned long bits = st;
+			int bit;
+
+			for_each_set_bit(bit, &bits, 32)
+				atomic64_inc(&p->gpon_irq_stats[bit]);
+		}
 
 		if (st & INT_DYING_GASP)
 			xpon_report_dying_gasp(p->xpon);
@@ -2203,6 +2226,8 @@ static irqreturn_t airoha_xpon_mac_irq(int irq, void *data)
 					gpon_ploam_parse(raw, sizeof(raw),
 							 &p->ploam_q[head]);
 					smp_store_release(&p->ploam_head, next);
+				} else {
+					atomic64_inc(&p->gpon_ploam_rx_drops);
 				}
 			}
 			schedule_work(&p->gpon_irq_work);
@@ -2217,6 +2242,13 @@ static irqreturn_t airoha_xpon_mac_irq(int irq, void *data)
 		if (!st)
 			return IRQ_NONE;
 		xgs_wr(p, XGSPON_MAC_INT_STATUS, st);
+		{
+			unsigned long bits = st;
+			int bit;
+
+			for_each_set_bit(bit, &bits, 32)
+				atomic64_inc(&p->xgs_irq_stats[bit]);
+		}
 		if (st & XGSPON_MAC_INT_FIFO_ERR) {
 			p->xgs_fifo_errors++;
 			xgs_wr(p, XGSPON_MAC_FIFO_ERR_STS,
@@ -2255,6 +2287,7 @@ static irqreturn_t airoha_dying_gasp_irq(int irq, void *data)
 {
 	struct airoha_xpon *p = data;
 
+	atomic64_inc(&p->dying_gasp_irq_cnt);
 	if (p->scu)
 		regmap_set_bits(p->scu, XPON_SCU_DYING_GASP,
 				XPON_SCU_DYING_GASP_STATUS);
@@ -2886,6 +2919,431 @@ static const struct xpon_ploam_hw_ops airoha_ploam_hw_ops = {
 	.xgs_send_upstream	= xgs_ploam_send_up,
 };
 
+static const char airoha_gpon_irq_names[32][ETH_GSTRING_LEN] = {
+	[0] = "gpon_irq_ploamd_recv",
+	[2] = "gpon_irq_sn_req_recv",
+	[3] = "gpon_irq_sn_onu_send_o3",
+	[4] = "gpon_irq_ranging_req_recv",
+	[5] = "gpon_irq_sn_onu_send_o4",
+	[6] = "gpon_irq_sn_req_crs",
+	[7] = "gpon_irq_loss_gem_del",
+	[8] = "gpon_irq_aes_key_switch_done",
+	[11] = "gpon_irq_dying_gasp",
+	[15] = "gpon_irq_cal_gnt_size_done",
+	[16] = "gpon_irq_rx_err",
+	[17] = "gpon_irq_fifo_err",
+	[19] = "gpon_irq_tx_late_start",
+};
+
+static const char airoha_xgs_irq_names[32][ETH_GSTRING_LEN] = {
+	[0] = "xgs_irq_ploamd",
+	[3] = "xgs_irq_sn_sent",
+	[5] = "xgs_irq_reg_sent",
+	[15] = "xgs_irq_fifo_err",
+	[20] = "xgs_irq_key_done",
+};
+
+static const char airoha_epon_irq_names[32][ETH_GSTRING_LEN] = {
+	[0] = "epon_irq_discv_gate",
+	[1] = "epon_irq_llid0_rgst",
+	[2] = "epon_irq_llid1_rgst",
+	[3] = "epon_irq_llid2_rgst",
+	[4] = "epon_irq_llid3_rgst",
+	[5] = "epon_irq_llid4_rgst",
+	[6] = "epon_irq_llid5_rgst",
+	[7] = "epon_irq_llid6_rgst",
+	[8] = "epon_irq_llid7_rgst",
+	[13] = "epon_irq_timedrft",
+	[14] = "epon_irq_mpcp_timeout",
+	[24] = "epon_irq_reg_req_done",
+	[25] = "epon_irq_reg_ack_done",
+};
+
+struct airoha_mac_reg_desc {
+	const char *name;
+	u32 reg;
+};
+
+static const struct airoha_mac_reg_desc airoha_gpon_debug_regs[] = {
+	{ "gpon_onu_id", GPON_ONU_ID },
+	{ "gpon_gbl_cfg", GPON_GBL_CFG },
+	{ "gpon_int_status", GPON_INT_STATUS },
+	{ "gpon_int_enable", GPON_INT_ENABLE },
+	{ "gpon_omci_id", GPON_OMCI_ID },
+	{ "gpon_ploamu_fifo_sts", GPON_PLOAMu_FIFO_STS },
+	{ "gpon_ploamd_fifo_sts", GPON_PLOAMd_FIFO_STS },
+	{ "gpon_aes_cfg", GPON_AES_CFG },
+	{ "gpon_plou_overhead", GPON_PLOu_OVERHEAD },
+	{ "gpon_plou_guard_bit", GPON_PLOu_GUARD_BIT },
+	{ "gpon_plou_prmbl_t1_2", GPON_PLOu_PRMBL_TYPE1_2 },
+	{ "gpon_plou_prmbl_t3", GPON_PLOu_PRMBL_TYPE3 },
+	{ "gpon_plou_delm_bit", GPON_PLOu_DELM_BIT },
+	{ "gpon_pre_assigned_dly", GPON_PRE_ASSIGNED_DLY },
+	{ "gpon_eqd", GPON_EQD },
+	{ "gpon_rsp_time", GPON_RSP_TIME },
+	{ "gpon_sn_msg_cfg", GPON_SN_MSG_CFG },
+	{ "gpon_activation_st", GPON_ACTIVATION_ST },
+	{ "gpon_tod_cfg", GPON_TOD_CFG },
+	{ "gpon_mbi_mpi_stop", GPON_MBI_MPI_STOP },
+	{ "gpon_dbg_cap_setting", GPON_DBG_CAP_SETTING },
+	{ "gpon_dbg_dly", GPON_DBG_DLY },
+	{ "gpon_dbg_idle_gem_thld", GPON_DBG_IDLE_GEM_THLD },
+	{ "gpon_dbg_bwm_filter_ctrl", GPON_DBG_BWM_FILTER_CTRL },
+	{ "gpon_dbg_bwm_sfifo_sts", GPON_DBG_BWM_SFIFO_STS },
+	{ "gpon_dbg_grp_0", GPON_DBG_GRP_0 },
+	{ "gpon_dbg_grp_1", GPON_DBG_GRP_1 },
+	{ "gpon_dbg_txfifo_max_used", GPON_DBG_TXFIFO_MAX_USED },
+	{ "gpon_dbg_bwm_gnt_sts", GPON_DBG_BWM_GNT_STS },
+	{ "gpon_dbg_bwm_bfifo_sts", GPON_DBG_BWM_BFIFO_STS },
+	{ "gpon_dbg_rdi_err_cnt", GPON_DBG_RDI_ERR_CNT },
+	{ "gpon_dbg_rx_gem_cnt", GPON_DBG_RX_GEM_CNT },
+	{ "gpon_dbg_rx_crc_err_cnt", GPON_DBG_RX_CRC_ERR_CNT },
+	{ "gpon_dbg_rx_gtc_cnt", GPON_DBG_RX_GTC_CNT },
+	{ "gpon_dbg_tx_gem_cnt", GPON_DBG_TX_GEM_CNT },
+	{ "gpon_dbg_tx_bst_cnt", GPON_DBG_TX_BST_CNT },
+	{ "gpon_gem_hec_one_err_cnt", GPON_DBG_GEM_HEC_ONE_ERR_CNT },
+	{ "gpon_gem_hec_two_err_cnt", GPON_DBG_GEM_HEC_TWO_ERR_CNT },
+	{ "gpon_gem_hec_uc_err_cnt", GPON_DBG_GEM_HEC_UC_ERR_CNT },
+	{ "gpon_dba_total_buf_size", GPON_DBG_DBA_TOTAL_BUF_SIZE },
+	{ "gpon_dbg_ds_spf_cnt", GPON_DBG_DS_SPF_CNT },
+	{ "gpon_dbg_tx_sync_offset", GPON_DBG_TX_SYNC_OFFSET },
+	{ "gpon_dbg_mac_set", GPON_DBG_GPON_MAC_SET },
+	{ "gpon_sleep_cnt", GPON_SLEEP_CNT },
+	{ "gpon_phy_rx_dly", GPON_PHY_RX_DLY },
+};
+
+static const struct airoha_mac_reg_desc airoha_xgs_debug_regs[] = {
+	{ "xgs_sw_rst", XGSPON_MAC_SW_RST },
+	{ "xgs_mbi_mpi_stop", XGSPON_MAC_MBI_MPI_STOP },
+	{ "xgs_onu_id", XGSPON_MAC_ONU_ID },
+	{ "xgs_int_enable", XGSPON_MAC_INT_ENABLE },
+	{ "xgs_int_status", XGSPON_MAC_INT_STATUS },
+	{ "xgs_fifo_err_sts", XGSPON_MAC_FIFO_ERR_STS },
+	{ "xgs_tx_err_sts", XGSPON_MAC_TX_ERR_STS },
+	{ "xgs_rx_err_sts", XGSPON_MAC_RX_ERR_STS },
+	{ "xgs_act_debug_info", XGSPON_MAC_ACT_DEBUG_INFO },
+	{ "xgs_ploamu_ctrl", XGSPON_MAC_PLOAMU_CTRL },
+	{ "xgs_activation_st", XGSPON_MAC_ACTIVATION_ST },
+	{ "xgs_rsp_time", XGSPON_MAC_RSP_TIME },
+	{ "xgs_eqd", XGSPON_MAC_EQD },
+	{ "xgs_us_prof_vld", XGSPON_MAC_US_PROF_VLD },
+	{ "xgs_us_aes_key_ctrl", XGSPON_MAC_US_AES_KEY_CTRL },
+	{ "xgs_ds_aes_key_vld", XGSPON_MAC_DS_AES_KEY_VLD },
+	{ "xgs_ploamu_fifo_sts", XGSPON_MAC_PLOAMU_FIFO_STS },
+	{ "xgs_ploamd_fifo_sts", XGSPON_MAC_PLOAMD_FIFO_STS },
+	{ "xgs_cur_kidx", XGSPON_MAC_CUR_KIDX },
+	{ "xgs_dbg_bwm_ckh_sts", XGSPON_MAC_DBG_BWM_CKH_STS },
+	{ "xgs_dbg_bwm_sfifo_sts", XGSPON_MAC_DBG_BWM_SFIFO_STS },
+	{ "xgs_dbg_bwm_bfifo_sts", XGSPON_MAC_DBG_BWM_BFIFO_STS },
+	{ "xgs_dbg_tx_align_fifo", XGSPON_MAC_DBG_TX_ALIGN_FIFO_STS },
+	{ "xgs_dbg_tx_aes_max_used", XGSPON_MAC_DBG_TX_AES_MAX_USED },
+	{ "xgs_dbg_ds_spf_cnt_l", XGSPON_MAC_DBG_DS_SPF_CNT_L },
+	{ "xgs_dbg_ds_spf_cnt_h", XGSPON_MAC_DBG_DS_SPF_CNT_H },
+	{ "xgs_dbg_tx_sync_offset", XGSPON_MAC_DBG_TX_SYNC_OFFSET },
+	{ "xgs_dbg_rx_phy_dly_ofs", XGSPON_MAC_DBG_RX_PHY_DLY_OFS },
+	{ "xgs_dbg_rx_hec_err", XGSPON_MAC_DBG_RX_HEC_ERR },
+	{ "xgs_rx_hlend_hec_cnt", XGSPON_MAC_RX_HLEND_HEC_CNT },
+	{ "xgs_rx_alloc_hec_cnt", XGSPON_MAC_RX_ALLOC_HEC_CNT },
+	{ "xgs_rx_hdr_hec_cnt", XGSPON_MAC_RX_HDR_HEC_CNT },
+	{ "xgs_rx_phy_hec_err_cnt", XGSPON_MAC_RX_PHY_HEC_ERR_CNT },
+	{ "xgs_rx_mic_err_cnt", XGSPON_MAC_RX_MIC_ERR_CNT },
+	{ "xgs_rx_eth_fcs_err_cnt", XGSPON_MAC_RX_ETH_FCS_ERR_CNT },
+	{ "xgs_rx_bip_err_cnt", XGSPON_MAC_RX_BIP_ERR_CNT },
+	{ "xgs_rx_key_err_cnt", XGSPON_MAC_RX_KEY_ERR_CNT },
+	{ "xgs_rx_lost_wcnt", XGSPON_MAC_RX_LOST_WCNT },
+	{ "xgs_invld_prof_bst_cnt", XGSPON_MAC_INVLD_PROF_BST_CNT },
+	{ "xgs_rx_mbi_xgem_drop_cnt", XGSPON_MAC_RX_MBI_XGEM_DROP_CNT },
+	{ "xgs_rx_xgtc_cnt", XGSPON_MAC_RX_XGTC_CNT },
+	{ "xgs_tx_bst_cnt", XGSPON_MAC_TX_BST_CNT },
+	{ "xgs_rx_ploamd_cnt", XGSPON_MAC_RX_PLOAMD_CNT },
+	{ "xgs_tx_ploamu_cnt", XGSPON_MAC_TX_PLOAMU_CNT },
+	{ "xgs_rx_omci_cnt", XGSPON_MAC_RX_OMCI_CNT },
+	{ "xgs_tx_omci_cnt", XGSPON_MAC_TX_OMCI_CNT },
+	{ "xgs_rx_xgem_cnt", XGSPON_MAC_RX_XGEM_CNT },
+	{ "xgs_tx_xgem_cnt", XGSPON_MAC_TX_XGEM_CNT },
+	{ "xgs_rx_mbi_cnt", XGSPON_MAC_RX_MBI_CNT },
+	{ "xgs_tx_mbi_cnt", XGSPON_MAC_TX_MBI_CNT },
+	{ "xgs_rx_non_idle_bcnt", XGSPON_MAC_RX_NON_IDLE_BCNT },
+	{ "xgs_tx_non_idle_bcnt", XGSPON_MAC_TX_NON_IDLE_BCNT },
+	{ "xgs_tx_nlf_xgem_cnt", XGSPON_MAC_TX_NLF_XGEM_CNT },
+	{ "xgs_tx_ack_ploamu_cnt", XGSPON_MAC_TX_ACK_PLOAMU_CNT },
+	{ "xgs_rx_bip_protect_wcnt", XGSPON_MAC_RX_BIP_PROTECT_WCNT },
+	{ "xgs_tx_idle_bcnt", XGSPON_MAC_TX_IDLE_BCNT },
+};
+
+static const struct airoha_mac_reg_desc airoha_epon_common_regs[] = {
+	{ "epon_glb_cfg", EPON_GLB_CFG },
+	{ "epon_int_status", EPON_INT_STATUS },
+	{ "epon_int_en", EPON_INT_EN },
+	{ "epon_dyinggsp_cfg", EPON_DYINGGSP_CFG },
+	{ "epon_llid_dscvry_ctrl", EPON_LLID_DSCVRY_CTRL },
+	{ "epon_llid0_dscvry_sts", EPON_LLID0_DSCVRY_STS },
+	{ "epon_local_time", EPON_LOCAL_TIME },
+	{ "epon_sync_time_reg", EPON_SYNC_TIME },
+	{ "epon_time_drft_stat", EPON_TIME_DRFT_STAT },
+};
+
+static const struct airoha_mac_reg_desc airoha_epon_1g_regs[] = {
+	{ "epon_rxmbi_eth_cnt", EPON_RXMBI_ETH_CNT },
+	{ "epon_rxmpi_eth_cnt", EPON_RXMPI_ETH_CNT },
+	{ "epon_txmbi_eth_cnt", EPON_TXMBI_ETH_CNT },
+	{ "epon_txmpi_eth_cnt", EPON_TXMPI_ETH_CNT },
+	{ "epon_oam_stat", EPON_OAM_STAT },
+	{ "epon_mpcp_stat", EPON_MPCP_STAT },
+	{ "epon_mpcp_rgst_stat", EPON_MPCP_RGST_STAT },
+	{ "epon_gnt_pending_stat", EPON_GNT_PENDING_STAT },
+	{ "epon_gnt_length_stat", EPON_GNT_LENGTH_STAT },
+	{ "epon_gnt_type_stat", EPON_GNT_TYPE_STAT },
+	{ "epon_rpt_cnt", EPON_RPT_CNT },
+	{ "epon_total_gnt_cnt", EPON_TOTAL_GNT_CNT },
+	{ "epon_total_pkt_cnt", EPON_TOTAL_PKT_CNT },
+	{ "epon_rxerr_cnt", EPON_RXERR_CNT },
+	{ "epon_trx_pkt_cnt", EPON_TRX_PKT_CNT },
+	{ "epon_rx_crc32_cnt", EPON_RX_CRC32_CNT },
+};
+
+static const struct airoha_mac_reg_desc airoha_xepon_7580_regs[] = {
+	{ "xepon_rxmbi_eth_cnt", EPON_RXMBI_ETH_CNT },
+	{ "xepon_rxmpi_eth_cnt", EPON_RXMPI_ETH_CNT },
+	{ "xepon_txmbi_eth_cnt", EPON_TXMBI_ETH_CNT },
+	{ "xepon_txmpi_eth_cnt", EPON_TXMPI_ETH_CNT },
+	{ "xepon_oam_stat", EPON_OAM_STAT },
+	{ "xepon_mpcp_stat", EPON_MPCP_STAT },
+	{ "xepon_mpcp_rgst_stat", EPON_MPCP_RGST_STAT },
+	{ "xepon_gnt_pending_stat", EPON_GNT_PENDING_STAT },
+	{ "xepon_gnt_length_stat", EPON_GNT_LENGTH_STAT },
+	{ "xepon_gnt_type_stat", EPON_GNT_TYPE_STAT },
+	{ "xepon_exc_sts", XEPON_EN7580_EXC_STS },
+	{ "xepon_glb_sts", XEPON_EN7580_GLB_STS },
+	{ "xepon_tx_dygasp_cnt", XEPON_EN7580_TX_DYGASP_CNT },
+	{ "xepon_tx_rpt_cnt", XEPON_EN7580_TX_RPT_CNT },
+	{ "xepon_txmpi_mpcp_cnt", XEPON_EN7580_TXMPI_MPCP_CNT },
+	{ "xepon_rxmpi_uc_cnt", XEPON_EN7580_RXMPI_UC_CNT },
+	{ "xepon_rxmpi_bc_cnt", XEPON_EN7580_RXMPI_BC_CNT },
+	{ "xepon_rxmpi_mc_cnt", XEPON_EN7580_RXMPI_MC_CNT },
+	{ "xepon_rxmpi_oam_cnt", XEPON_EN7580_RXMPI_OAM_CNT },
+	{ "xepon_rxmpi_mpcp_cnt", XEPON_EN7580_RXMPI_MPCP_CNT },
+	{ "xepon_rxmpi_gate_cnt", XEPON_EN7580_RXMPI_GATE_CNT },
+	{ "xepon_rxmpi_nrlgate_cnt", XEPON_EN7580_RXMPI_NRLGATE_CNT },
+	{ "xepon_rxmpi_crc8err_cnt", XEPON_EN7580_RXMPI_CRC8ERR_CNT },
+	{ "xepon_rxmpi_drop_cnt", XEPON_EN7580_RXMPI_DROP_CNT },
+	{ "xepon_rxmpi_churn_cnt", XEPON_EN7580_RXMPI_CHURN_CNT },
+	{ "xepon_rxmbi_drop_cnt", XEPON_EN7580_RXMBI_DROP_CNT },
+	{ "xepon_txmbi_uceth_cnt", XEPON_EN7580_TXMBI_UCETH_CNT },
+	{ "xepon_txmbi_mceth_cnt", XEPON_EN7580_TXMBI_MCETH_CNT },
+	{ "xepon_txmbi_err_cnt", XEPON_EN7580_TXMBI_ERR_CNT },
+	{ "xepon_rxfifo_depth", XEPON_EN7580_RXFIFO_DEPTH },
+	{ "xepon_int_status3", XEPON_EN7580_INT_STATUS3 },
+	{ "xepon_int_en3", XEPON_EN7580_INT_EN3 },
+};
+
+static const struct airoha_mac_reg_desc airoha_xepon_v2_regs[] = {
+	{ "xepon_glb_sts1", XEPON_V2_GLB_STS1 },
+	{ "xepon_exc_sts", XEPON_V2_EXC_STS },
+	{ "xepon_mpcp_timeout", XEPON_V2_MPCP_TIMEOUT },
+	{ "xepon_total_pkt_cnt", XEPON_V2_TOTAL_PKT_CNT },
+	{ "xepon_total_gnt_cnt", XEPON_V2_TOTAL_GNT_CNT },
+	{ "xepon_rxmbi_eth_cnt", XEPON_V2_RXMBI_ETH_CNT },
+	{ "xepon_rxmpi_eth_cnt", XEPON_V2_RXMPI_ETH_CNT },
+	{ "xepon_txmbi_eth_cnt", XEPON_V2_TXMBI_ETH_CNT },
+	{ "xepon_txmpi_eth_cnt", XEPON_V2_TXMPI_ETH_CNT },
+	{ "xepon_oam_stat", XEPON_V2_OAM_STAT },
+	{ "xepon_mpcp_stat", XEPON_V2_MPCP_STAT },
+	{ "xepon_mpcp_rgst_stat", XEPON_V2_MPCP_RGST_STAT },
+	{ "xepon_rxmpi_uc_cnt", XEPON_V2_RXMPI_UC_CNT },
+	{ "xepon_rxmpi_bc_cnt", XEPON_V2_RXMPI_BC_CNT },
+	{ "xepon_rxmpi_mc_cnt", XEPON_V2_RXMPI_MC_CNT },
+	{ "xepon_rxmpi_oam_cnt", XEPON_V2_RXMPI_OAM_CNT },
+	{ "xepon_rxmpi_mpcp_cnt", XEPON_V2_RXMPI_MPCP_CNT },
+	{ "xepon_rxmpi_gate_cnt", XEPON_V2_RXMPI_GATE_CNT },
+	{ "xepon_rxmpi_nrlgate_cnt", XEPON_V2_RXMPI_NRLGATE_CNT },
+	{ "xepon_txmbi_uceth_cnt", XEPON_V2_TXMBI_UCETH_CNT },
+	{ "xepon_txmbi_mceth_cnt", XEPON_V2_TXMBI_MCETH_CNT },
+	{ "xepon_tx_dygasp_cnt", XEPON_V2_TX_DYGASP_CNT },
+	{ "xepon_tx_rpt_cnt", XEPON_V2_TX_RPT_CNT },
+	{ "xepon_txmpi_mpcp_cnt", XEPON_V2_TXMPI_MPCP_CNT },
+	{ "xepon_rxmpi_churn_cnt", XEPON_V2_RXMPI_CHURN_CNT },
+	{ "xepon_rxmpi_crc8err_cnt", XEPON_V2_RXMPI_CRC8ERR_CNT },
+	{ "xepon_rxmpi_drop_cnt", XEPON_V2_RXMPI_DROP_CNT },
+	{ "xepon_rxmbi_drop_cnt", XEPON_V2_RXMBI_DROP_CNT },
+	{ "xepon_txmbi_err_cnt", XEPON_V2_TXMBI_ERR_CNT },
+	{ "xepon_gnt_type_stat", XEPON_V2_GNT_TYPE_STAT },
+	{ "xepon_gnt_pending_stat", XEPON_V2_GNT_PENDING_STAT },
+	{ "xepon_gnt_length_stat", XEPON_V2_GNT_LENGTH_STAT },
+	{ "xepon_rxfifo_depth", XEPON_V2_RXFIFO_DEPTH },
+};
+
+static int airoha_irq_table_count(const char table[32][ETH_GSTRING_LEN])
+{
+	int i, n = 0;
+
+	for (i = 0; i < 32; i++)
+		if (table[i][0])
+			n++;
+	return n;
+}
+
+static void airoha_mac_epon_gen_regs(struct airoha_xpon *p,
+				     const struct airoha_mac_reg_desc **regs,
+				     size_t *n, bool *native)
+{
+	if (airoha_is(p->eth, 7581, 7583)) {
+		*regs = airoha_xepon_v2_regs;
+		*n = ARRAY_SIZE(airoha_xepon_v2_regs);
+		*native = true;
+	} else if (airoha_is(p->eth, 7580)) {
+		*regs = airoha_xepon_7580_regs;
+		*n = ARRAY_SIZE(airoha_xepon_7580_regs);
+		*native = false;
+	} else {
+		*regs = airoha_epon_1g_regs;
+		*n = ARRAY_SIZE(airoha_epon_1g_regs);
+		*native = false;
+	}
+}
+
+static int airoha_mac_get_sset_count(struct xpon_device *xpon)
+{
+	struct airoha_xpon *p = xpon_device_priv(xpon);
+	int n = 3; /* mac_started, mac_tech, mac_dying_gasp_irqs */
+
+	mutex_lock(&p->lock);
+	if (p->mode.tech == XPON_TECH_GPON) {
+		n += 7 + airoha_irq_table_count(airoha_gpon_irq_names) +
+		     ARRAY_SIZE(airoha_gpon_debug_regs);
+	} else if (is_xgs_mode(&p->mode)) {
+		n += 3 + airoha_irq_table_count(airoha_xgs_irq_names) +
+		     ARRAY_SIZE(airoha_xgs_debug_regs);
+	} else if (xpon_tech_is_ieee(p->mode.tech)) {
+		const struct airoha_mac_reg_desc *gen_regs;
+		size_t gen_n;
+		bool native;
+
+		airoha_mac_epon_gen_regs(p, &gen_regs, &gen_n, &native);
+		n += 4 + airoha_irq_table_count(airoha_epon_irq_names) +
+		     ARRAY_SIZE(airoha_epon_common_regs) + gen_n;
+	}
+	mutex_unlock(&p->lock);
+
+	return n;
+}
+
+static void airoha_mac_get_strings(struct xpon_device *xpon, u8 *data)
+{
+	struct airoha_xpon *p = xpon_device_priv(xpon);
+	size_t i;
+
+	mutex_lock(&p->lock);
+	ethtool_puts(&data, "mac_started");
+	ethtool_puts(&data, "mac_tech");
+	ethtool_puts(&data, "mac_dying_gasp_irqs");
+
+	if (p->mode.tech == XPON_TECH_GPON) {
+		ethtool_puts(&data, "gpon_o5");
+		ethtool_puts(&data, "gpon_eqd_sw");
+		ethtool_puts(&data, "gpon_byte_delay");
+		ethtool_puts(&data, "gpon_bit_delay");
+		ethtool_puts(&data, "gpon_aes_active");
+		ethtool_puts(&data, "gpon_key_sf");
+		ethtool_puts(&data, "gpon_ploam_rx_drops");
+		for (i = 0; i < 32; i++)
+			if (airoha_gpon_irq_names[i][0])
+				ethtool_puts(&data, airoha_gpon_irq_names[i]);
+		for (i = 0; i < ARRAY_SIZE(airoha_gpon_debug_regs); i++)
+			ethtool_puts(&data, airoha_gpon_debug_regs[i].name);
+	} else if (is_xgs_mode(&p->mode)) {
+		ethtool_puts(&data, "xgs_onu_id_sw");
+		ethtool_puts(&data, "xgs_keys_ready");
+		ethtool_puts(&data, "xgs_fifo_errors_sw");
+		for (i = 0; i < 32; i++)
+			if (airoha_xgs_irq_names[i][0])
+				ethtool_puts(&data, airoha_xgs_irq_names[i]);
+		for (i = 0; i < ARRAY_SIZE(airoha_xgs_debug_regs); i++)
+			ethtool_puts(&data, airoha_xgs_debug_regs[i].name);
+	} else if (xpon_tech_is_ieee(p->mode.tech)) {
+		const struct airoha_mac_reg_desc *gen_regs;
+		size_t gen_n;
+		bool native;
+
+		airoha_mac_epon_gen_regs(p, &gen_regs, &gen_n, &native);
+		ethtool_puts(&data, "epon_registered_llids");
+		ethtool_puts(&data, "epon_sync_time_sw");
+		ethtool_puts(&data, "epon_reset_pending");
+		ethtool_puts(&data, "epon_recoveries");
+		for (i = 0; i < 32; i++)
+			if (airoha_epon_irq_names[i][0])
+				ethtool_puts(&data, airoha_epon_irq_names[i]);
+		for (i = 0; i < ARRAY_SIZE(airoha_epon_common_regs); i++)
+			ethtool_puts(&data, airoha_epon_common_regs[i].name);
+		for (i = 0; i < gen_n; i++)
+			ethtool_puts(&data, gen_regs[i].name);
+	}
+	mutex_unlock(&p->lock);
+}
+
+static int airoha_mac_get_stats(struct xpon_device *xpon, u64 *data)
+{
+	struct airoha_xpon *p = xpon_device_priv(xpon);
+	bool started;
+	size_t i;
+
+	mutex_lock(&p->lock);
+	started = READ_ONCE(p->started);
+	*data++ = started;
+	*data++ = p->mode.tech;
+	*data++ = atomic64_read(&p->dying_gasp_irq_cnt);
+
+	if (p->mode.tech == XPON_TECH_GPON) {
+		*data++ = p->gpon_o5;
+		*data++ = p->gpon_eqd;
+		*data++ = p->byte_delay;
+		*data++ = p->bit_delay;
+		*data++ = p->aes_key_active;
+		*data++ = p->gpon_key_sf;
+		*data++ = atomic64_read(&p->gpon_ploam_rx_drops);
+		for (i = 0; i < 32; i++)
+			if (airoha_gpon_irq_names[i][0])
+				*data++ = atomic64_read(&p->gpon_irq_stats[i]);
+		for (i = 0; i < ARRAY_SIZE(airoha_gpon_debug_regs); i++)
+			*data++ = started ? gpon_rr(p, airoha_gpon_debug_regs[i].reg) : 0;
+	} else if (is_xgs_mode(&p->mode)) {
+		*data++ = p->xgs_onu_id;
+		*data++ = p->xgs_keys_ready;
+		*data++ = p->xgs_fifo_errors;
+		for (i = 0; i < 32; i++)
+			if (airoha_xgs_irq_names[i][0])
+				*data++ = atomic64_read(&p->xgs_irq_stats[i]);
+		for (i = 0; i < ARRAY_SIZE(airoha_xgs_debug_regs); i++)
+			*data++ = started ? xgs_rr(p, airoha_xgs_debug_regs[i].reg) : 0;
+	} else if (xpon_tech_is_ieee(p->mode.tech)) {
+		const struct airoha_mac_reg_desc *gen_regs;
+		size_t gen_n;
+		bool native;
+
+		airoha_mac_epon_gen_regs(p, &gen_regs, &gen_n, &native);
+		*data++ = p->registered_llids;
+		*data++ = p->epon_sync_time;
+		*data++ = p->epon_reset_pending;
+		*data++ = atomic64_read(&p->epon_recoveries);
+		for (i = 0; i < 32; i++)
+			if (airoha_epon_irq_names[i][0])
+				*data++ = atomic64_read(&p->epon_irq_stats[i]);
+		for (i = 0; i < ARRAY_SIZE(airoha_epon_common_regs); i++)
+			*data++ = started ? epon_rr(p, airoha_epon_common_regs[i].reg) : 0;
+		for (i = 0; i < gen_n; i++) {
+			if (!started)
+				*data++ = 0;
+			else if (native)
+				*data++ = readl(p->epon_reg + gen_regs[i].reg);
+			else
+				*data++ = epon_rr(p, gen_regs[i].reg);
+		}
+	}
+	mutex_unlock(&p->lock);
+
+	return 0;
+}
+
 static const struct xpon_mac_ops airoha_mac_ops = {
 	.prepare_mode		= airoha_mac_prepare_mode,
 	.start			= airoha_mac_start,
@@ -2905,6 +3363,9 @@ static const struct xpon_mac_ops airoha_mac_ops = {
 	.resolve_endpoint	= airoha_mac_resolve_endpoint,
 	.get_hw_status		= airoha_mac_get_hw_status,
 	.get_crypto_status	= airoha_mac_get_crypto_status,
+	.get_sset_count		= airoha_mac_get_sset_count,
+	.get_strings		= airoha_mac_get_strings,
+	.get_stats		= airoha_mac_get_stats,
 	.ploam_ops		= &airoha_ploam_hw_ops,
 };
 

@@ -185,6 +185,9 @@ struct airoha_lddla_ops {
 	int (*tx_rearm)(struct airoha_lddla *lddla);
 	int (*tx_timing_calibrate)(struct airoha_lddla *lddla);
 	int (*set_mode)(struct airoha_lddla *lddla, int pon_mode);
+	int (*get_sset_count)(struct airoha_lddla *lddla);
+	void (*get_strings)(struct airoha_lddla *lddla, u8 *data);
+	int (*get_stats)(struct airoha_lddla *lddla, u64 *data);
 };
 
 /**

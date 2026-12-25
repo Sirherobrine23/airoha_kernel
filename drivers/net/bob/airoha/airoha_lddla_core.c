@@ -685,6 +685,91 @@ static int airoha_lddla_bob_tx_timing_calibrate(struct bob_device *bob)
 	return ret;
 }
 
+static const char *const airoha_lddla_debug_names[] = {
+	"lddla_bob_valid",
+	"lddla_ready",
+	"lddla_tx_enabled",
+	"lddla_tx_fault_latched",
+	"lddla_pon_mode",
+	"lddla_alarm",
+	"lddla_bob_magic",
+	"lddla_bob_chip_id",
+	"lddla_ddmi_temp_raw",
+	"lddla_ddmi_vcc_raw",
+	"lddla_ddmi_bias_raw",
+	"lddla_ddmi_tx_pwr_raw",
+	"lddla_ddmi_rx_pwr_raw",
+};
+
+static bool airoha_lddla_has_chip_debug(const struct airoha_lddla *lddla)
+{
+	return lddla->ops->get_sset_count && lddla->ops->get_strings &&
+	       lddla->ops->get_stats;
+}
+
+static int airoha_lddla_bob_get_sset_count(struct bob_device *bob)
+{
+	struct airoha_lddla *lddla = bob_get_drvdata(bob);
+	int n = ARRAY_SIZE(airoha_lddla_debug_names);
+
+	if (!lddla)
+		return -EINVAL;
+	if (airoha_lddla_has_chip_debug(lddla)) {
+		int extra = lddla->ops->get_sset_count(lddla);
+
+		if (extra < 0)
+			return extra;
+		n += extra;
+	}
+	return n;
+}
+
+static void airoha_lddla_bob_get_strings(struct bob_device *bob, u8 *data)
+{
+	struct airoha_lddla *lddla = bob_get_drvdata(bob);
+	size_t i;
+
+	if (!lddla)
+		return;
+	for (i = 0; i < ARRAY_SIZE(airoha_lddla_debug_names); i++)
+		bob_debug_put_str(&data, airoha_lddla_debug_names[i]);
+	if (airoha_lddla_has_chip_debug(lddla))
+		lddla->ops->get_strings(lddla, data);
+}
+
+static int airoha_lddla_bob_get_stats(struct bob_device *bob, u64 *data)
+{
+	struct airoha_lddla *lddla = bob_get_drvdata(bob);
+	int ret;
+
+	if (!lddla)
+		return -EINVAL;
+
+	ret = lddla_lock(lddla);
+	if (ret)
+		return ret;
+
+	*data++ = lddla->bob_valid;
+	*data++ = lddla->ready;
+	*data++ = lddla->tx_enabled;
+	*data++ = lddla->tx_fault_latched;
+	*data++ = (s64)lddla->pon_mode;
+	*data++ = lddla->alarm;
+	*data++ = lddla->bob_magic;
+	*data++ = lddla->bob_chip_id;
+	*data++ = lddla->ddmi_temperature;
+	*data++ = lddla->ddmi_voltage;
+	*data++ = lddla->ddmi_current;
+	*data++ = lddla->ddmi_tx_power;
+	*data++ = lddla->ddmi_rx_power;
+
+	if (airoha_lddla_has_chip_debug(lddla))
+		ret = lddla->ops->get_stats(lddla, data);
+
+	mutex_unlock(&lddla->lock);
+	return ret;
+}
+
 static const struct bob_ops airoha_lddla_bob_ops = {
 	.set_mode = airoha_lddla_bob_set_mode,
 	.get_telemetry = airoha_lddla_bob_get_telemetry,
@@ -692,6 +777,9 @@ static const struct bob_ops airoha_lddla_bob_ops = {
 	.tx_enable = airoha_lddla_bob_tx_enable,
 	.tx_rearm = airoha_lddla_bob_tx_rearm,
 	.tx_timing_calibrate = airoha_lddla_bob_tx_timing_calibrate,
+	.get_sset_count = airoha_lddla_bob_get_sset_count,
+	.get_strings = airoha_lddla_bob_get_strings,
+	.get_stats = airoha_lddla_bob_get_stats,
 };
 
 static struct airoha_lddla *airoha_lddla_from_frontend_dev(struct device *dev)

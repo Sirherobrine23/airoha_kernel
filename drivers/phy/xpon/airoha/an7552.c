@@ -318,6 +318,36 @@ static int an7552_xpon_phy_probe(struct airoha_xpon_phy *priv,
 	return 0;
 }
 
+static int an7552_xpon_phy_get_sset_count(struct airoha_xpon_phy *priv)
+{
+	return 6;
+}
+
+static void an7552_xpon_phy_get_strings(struct airoha_xpon_phy *priv, u8 *data)
+{
+	xpon_phy_debug_put_str(&data, "an7552_needs_kband");
+	xpon_phy_debug_put_str(&data, "an7552_ever_ready");
+	xpon_phy_debug_put_str(&data, "an7552_recovery_attempts");
+	xpon_phy_debug_put_str(&data, "an7552_lcpll_tdc_status");
+	xpon_phy_debug_put_str(&data, "an7552_lcpll_ncpo");
+	xpon_phy_debug_put_str(&data, "an7552_pon_sys_ctrl1");
+}
+
+static int an7552_xpon_phy_get_debug_stats(struct airoha_xpon_phy *priv,
+					   u64 *data)
+{
+	struct an7552_xpon_phy *soc = priv->soc_priv;
+	bool powered = READ_ONCE(priv->powered);
+
+	*data++ = soc->needs_kband;
+	*data++ = soc->ever_ready;
+	*data++ = soc->recovery_attempts;
+	*data++ = powered ? airoha_xpon_phy_read(priv, AN7552_LCPLL_TDC_STATUS) : 0;
+	*data++ = powered ? airoha_xpon_phy_read(priv, AN7552_LCPLL_NCPO) : 0;
+	*data++ = powered ? airoha_xpon_phy_read(priv, AN7552_PON_SYS_CTRL1) : 0;
+	return 0;
+}
+
 static const struct airoha_xpon_phy_soc_data airoha_an7552_xpon_phy_data = {
 	.name = "AN7552",
 	.min_size = AN7552_XPON_PHY_MIN_SIZE,
@@ -331,6 +361,9 @@ static const struct airoha_xpon_phy_soc_data airoha_an7552_xpon_phy_data = {
 	.configure = airoha_an7552_xpon_phy_configure,
 	.complete_ready = an7552_xpon_phy_complete_ready,
 	.reset_rx = an7552_xpon_phy_reset_rx,
+	.get_sset_count = an7552_xpon_phy_get_sset_count,
+	.get_strings = an7552_xpon_phy_get_strings,
+	.get_debug_stats = an7552_xpon_phy_get_debug_stats,
 };
 
 static const struct of_device_id an7552_xpon_phy_of_match[] = {

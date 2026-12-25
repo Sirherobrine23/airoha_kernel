@@ -327,12 +327,36 @@ int xpon_config_set(struct xpon_device *xpon, u16 key, const void *val,
 int xpon_parse_mode_string(const char *str, struct xpon_link_mode *mode);
 
 /* status.c */
+#define XPON_DEBUG_COMP_MAC		BIT(0)
+#define XPON_DEBUG_COMP_PHY		BIT(1)
+#define XPON_DEBUG_COMP_BOB		BIT(2)
+#define XPON_DEBUG_COMP_ALL		(XPON_DEBUG_COMP_MAC | \
+					 XPON_DEBUG_COMP_PHY | \
+					 XPON_DEBUG_COMP_BOB)
+
+struct xpon_debug_stat_section {
+	u8 source;		/* enum xpon_debug_source_uapi */
+	size_t count;
+	u8 *names;
+	u64 *values;
+};
+
+struct xpon_debug_stats_snap {
+	struct xpon_debug_stat_section sections[3];
+	unsigned int num_sections;
+	size_t total;
+};
+
 int xpon_status_get_hw(struct xpon_device *xpon, struct xpon_hw_status *hw,
 		       struct xpon_phy_status *phy_st,
 		       struct xpon_phy_stats *phy_pm);
 int xpon_status_get_crypto(struct xpon_device *xpon,
 			   struct xpon_crypto_status *st);
 void xpon_status_clear_tables(struct xpon_device *xpon);
+size_t xpon_debug_stats_count(struct xpon_device *xpon, u32 comp_mask);
+int xpon_debug_stats_collect(struct xpon_device *xpon, u32 comp_mask,
+			     struct xpon_debug_stats_snap *snap);
+void xpon_debug_stats_free(struct xpon_debug_stats_snap *snap);
 
 /* transport.c */
 int xpon_ctrl_init(struct xpon_ctrl_channel *ch, struct xpon_device *xpon,

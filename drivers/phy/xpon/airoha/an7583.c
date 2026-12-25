@@ -1055,6 +1055,63 @@ static int an7583_probe(struct airoha_xpon_phy *priv, struct platform_device *pd
 	return devm_add_action_or_reset(priv->dev, an7583_cleanup, priv);
 }
 
+static const struct {
+	const char *name;
+	u32 reg;
+} an7583_debug_regs[] = {
+	{ "an7583_tx_phy_clock", AN7583_TX_PHY_CLOCK },
+	{ "an7583_tx_clock", AN7583_TX_CLOCK },
+	{ "an7583_tx_pll_status", AN7583_TX_PLL_STATUS },
+	{ "an7583_pon_clock", AN7583_PON_CLOCK },
+	{ "an7583_tx_fir0", AN7583_TX_FIR0 },
+	{ "an7583_tx_fir1", AN7583_TX_FIR1 },
+	{ "an7583_setting", AN7583_SETTING },
+	{ "an7583_int0", AN7583_INT0 },
+	{ "an7583_int1", AN7583_INT1 },
+	{ "an7583_bist", AN7583_BIST },
+	{ "an7583_tx_source", AN7583_TX_SOURCE },
+};
+
+static int an7583_xpon_phy_get_sset_count(struct airoha_xpon_phy *priv)
+{
+	return 5 + ARRAY_SIZE(an7583_debug_regs);
+}
+
+static void an7583_xpon_phy_get_strings(struct airoha_xpon_phy *priv, u8 *data)
+{
+	size_t i;
+
+	xpon_phy_debug_put_str(&data, "an7583_configured");
+	xpon_phy_debug_put_str(&data, "an7583_calibrated");
+	xpon_phy_debug_put_str(&data, "an7583_parked");
+	xpon_phy_debug_put_str(&data, "an7583_tx_requested");
+	xpon_phy_debug_put_str(&data, "an7583_tx_calibration");
+	for (i = 0; i < ARRAY_SIZE(an7583_debug_regs); i++)
+		xpon_phy_debug_put_str(&data, an7583_debug_regs[i].name);
+}
+
+static int an7583_xpon_phy_get_debug_stats(struct airoha_xpon_phy *priv,
+					   u64 *data)
+{
+	struct an7583_xpon_phy *an = priv->soc_priv;
+	bool powered;
+	size_t i;
+
+	mutex_lock(&an->lock);
+	powered = READ_ONCE(priv->powered);
+	*data++ = an->configured;
+	*data++ = an->calibrated;
+	*data++ = an->parked;
+	*data++ = an->tx_requested;
+	*data++ = an->tx_calibration;
+	for (i = 0; i < ARRAY_SIZE(an7583_debug_regs); i++)
+		*data++ = powered ?
+			airoha_xpon_phy_read(priv, an7583_debug_regs[i].reg) : 0;
+	mutex_unlock(&an->lock);
+
+	return 0;
+}
+
 static const struct airoha_xpon_phy_soc_data airoha_an7583_xpon_phy_data = {
 	.name = "AN7583",
 	.has_xgspon_profiles = true,
@@ -1078,6 +1135,9 @@ static const struct airoha_xpon_phy_soc_data airoha_an7583_xpon_phy_data = {
 	.get_link_state = an7583_get_link_state,
 	.set_tx_enable = an7583_set_tx_enable,
 	.set_tx_calibration_mode = an7583_set_tx_calibration_mode,
+	.get_sset_count = an7583_xpon_phy_get_sset_count,
+	.get_strings = an7583_xpon_phy_get_strings,
+	.get_debug_stats = an7583_xpon_phy_get_debug_stats,
 };
 
 static const struct of_device_id an7583_xpon_phy_of_match[] = {

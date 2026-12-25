@@ -118,6 +118,24 @@ static int airoha_en7528_xpon_phy_configure(struct airoha_xpon_phy *priv)
 	return 0;
 }
 
+static int en7528_xpon_phy_get_sset_count(struct airoha_xpon_phy *priv)
+{
+	return 1;
+}
+
+static void en7528_xpon_phy_get_strings(struct airoha_xpon_phy *priv, u8 *data)
+{
+	xpon_phy_debug_put_str(&data, "en7528_reg_580");
+}
+
+static int en7528_xpon_phy_get_debug_stats(struct airoha_xpon_phy *priv,
+					   u64 *data)
+{
+	*data++ = READ_ONCE(priv->powered) ?
+		airoha_xpon_phy_read(priv, EN7528_XPON_REG_580) : 0;
+	return 0;
+}
+
 static const struct airoha_xpon_phy_soc_data airoha_en7528_xpon_phy_data = {
 	.name = "EN7528",
 	.min_size = ECONET_XPON_PHY_MIN_SIZE,
@@ -127,6 +145,9 @@ static const struct airoha_xpon_phy_soc_data airoha_en7528_xpon_phy_data = {
 	.manages_fw_ready = true,
 	.needs_tx_calib = true,
 	.configure = airoha_en7528_xpon_phy_configure,
+	.get_sset_count = en7528_xpon_phy_get_sset_count,
+	.get_strings = en7528_xpon_phy_get_strings,
+	.get_debug_stats = en7528_xpon_phy_get_debug_stats,
 };
 
 static const struct of_device_id en7528_xpon_phy_of_match[] = {

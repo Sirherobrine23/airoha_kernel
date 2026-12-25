@@ -325,3 +325,182 @@ void xpon_status_clear_tables(struct xpon_device *xpon)
 	memset(&xpon->crypto, 0, sizeof(xpon->crypto));
 	mutex_unlock(&xpon->prov_lock);
 }
+
+static bool xpon_mac_has_debug_stats(const struct xpon_device *xpon)
+{
+	return xpon->ops && xpon->ops->get_sset_count &&
+	       xpon->ops->get_strings && xpon->ops->get_stats;
+}
+
+void xpon_debug_stats_free(struct xpon_debug_stats_snap *snap)
+{
+	unsigned int i;
+
+	if (!snap)
+		return;
+
+	for (i = 0; i < snap->num_sections; i++) {
+		kfree(snap->sections[i].names);
+		kfree(snap->sections[i].values);
+	}
+	memset(snap, 0, sizeof(*snap));
+}
+
+size_t xpon_debug_stats_count(struct xpon_device *xpon, u32 comp_mask)
+{
+	struct xpon_phy *phy = NULL;
+	struct bob_device *bob = NULL;
+	size_t total = 0;
+	int cnt;
+
+	if (!xpon)
+		return 0;
+
+	mutex_lock(&xpon->mode_lock);
+	if ((comp_mask & XPON_DEBUG_COMP_MAC) && !xpon->unregistering &&
+	    xpon_mac_has_debug_stats(xpon)) {
+		cnt = xpon->ops->get_sset_count(xpon);
+		if (cnt > 0)
+			total += cnt;
+	}
+	if (comp_mask & XPON_DEBUG_COMP_PHY)
+		phy = xpon_phy_get(xpon->phy);
+	if (comp_mask & XPON_DEBUG_COMP_BOB)
+		bob = bob_get(xpon_active_bob(xpon));
+	mutex_unlock(&xpon->mode_lock);
+
+	if (phy) {
+		cnt = xpon_phy_get_sset_count(phy);
+		if (cnt > 0)
+			total += cnt;
+		xpon_phy_put(phy);
+	}
+	if (bob) {
+		cnt = bob_get_sset_count(bob);
+		if (cnt > 0)
+			total += cnt;
+		bob_put(bob);
+	}
+
+	return total;
+}
+
+int xpon_debug_stats_collect(struct xpon_device *xpon, u32 comp_mask,
+			     struct xpon_debug_stats_snap *snap)
+{
+	bool multi = hweight32(comp_mask) > 1;
+	struct xpon_phy *phy = NULL;
+	struct bob_device *bob = NULL;
+	int ret = 0;
+
+	if (!xpon || !snap)
+		return -EINVAL;
+
+	memset(snap, 0, sizeof(*snap));
+
+	mutex_lock(&xpon->mode_lock);
+	if ((comp_mask & XPON_DEBUG_COMP_MAC) && !xpon->unregistering &&
+	    xpon_mac_has_debug_stats(xpon)) {
+		int cnt = xpon->ops->get_sset_count(xpon);
+
+		if (cnt > 0) {
+			u8 *n = kcalloc(cnt, ETH_GSTRING_LEN, GFP_KERNEL);
+			u64 *v = kcalloc(cnt, sizeof(*v), GFP_KERNEL);
+
+			if (!n || !v) {
+				kfree(n);
+				kfree(v);
+				mutex_unlock(&xpon->mode_lock);
+				return -ENOMEM;
+			}
+			xpon->ops->get_strings(xpon, n);
+			ret = xpon->ops->get_stats(xpon, v);
+			if (ret) {
+				kfree(n);
+				kfree(v);
+				if (ret != -EOPNOTSUPP && ret != -ENODEV &&
+				    (ret == -ENOMEM || !multi)) {
+					mutex_unlock(&xpon->mode_lock);
+					return ret;
+				}
+				ret = 0;
+			} else {
+				struct xpon_debug_stat_section *sec =
+					&snap->sections[snap->num_sections++];
+
+				sec->source = XPON_DEBUG_SOURCE_MAC;
+				sec->count = cnt;
+				sec->names = n;
+				sec->values = v;
+				snap->total += cnt;
+			}
+		} else if (cnt < 0 && cnt != -EOPNOTSUPP && cnt != -ENODEV &&
+			   (cnt == -ENOMEM || !multi)) {
+			mutex_unlock(&xpon->mode_lock);
+			return cnt;
+		}
+	}
+	if (comp_mask & XPON_DEBUG_COMP_PHY)
+		phy = xpon_phy_get(xpon->phy);
+	if (comp_mask & XPON_DEBUG_COMP_BOB)
+		bob = bob_get(xpon_active_bob(xpon));
+	mutex_unlock(&xpon->mode_lock);
+
+	if (phy) {
+		u8 *n = NULL;
+		u64 *v = NULL;
+		size_t c = 0;
+
+		ret = xpon_phy_get_debug_stats(phy, &n, &v, &c);
+		xpon_phy_put(phy);
+		if (!ret && c) {
+			struct xpon_debug_stat_section *sec =
+				&snap->sections[snap->num_sections++];
+
+			sec->source = XPON_DEBUG_SOURCE_PHY;
+			sec->count = c;
+			sec->names = n;
+			sec->values = v;
+			snap->total += c;
+		} else {
+			kfree(n);
+			kfree(v);
+			if (ret && ret != -EOPNOTSUPP && ret != -ENODEV &&
+			    (ret == -ENOMEM || !multi))
+				goto err_free;
+			ret = 0;
+		}
+	}
+
+	if (bob) {
+		u8 *n = NULL;
+		u64 *v = NULL;
+		size_t c = 0;
+
+		ret = bob_get_debug_stats(bob, &n, &v, &c);
+		bob_put(bob);
+		if (!ret && c) {
+			struct xpon_debug_stat_section *sec =
+				&snap->sections[snap->num_sections++];
+
+			sec->source = XPON_DEBUG_SOURCE_BOB;
+			sec->count = c;
+			sec->names = n;
+			sec->values = v;
+			snap->total += c;
+		} else {
+			kfree(n);
+			kfree(v);
+			if (ret && ret != -EOPNOTSUPP && ret != -ENODEV &&
+			    (ret == -ENOMEM || !multi))
+				goto err_free;
+			ret = 0;
+		}
+	}
+
+	return 0;
+
+err_free:
+	xpon_debug_stats_free(snap);
+	return ret;
+}

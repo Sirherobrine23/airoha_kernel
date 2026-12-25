@@ -95,6 +95,9 @@ u16 en7572_tx_power_refresh(struct airoha_lddla *lddla);
 u16 en7572_rx_power_refresh(struct airoha_lddla *lddla);
 void en7572_alarms(struct en7572_priv *priv);
 void en7572_diag_show(struct airoha_lddla *lddla, struct seq_file *s);
+int en7572_get_sset_count(struct airoha_lddla *lddla);
+void en7572_get_strings(struct airoha_lddla *lddla, u8 *data);
+int en7572_get_stats(struct airoha_lddla *lddla, u64 *data);
 
 /* --- Runtime control loops (en7572_loop.c) --- */
 bool en7572_adaptive_pon(struct en7572_priv *priv, int mode);

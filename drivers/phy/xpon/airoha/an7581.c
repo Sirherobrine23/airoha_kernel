@@ -1199,6 +1199,76 @@ static int an7581_probe(struct airoha_xpon_phy *priv, struct platform_device *pd
 	return devm_add_action_or_reset(priv->dev, an7581_cleanup, priv);
 }
 
+static const struct {
+	const char *name;
+	u32 reg;
+} an7581_debug_regs[] = {
+	{ "an7581_tx_phy_clock", AN7581_TX_PHY_CLOCK },
+	{ "an7581_rx_impedance", AN7581_RX_IMPEDANCE },
+	{ "an7581_cdr_injection", AN7581_CDR_INJECTION },
+	{ "an7581_cdr_lpf", AN7581_CDR_LPF },
+	{ "an7581_cdr_idac", AN7581_CDR_IDAC },
+	{ "an7581_cdr_power", AN7581_CDR_POWER },
+	{ "an7581_tx_clock", AN7581_TX_CLOCK },
+	{ "an7581_rx_freq", AN7581_RX_FREQ },
+	{ "an7581_tx_pll_status", AN7581_TX_PLL_STATUS },
+	{ "an7581_pon_clock", AN7581_PON_CLOCK },
+	{ "an7581_reset", AN7581_RESET },
+	{ "an7581_tx_fir0", AN7581_TX_FIR0 },
+	{ "an7581_tx_fir1", AN7581_TX_FIR1 },
+	{ "an7581_tx_calib0", AN7581_TX_CALIB0 },
+	{ "an7581_tx_calib1", AN7581_TX_CALIB1 },
+	{ "an7581_setting", AN7581_SETTING },
+	{ "an7581_mem_clock", AN7581_MEM_CLOCK },
+	{ "an7581_tx_delay", AN7581_TX_DELAY },
+	{ "an7581_int0", AN7581_INT0 },
+	{ "an7581_int1", AN7581_INT1 },
+	{ "an7581_bist", AN7581_BIST },
+	{ "an7581_tx_source", AN7581_TX_SOURCE },
+};
+
+static int an7581_xpon_phy_get_sset_count(struct airoha_xpon_phy *priv)
+{
+	return 6 + ARRAY_SIZE(an7581_debug_regs);
+}
+
+static void an7581_xpon_phy_get_strings(struct airoha_xpon_phy *priv, u8 *data)
+{
+	size_t i;
+
+	xpon_phy_debug_put_str(&data, "an7581_revision");
+	xpon_phy_debug_put_str(&data, "an7581_configured");
+	xpon_phy_debug_put_str(&data, "an7581_calibrated");
+	xpon_phy_debug_put_str(&data, "an7581_parked");
+	xpon_phy_debug_put_str(&data, "an7581_tx_requested");
+	xpon_phy_debug_put_str(&data, "an7581_tx_calibration");
+	for (i = 0; i < ARRAY_SIZE(an7581_debug_regs); i++)
+		xpon_phy_debug_put_str(&data, an7581_debug_regs[i].name);
+}
+
+static int an7581_xpon_phy_get_debug_stats(struct airoha_xpon_phy *priv,
+					   u64 *data)
+{
+	struct an7581_xpon_phy *an = priv->soc_priv;
+	bool powered;
+	size_t i;
+
+	mutex_lock(&an->lock);
+	powered = READ_ONCE(priv->powered);
+	*data++ = an->revision;
+	*data++ = an->configured;
+	*data++ = an->calibrated;
+	*data++ = an->parked;
+	*data++ = an->tx_requested;
+	*data++ = an->tx_calibration;
+	for (i = 0; i < ARRAY_SIZE(an7581_debug_regs); i++)
+		*data++ = powered ?
+			airoha_xpon_phy_read(priv, an7581_debug_regs[i].reg) : 0;
+	mutex_unlock(&an->lock);
+
+	return 0;
+}
+
 static const struct airoha_xpon_phy_soc_data airoha_an7581_xpon_phy_data = {
 	.name = "AN7581",
 	.has_xgspon_profiles = true,
@@ -1222,6 +1292,9 @@ static const struct airoha_xpon_phy_soc_data airoha_an7581_xpon_phy_data = {
 	.get_link_state = an7581_get_link_state,
 	.set_tx_enable = an7581_set_tx_enable,
 	.set_tx_calibration_mode = an7581_set_tx_calibration_mode,
+	.get_sset_count = an7581_xpon_phy_get_sset_count,
+	.get_strings = an7581_xpon_phy_get_strings,
+	.get_debug_stats = an7581_xpon_phy_get_debug_stats,
 };
 
 static const struct of_device_id an7581_xpon_phy_of_match[] = {

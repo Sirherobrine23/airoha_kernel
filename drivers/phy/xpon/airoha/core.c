@@ -683,6 +683,306 @@ static int airoha_xpon_phy_op_get_stats(struct xpon_phy *xphy,
 	return 0;
 }
 
+struct airoha_phy_reg_desc {
+	const char *name;
+	u32 reg;
+};
+
+static const struct airoha_phy_reg_desc airoha_phy_gepon_regs[] = {
+	{ "physet1", XPON_PHYSET1 },
+	{ "phyfwready", XPON_PHYFWREADY },
+	{ "physet3", XPON_PHYSET3 },
+	{ "physet5", XPON_PHYSET5 },
+	{ "physet10", XPON_PHYSET10 },
+	{ "physta1", XPON_PHYSTA1 },
+	{ "xpon_setting", XPON_SETTING },
+	{ "tdcset2", XPON_TDCSET2 },
+	{ "rx_fec_status", XPON_RX_FEC_STATUS },
+	{ "epon_frame_err", XPON_EPON_FRAME_ERR },
+	{ "rx_counter_en", XPON_RX_COUNTER_ENABLE },
+	{ "epon_sync_status", XPON_EPON_SYNC_STATUS },
+	{ "psync_det_cnt", XPON_PSYNC_DET_CNT },
+	{ "rx_fifo_empty_cnt", XPON_RX_FIFO_EMPTY_CNT },
+	{ "gpon_preamble", XPON_GPON_PREAMBLE },
+	{ "gpon_delimiter_guard", XPON_GPON_DELIMITER_GUARD },
+	{ "gpon_ext_preamble", XPON_GPON_EXT_PREAMBLE },
+	{ "tx_fec_status", XPON_TX_FEC_STATUS },
+	{ "gpon_tx_counter_ctrl", XPON_GPON_TX_COUNTER_CTRL },
+	{ "gpon_tx_frame_cnt", XPON_GPON_TX_FRAME_COUNTER },
+	{ "gpon_tx_burst_cnt", XPON_GPON_TX_BURST_COUNTER },
+	{ "tx_fec_frame_cnt", XPON_TX_FEC_FRAME_COUNTER },
+	{ "bistctl_loopback_sel", XPON_BISTCTL_LOOPBACK_SEL },
+	{ "bistctl_prbs_tx_en", XPON_BISTCTL_PRBS_TX_EN },
+	{ "trans_status", XPON_TRANS_STATUS },
+	{ "int_enable", XPON_INT_ENABLE },
+	{ "int_status", XPON_INT_STATUS },
+};
+
+static const char *const airoha_phy_gepon_latched_names[] = {
+	"fec_corrected_bytes",
+	"fec_corrected_cw",
+	"fec_uncorrectable_cw",
+	"fec_total_cw",
+	"fec_seconds",
+	"rx_frames",
+	"rx_lof",
+};
+
+static const struct airoha_phy_reg_desc airoha_phy_xgs_regs[] = {
+	{ "xgs_rx_sync_ctrl", XPON_XGS_RX_SYNC_CTRL },
+	{ "xgs_tx_ctrl", XPON_XGS_TX_CTRL },
+	{ "xgs_phy_rst_n", XPON_XGS_PHY_RST_N },
+	{ "xgs_int_sta", XPON_XGS_INT_STA },
+	{ "xgs_int_en", XPON_XGS_INT_EN },
+	{ "xgs_dbg_ctrl", XPON_XGS_DBG_CTRL },
+	{ "xgs_rx_cw_start_cnt", XPON_XGS_RX_CW_START_CNT },
+	{ "xgs_rx_cw_end_cnt", XPON_XGS_RX_CW_END_CNT },
+	{ "xgs_rx_frame2phyd_cnt", XPON_XGS_RX_FRAME2PHYD_CNT },
+	{ "xgs_rx_sof2mac_cnt", XPON_XGS_RX_SOF2MAC_CNT },
+	{ "xgs_rx_eof2mac_cnt", XPON_XGS_RX_EOF2MAC_CNT },
+	{ "xgs_tx_sof2phyd_cnt", XPON_XGS_TX_SOF2PHYD_CNT },
+	{ "xgs_tx_eof2phyd_cnt", XPON_XGS_TX_EOF2PHYD_CNT },
+	{ "xgs_tx_start2phya_cnt", XPON_XGS_TX_START2PHYA_CNT },
+	{ "xgs_tx_end2phya_cnt", XPON_XGS_TX_END2PHYA_CNT },
+	{ "xgs_psync_mismatch_cnt", XPON_XGS_PSYNC_MISMATCH_CNT },
+	{ "xgs_sfc_hec_err_cnt", XPON_XGS_SFC_HEC_ERR_CNT },
+	{ "xgs_lof_cnt", XPON_XGS_LOF_CNT },
+	{ "xgs_rx_sync_st", XPON_XGS_RX_SYNC_ST },
+	{ "xgs_pon_id_hec_err_cnt", XPON_XGS_PON_ID_HEC_ERR_CNT },
+	{ "xgs_fec_uncorr_cw_cnt", XPON_XGS_FEC_UNCORR_CW_CNT },
+	{ "xgs_fec_corr_cw_cnt", XPON_XGS_FEC_CORR_CW_CNT },
+	{ "xgs_tx_err_flag", XPON_XGS_TX_ERR_FLAG },
+	{ "xgs_phya_sta", XPON_XGS_PHYA_STA },
+	{ "xgs_phya_int_sta", XPON_XGS_PHYA_INT_STA },
+	{ "xgs_phya_int_en", XPON_XGS_PHYA_INT_EN },
+	{ "xgs_sfp_vld_level", XPON_XGS_SFP_VLD_LEVEL },
+	{ "xgs_sfp_sta", XPON_XGS_SFP_STA },
+	{ "xgs_phy_sta", XPON_XGS_PHY_STA },
+	{ "xgs_sfc_hec_1bit_cnt", XPON_XGS_SFC_HEC_1BIT_CNT },
+	{ "xgs_sfc_hec_2bit_cnt", XPON_XGS_SFC_HEC_2BIT_CNT },
+	{ "xgs_ponid_hec_1bit_cnt", XPON_XGS_PONID_HEC_1BIT_CNT },
+	{ "xgs_ponid_hec_2bit_cnt", XPON_XGS_PONID_HEC_2BIT_CNT },
+	{ "xgs_phyd_dly_sta", XPON_XGS_PHYD_DLY_STA },
+	{ "xgs_fec_total_cw_cnt", XPON_XGS_FEC_TOTAL_CW_CNT },
+	{ "xgs_fec_corr_byte_cnt", XPON_XGS_FEC_CORR_BYTE_CNT },
+	{ "xgs_psbd_hec_err_cnt", XPON_XGS_PSBD_HEC_ERR_CNT },
+	{ "xgs_fec_err_seconds", XPON_XGS_FEC_ERR_SECONDS },
+	{ "xgs_supposed_laser_on", XPON_XGS_SUPPOSED_LASER_ON },
+	{ "xgs_actual_laser_on", XPON_XGS_ACTUAL_LASER_ON },
+	{ "xgs_tx_fec_sta", XPON_XGS_TX_FEC_STA },
+};
+
+static const struct airoha_phy_reg_desc airoha_phy_xepon_regs[] = {
+	{ "xepon_tx_ctrl_cfg", XPON_XEPON_TX_CTRL_CFG },
+	{ "xepon_rx_ctrl_cfg", XPON_XEPON_RX_CTRL_CFG },
+	{ "xepon_int_status", XPON_XEPON_INT_STATUS },
+	{ "xepon_int_en", XPON_XEPON_INT_EN },
+	{ "xepon_ber_cnt", XPON_XEPON_BER_CNT },
+	{ "xepon_6466dec_err_cnt", XPON_XEPON_6466DEC_ERR_CNT },
+	{ "xepon_fec_dec_err_cnt", XPON_XEPON_FEC_DEC_ERR_CNT },
+	{ "xepon_rx_sof_num", XPON_XEPON_RX_SOF_NUM },
+	{ "xepon_rx_eof_num", XPON_XEPON_RX_EOF_NUM },
+	{ "xepon_tx_mac_sof_num", XPON_XEPON_TX_MAC_SOF_NUM },
+	{ "xepon_tx_mac_eof_num", XPON_XEPON_TX_MAC_EOF_NUM },
+	{ "xepon_tx_gb_sof_num", XPON_XEPON_TX_GB_SOF_NUM },
+	{ "xepon_tx_gb_eof_num", XPON_XEPON_TX_GB_EOF_NUM },
+	{ "xepon_rx_sync_status", XPON_XEPON_RX_SYNC_STATUS },
+	{ "xepon_sfp_status", XPON_XEPON_SFP_STATUS },
+	{ "xepon_all_cdwd", XPON_XEPON_ALL_CDWD },
+	{ "xepon_no_err_cdwd", XPON_XEPON_NO_ERR_CDWD },
+	{ "xepon_corr_cdwd", XPON_XEPON_CORR_CDWD },
+	{ "xepon_uncorr_cdwd", XPON_XEPON_UNCORR_CDWD },
+	{ "xepon_err_byte", XPON_XEPON_ERR_BYTE },
+	{ "xepon_err_bit", XPON_XEPON_ERR_BIT },
+	{ "xepon_fec_err_second", XPON_XEPON_FEC_ERR_SECOND },
+	{ "xepon_rx_info_csr", XPON_XEPON_RX_INFO_CSR },
+	{ "xepon_rx_sync_ok_cnt", XPON_XEPON_RX_SYNC_OK_CNT },
+	{ "xepon_rx_sync_loss_cnt", XPON_XEPON_RX_SYNC_LOSS_CNT },
+	{ "xepon_mac_gb_sob_cnt", XPON_XEPON_MAC_GB_SOB_CNT },
+};
+
+static const struct airoha_phy_reg_desc airoha_phy_int_pma_regs[] = {
+	{ "pma_rx_ctrl0", XPON_RX_CTRL0 },
+	{ "pma_ctrl0", XPON_PMA_CTRL0 },
+	{ "pma_ctrl8", XPON_PMA_CTRL8 },
+	{ "pma_ctrl12", XPON_PMA_CTRL12 },
+	{ "pma_ctrl13", XPON_PMA_CTRL13 },
+	{ "serdes_ctrl0", XPON_SERDES_CTRL0 },
+	{ "serdes_reset", XPON_SERDES_RESET },
+	{ "serdes_ctrl5", XPON_SERDES_CTRL5 },
+	{ "serdes_ben_ctrl", XPON_SERDES_BEN_CTRL },
+	{ "serdes_ctrl18", XPON_SERDES_CTRL18 },
+	{ "serdes_ctrl19", XPON_SERDES_CTRL19 },
+	{ "gpon_tx_bit_delay", XPON_GPON_TX_BIT_DELAY },
+	{ "pma_rx_mode_ctrl", XPON_RX_MODE_CTRL },
+	{ "pma_cdr_ctrl", XPON_CDR_CTRL },
+	{ "pma_freq_ctrl", XPON_FREQ_CTRL },
+	{ "pma_int_status", XPON_PMA_INT_STATUS },
+	{ "pma_int_enable", XPON_PMA_INT_ENABLE },
+};
+
+static bool airoha_xpon_phy_has_soc_debug(const struct airoha_xpon_phy *priv)
+{
+	return priv->soc->get_sset_count && priv->soc->get_strings &&
+	       priv->soc->get_debug_stats;
+}
+
+static int airoha_xpon_phy_op_get_sset_count(struct xpon_phy *xphy)
+{
+	struct airoha_xpon_phy *priv = xpon_phy_get_drvdata(xphy);
+	int n = 7; /* common SW stats */
+
+	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON ||
+	    priv->submode == AIROHA_XPON_PHY_SUBMODE_EPON)
+		n += ARRAY_SIZE(airoha_phy_gepon_regs) +
+		     ARRAY_SIZE(airoha_phy_gepon_latched_names);
+	else if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON)
+		n += ARRAY_SIZE(airoha_phy_xgs_regs);
+	else
+		n += ARRAY_SIZE(airoha_phy_xepon_regs);
+
+	if (priv->soc->has_integrated_pma)
+		n += ARRAY_SIZE(airoha_phy_int_pma_regs);
+
+	if (airoha_xpon_phy_has_soc_debug(priv)) {
+		int extra = priv->soc->get_sset_count(priv);
+
+		if (extra < 0)
+			return extra;
+		n += extra;
+	}
+
+	return n;
+}
+
+static void airoha_xpon_phy_op_get_strings(struct xpon_phy *xphy, u8 *data)
+{
+	struct airoha_xpon_phy *priv = xpon_phy_get_drvdata(xphy);
+	size_t i;
+
+	xpon_phy_debug_put_str(&data, "initialized");
+	xpon_phy_debug_put_str(&data, "powered");
+	xpon_phy_debug_put_str(&data, "ready_reported");
+	xpon_phy_debug_put_str(&data, "tx_enabled");
+	xpon_phy_debug_put_str(&data, "submode");
+	xpon_phy_debug_put_str(&data, "bip_total");
+	xpon_phy_debug_put_str(&data, "bip_unreported");
+
+	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON ||
+	    priv->submode == AIROHA_XPON_PHY_SUBMODE_EPON) {
+		for (i = 0; i < ARRAY_SIZE(airoha_phy_gepon_regs); i++)
+			xpon_phy_debug_put_str(&data,
+					       airoha_phy_gepon_regs[i].name);
+		for (i = 0; i < ARRAY_SIZE(airoha_phy_gepon_latched_names); i++)
+			xpon_phy_debug_put_str(&data,
+					       airoha_phy_gepon_latched_names[i]);
+	} else if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON) {
+		for (i = 0; i < ARRAY_SIZE(airoha_phy_xgs_regs); i++)
+			xpon_phy_debug_put_str(&data,
+					       airoha_phy_xgs_regs[i].name);
+	} else {
+		for (i = 0; i < ARRAY_SIZE(airoha_phy_xepon_regs); i++)
+			xpon_phy_debug_put_str(&data,
+					       airoha_phy_xepon_regs[i].name);
+	}
+
+	if (priv->soc->has_integrated_pma) {
+		for (i = 0; i < ARRAY_SIZE(airoha_phy_int_pma_regs); i++)
+			xpon_phy_debug_put_str(&data,
+					       airoha_phy_int_pma_regs[i].name);
+	}
+
+	if (airoha_xpon_phy_has_soc_debug(priv))
+		priv->soc->get_strings(priv, data);
+}
+
+static int airoha_xpon_phy_op_get_debug_stats(struct xpon_phy *xphy, u64 *data)
+{
+	struct airoha_xpon_phy *priv = xpon_phy_get_drvdata(xphy);
+	bool powered = READ_ONCE(priv->powered);
+	u32 bip_total, bip_unreported;
+	unsigned long flags;
+	size_t i;
+
+	if (priv->soc->has_gpon_bip && airoha_xpon_phy_gpon_active(priv)) {
+		u32 dummy;
+
+		airoha_xpon_phy_bip(priv, &dummy, false);
+	}
+	spin_lock_irqsave(&priv->counter_lock, flags);
+	bip_total = priv->bip_total;
+	bip_unreported = priv->bip_unreported;
+	spin_unlock_irqrestore(&priv->counter_lock, flags);
+
+	*data++ = priv->initialized;
+	*data++ = powered;
+	*data++ = priv->ready_reported;
+	*data++ = priv->tx_enabled;
+	*data++ = priv->submode;
+	*data++ = bip_total;
+	*data++ = bip_unreported;
+
+	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON ||
+	    priv->submode == AIROHA_XPON_PHY_SUBMODE_EPON) {
+		for (i = 0; i < ARRAY_SIZE(airoha_phy_gepon_regs); i++)
+			*data++ = powered ?
+				airoha_xpon_phy_read(priv,
+						     airoha_phy_gepon_regs[i].reg) : 0;
+		if (powered) {
+			u32 high;
+
+			spin_lock_irqsave(&priv->counter_lock, flags);
+			airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL,
+					      XPON_RX_FEC_LATCH);
+			*data++ = airoha_xpon_phy_read(priv,
+						       XPON_RX_FEC_CORRECTED_BYTES);
+			*data++ = airoha_xpon_phy_read(priv,
+						       XPON_RX_FEC_CORRECTED_CW);
+			*data++ = airoha_xpon_phy_read(priv,
+						       XPON_RX_FEC_UNCORRECTABLE_CW);
+			*data++ = airoha_xpon_phy_read(priv,
+						       XPON_RX_FEC_TOTAL_CW);
+			*data++ = airoha_xpon_phy_read(priv,
+						       XPON_RX_FEC_SECONDS);
+			airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL,
+					      XPON_RX_FRAME_LATCH);
+			high = airoha_xpon_phy_read(priv,
+						    XPON_RX_FRAME_COUNT_HIGH);
+			*data++ = ((u64)high << 32) |
+				airoha_xpon_phy_read(priv,
+						     XPON_RX_FRAME_COUNT_LOW);
+			*data++ = airoha_xpon_phy_read(priv,
+						       XPON_RX_LOF_COUNTER);
+			spin_unlock_irqrestore(&priv->counter_lock, flags);
+		} else {
+			for (i = 0; i < ARRAY_SIZE(airoha_phy_gepon_latched_names); i++)
+				*data++ = 0;
+		}
+	} else if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON) {
+		for (i = 0; i < ARRAY_SIZE(airoha_phy_xgs_regs); i++)
+			*data++ = powered ?
+				airoha_xpon_phy_read(priv,
+						     airoha_phy_xgs_regs[i].reg) : 0;
+	} else {
+		for (i = 0; i < ARRAY_SIZE(airoha_phy_xepon_regs); i++)
+			*data++ = powered ?
+				airoha_xpon_phy_read(priv,
+						     airoha_phy_xepon_regs[i].reg) : 0;
+	}
+
+	if (priv->soc->has_integrated_pma) {
+		for (i = 0; i < ARRAY_SIZE(airoha_phy_int_pma_regs); i++)
+			*data++ = powered ?
+				airoha_xpon_phy_read(priv,
+						     airoha_phy_int_pma_regs[i].reg) : 0;
+	}
+
+	if (airoha_xpon_phy_has_soc_debug(priv))
+		return priv->soc->get_debug_stats(priv, data);
+
+	return 0;
+}
+
 static const struct xpon_phy_ops airoha_xpon_phy_v2_ops = {
 	.init = airoha_xpon_phy_op_init,
 	.shutdown = airoha_xpon_phy_op_shutdown,
@@ -700,6 +1000,9 @@ static const struct xpon_phy_ops airoha_xpon_phy_v2_ops = {
 	.get_status = airoha_xpon_phy_op_get_status,
 	.get_stats = airoha_xpon_phy_op_get_stats,
 	.take_bip = airoha_xpon_phy_op_take_bip,
+	.get_sset_count = airoha_xpon_phy_op_get_sset_count,
+	.get_strings = airoha_xpon_phy_op_get_strings,
+	.get_debug_stats = airoha_xpon_phy_op_get_debug_stats,
 };
 
 static u32 airoha_xpon_phy_trans_invert(struct device *dev)

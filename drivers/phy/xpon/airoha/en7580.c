@@ -2245,6 +2245,91 @@ static int en7580_xpon_phy_probe(struct airoha_xpon_phy *priv,
 	return 0;
 }
 
+static const struct {
+	const char *name;
+	u16 reg;
+} en7580_debug_pma_regs[] = {
+	{ "en7580_rx_impedance", 0x312c },
+	{ "en7580_tx_fir", 0x3148 },
+	{ "en7580_tx_pll_power0", 0x3200 },
+	{ "en7580_tx_pll_power1", 0x3204 },
+	{ "en7580_rx_debug", 0x349c },
+	{ "en7580_eye_ready", 0x3538 },
+	{ "en7580_eye_done", 0x3548 },
+	{ "en7580_eye_width", 0x354c },
+	{ "en7580_txp_calibration", 0x3554 },
+	{ "en7580_txn_calibration", 0x3558 },
+	{ "en7580_pma_setting0", 0x3600 },
+	{ "en7580_pma_setting1", 0x3604 },
+	{ "en7580_pma_mode", 0x3754 },
+	{ "en7580_tx_pll_status", 0x3760 },
+	{ "en7580_clock_setting", 0x37a0 },
+	{ "en7580_pma_reset", 0x37b0 },
+	{ "en7580_tx_delay", 0x37b8 },
+	{ "en7580_rx_freq_status", 0x3820 },
+	{ "en7580_mem_clk", 0x38a0 },
+};
+
+static int en7580_xpon_phy_get_sset_count(struct airoha_xpon_phy *priv)
+{
+	return 15 + ARRAY_SIZE(en7580_debug_pma_regs);
+}
+
+static void en7580_xpon_phy_get_strings(struct airoha_xpon_phy *priv, u8 *data)
+{
+	size_t i;
+
+	xpon_phy_debug_put_str(&data, "en7580_configured");
+	xpon_phy_debug_put_str(&data, "en7580_calibrated");
+	xpon_phy_debug_put_str(&data, "en7580_rx_parked");
+	xpon_phy_debug_put_str(&data, "en7580_tx_requested");
+	xpon_phy_debug_put_str(&data, "en7580_trim_rx");
+	xpon_phy_debug_put_str(&data, "en7580_trim_txp");
+	xpon_phy_debug_put_str(&data, "en7580_trim_txn");
+	xpon_phy_debug_put_str(&data, "en7580_last_power_on_err");
+	xpon_phy_debug_put_str(&data, "en7580_last_rx_err");
+	xpon_phy_debug_put_str(&data, "en7580_last_tx_pll_valid");
+	xpon_phy_debug_put_str(&data, "en7580_last_tx_pll_sts");
+	xpon_phy_debug_put_str(&data, "en7580_last_eye_valid");
+	xpon_phy_debug_put_str(&data, "en7580_last_eye_peaking");
+	xpon_phy_debug_put_str(&data, "en7580_last_eye_done");
+	xpon_phy_debug_put_str(&data, "en7580_last_eye_ready");
+	for (i = 0; i < ARRAY_SIZE(en7580_debug_pma_regs); i++)
+		xpon_phy_debug_put_str(&data, en7580_debug_pma_regs[i].name);
+}
+
+static int en7580_xpon_phy_get_debug_stats(struct airoha_xpon_phy *priv,
+					   u64 *data)
+{
+	struct en7580_xpon_phy *soc = priv->soc_priv;
+	bool powered;
+	size_t i;
+
+	mutex_lock(&soc->xgspon_lock);
+	powered = READ_ONCE(priv->powered);
+	*data++ = soc->xgspon_configured;
+	*data++ = soc->xgspon_calibrated;
+	*data++ = soc->xgspon_rx_parked;
+	*data++ = soc->xgspon_tx_requested;
+	*data++ = soc->rx_impedance;
+	*data++ = soc->txp_impedance;
+	*data++ = soc->txn_impedance;
+	*data++ = (s64)soc->last_power_on_error;
+	*data++ = (s64)soc->last_rx_error;
+	*data++ = soc->last_tx_pll_valid;
+	*data++ = soc->last_tx_pll_status;
+	*data++ = soc->last_eye_valid;
+	*data++ = soc->last_eye_peaking;
+	*data++ = soc->last_eye_done;
+	*data++ = soc->last_eye_ready;
+	for (i = 0; i < ARRAY_SIZE(en7580_debug_pma_regs); i++)
+		*data++ = powered ?
+			airoha_xpon_phy_read(priv, en7580_debug_pma_regs[i].reg) : 0;
+	mutex_unlock(&soc->xgspon_lock);
+
+	return 0;
+}
+
 static const struct airoha_xpon_phy_soc_data airoha_en7580_xpon_phy_data = {
 	.name = "EN7580",
 	.has_xgspon_profiles = true,
@@ -2262,6 +2347,9 @@ static const struct airoha_xpon_phy_soc_data airoha_en7580_xpon_phy_data = {
 	.power_off = en7580_phy_power_off,
 	.get_link_state = en7580_phy_get_link_state,
 	.set_tx_enable = en7580_phy_set_tx_enable,
+	.get_sset_count = en7580_xpon_phy_get_sset_count,
+	.get_strings = en7580_xpon_phy_get_strings,
+	.get_debug_stats = en7580_xpon_phy_get_debug_stats,
 };
 
 static const struct of_device_id en7580_xpon_phy_of_match[] = {

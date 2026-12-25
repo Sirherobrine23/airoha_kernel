@@ -431,6 +431,87 @@ static const struct bob_mode en7570_modes[] = {
 	{ .protocol = BOB_PROTO_EPON, .rx_rate_mbps = 1250, .tx_rate_mbps = 1250, .flags = BOB_MODE_F_BURST_TX },
 };
 
+static const struct {
+	const char *name;
+	u16 reg;
+} en7570_debug_regs[] = {
+	{ "en7570_reg_t1delay", EN7570_T1DELAY },
+	{ "en7570_reg_t0c", EN7570_T0C },
+	{ "en7570_reg_apd_dac_code", EN7570_APD_DAC_CODE },
+	{ "en7570_reg_safe_protect", EN7570_SAFE_PROTECT },
+	{ "en7570_reg_los_dbg_rg", EN7570_LOS_DBG_RG },
+	{ "en7570_reg_p0_cs2", EN7570_P0_PWR_CTRL_CS2 },
+	{ "en7570_reg_p0_cs3", EN7570_P0_PWR_CTRL_CS3 },
+	{ "en7570_reg_p1_cs2", EN7570_P1_PWR_CTRL_CS2 },
+	{ "en7570_reg_p1_cs3", EN7570_P1_PWR_CTRL_CS3 },
+	{ "en7570_reg_dummy", EN7570_DUMMY },
+	{ "en7570_reg_apd_ovp_latch", EN7570_APD_OVP_LATCH },
+	{ "en7570_reg_rogue_det_ctrl", EN7570_ROGUE_ONU_DET_CTRL },
+};
+
+static int en7570_op_get_sset_count(struct airoha_lddla *lddla)
+{
+	return 17 + ARRAY_SIZE(en7570_debug_regs);
+}
+
+static void en7570_op_get_strings(struct airoha_lddla *lddla, u8 *data)
+{
+	size_t i;
+
+	bob_debug_put_str(&data, "en7570_variant");
+	bob_debug_put_str(&data, "en7570_etc_mode");
+	bob_debug_put_str(&data, "en7570_scl");
+	bob_debug_put_str(&data, "en7570_dol");
+	bob_debug_put_str(&data, "en7570_tick_cnt");
+	bob_debug_put_str(&data, "en7570_ic_temp_mc");
+	bob_debug_put_str(&data, "en7570_bosa_temp_mc");
+	bob_debug_put_str(&data, "en7570_apd_voltage_mv");
+	bob_debug_put_str(&data, "en7570_bias_code");
+	bob_debug_put_str(&data, "en7570_mod_code");
+	bob_debug_put_str(&data, "en7570_mpdl");
+	bob_debug_put_str(&data, "en7570_mpdh");
+	bob_debug_put_str(&data, "en7570_rssi_current");
+	bob_debug_put_str(&data, "en7570_mpd_current");
+	bob_debug_put_str(&data, "en7570_bias_valid");
+	bob_debug_put_str(&data, "en7570_bias_read_err");
+	bob_debug_put_str(&data, "en7570_opt_ctrl_err");
+	for (i = 0; i < ARRAY_SIZE(en7570_debug_regs); i++)
+		bob_debug_put_str(&data, en7570_debug_regs[i].name);
+}
+
+/* Caller holds lddla->lock. */
+static int en7570_op_get_stats(struct airoha_lddla *lddla, u64 *data)
+{
+	struct en7570_priv *priv = container_of(lddla, struct en7570_priv, lddla);
+	size_t i;
+
+	*data++ = (s64)priv->variant;
+	*data++ = (s64)priv->etc_mode;
+	*data++ = priv->scl;
+	*data++ = priv->dol;
+	*data++ = priv->cnt7570;
+	*data++ = (s64)priv->ic_temp_mc;
+	*data++ = (s64)priv->bosa_temp_mc;
+	*data++ = (s64)priv->apd_voltage_mv;
+	*data++ = priv->bias_code;
+	*data++ = priv->mod_code;
+	*data++ = priv->mpdl;
+	*data++ = priv->mpdh;
+	*data++ = (s64)priv->rssi_current;
+	*data++ = (s64)priv->mpd_current;
+	*data++ = priv->bias_valid;
+	*data++ = (s64)priv->bias_read_error;
+	*data++ = (s64)priv->optical_control_error;
+	for (i = 0; i < ARRAY_SIZE(en7570_debug_regs); i++) {
+		u32 val = 0;
+
+		if (lddla_rd32(lddla, en7570_debug_regs[i].reg, &val))
+			val = 0;
+		*data++ = val;
+	}
+	return 0;
+}
+
 static const struct airoha_lddla_ops en7570_ops = {
 	.name = "en7570",
 	.part_number = "EN7570-LDDLA",
@@ -451,6 +532,9 @@ static const struct airoha_lddla_ops en7570_ops = {
 	.tx_rearm = en7570_op_tx_rearm,
 	.tx_timing_calibrate = en7570_op_tx_timing_calibrate,
 	.set_mode = en7570_op_set_mode,
+	.get_sset_count = en7570_op_get_sset_count,
+	.get_strings = en7570_op_get_strings,
+	.get_stats = en7570_op_get_stats,
 };
 
 static int en7570_lut_show(struct seq_file *s, void *unused)

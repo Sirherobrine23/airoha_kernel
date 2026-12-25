@@ -540,6 +540,96 @@ static const struct bob_mode en7571_modes[] = {
 	{ .protocol = BOB_PROTO_EPON, .rx_rate_mbps = 1250, .tx_rate_mbps = 1250, .flags = BOB_MODE_F_BURST_TX },
 };
 
+static const struct {
+	const char *name;
+	u16 reg;
+} en7571_debug_regs[] = {
+	{ "en7571_reg_t1delay", EN7571_T1DELAY },
+	{ "en7571_reg_t0c", EN7571_T0C },
+	{ "en7571_reg_apd_dac_code", EN7571_APD_DAC_CODE },
+	{ "en7571_reg_safe_protect", EN7571_SAFE_PROTECT },
+	{ "en7571_reg_los_dbg_rg", EN7571_LOS_DBG_RG },
+	{ "en7571_reg_p0_cs2", EN7571_P0_PWR_CTRL_CS2 },
+	{ "en7571_reg_p0_cs3", EN7571_P0_PWR_CTRL_CS3 },
+	{ "en7571_reg_p1_cs2", EN7571_P1_PWR_CTRL_CS2 },
+	{ "en7571_reg_p1_cs3", EN7571_P1_PWR_CTRL_CS3 },
+	{ "en7571_reg_dummy", EN7571_DUMMY },
+	{ "en7571_reg_apd_ovp_latch", EN7571_APD_OVP_LATCH },
+	{ "en7571_reg_rogue_det_ctrl", EN7571_ROGUE_ONU_DET_CTRL },
+	{ "en7571_reg_pwr_limiter0", EN7571_PWR_LIMITER_0 },
+	{ "en7571_reg_pwr_limiter2", EN7571_PWR_LIMITER_2 },
+	{ "en7571_reg_pwr_ctrl0", EN7571_PWR_CTRL_0 },
+	{ "en7571_reg_pwr_ctrl9", EN7571_PWR_CTRL_9 },
+	{ "en7571_reg_pwr_ctrld", EN7571_PWR_CTRL_D },
+	{ "en7571_reg_ro_pwr_ctrl0", EN7571_RO_PWR_CTRL_0 },
+	{ "en7571_reg_ro_pwr_ctrl3", EN7571_RO_PWR_CTRL_3 },
+};
+
+static int en7571_op_get_sset_count(struct airoha_lddla *lddla)
+{
+	return 18 + ARRAY_SIZE(en7571_debug_regs);
+}
+
+static void en7571_op_get_strings(struct airoha_lddla *lddla, u8 *data)
+{
+	size_t i;
+
+	bob_debug_put_str(&data, "en7571_ver");
+	bob_debug_put_str(&data, "en7571_kt");
+	bob_debug_put_str(&data, "en7571_scl");
+	bob_debug_put_str(&data, "en7571_dol");
+	bob_debug_put_str(&data, "en7571_tick_cnt");
+	bob_debug_put_str(&data, "en7571_ic_temp_mc");
+	bob_debug_put_str(&data, "en7571_bosa_temp_mc");
+	bob_debug_put_str(&data, "en7571_apd_voltage_mv");
+	bob_debug_put_str(&data, "en7571_ibias_now");
+	bob_debug_put_str(&data, "en7571_imod_now");
+	bob_debug_put_str(&data, "en7571_iav_now");
+	bob_debug_put_str(&data, "en7571_pwradc");
+	bob_debug_put_str(&data, "en7571_pwradc_offset");
+	bob_debug_put_str(&data, "en7571_rssi_current");
+	bob_debug_put_str(&data, "en7571_ddmi_mod_raw");
+	bob_debug_put_str(&data, "en7571_tx_hi_pwr_streak");
+	bob_debug_put_str(&data, "en7571_tx_hi_bias_streak");
+	bob_debug_put_str(&data, "en7571_rogue_rearm_cnt");
+	for (i = 0; i < ARRAY_SIZE(en7571_debug_regs); i++)
+		bob_debug_put_str(&data, en7571_debug_regs[i].name);
+}
+
+/* Caller holds lddla->lock. */
+static int en7571_op_get_stats(struct airoha_lddla *lddla, u64 *data)
+{
+	struct en7571_priv *priv = container_of(lddla, struct en7571_priv, lddla);
+	size_t i;
+
+	*data++ = (s64)priv->ver;
+	*data++ = (s64)priv->kt;
+	*data++ = (s64)priv->scl;
+	*data++ = (s64)priv->dol;
+	*data++ = priv->cnt;
+	*data++ = (s64)priv->ic_temp_mc;
+	*data++ = (s64)priv->bosa_temp_mc;
+	*data++ = (s64)priv->apd_voltage_mv;
+	*data++ = priv->ibias_now;
+	*data++ = priv->imod_now;
+	*data++ = priv->iav_now;
+	*data++ = priv->pwradc;
+	*data++ = priv->pwradc_offset;
+	*data++ = (s64)priv->rssi_current;
+	*data++ = en7571_mod_ddmi(priv);
+	*data++ = priv->tx_high_power_streak;
+	*data++ = priv->tx_high_bias_streak;
+	*data++ = priv->rogue_rearm_count;
+	for (i = 0; i < ARRAY_SIZE(en7571_debug_regs); i++) {
+		u32 val = 0;
+
+		if (lddla_rd32(lddla, en7571_debug_regs[i].reg, &val))
+			val = 0;
+		*data++ = val;
+	}
+	return 0;
+}
+
 static const struct airoha_lddla_ops en7571_ops = {
 	.name = "en7571",
 	.part_number = "EN7571-LDDLA",
@@ -561,6 +651,9 @@ static const struct airoha_lddla_ops en7571_ops = {
 	.tx_rearm = en7571_op_tx_rearm,
 	.tx_timing_calibrate = en7571_op_tx_timing_calibrate,
 	.set_mode = en7571_op_set_mode,
+	.get_sset_count = en7571_op_get_sset_count,
+	.get_strings = en7571_op_get_strings,
+	.get_stats = en7571_op_get_stats,
 };
 
 /* ------------------------------------------------------------------ */

@@ -206,3 +206,73 @@ void en7572_diag_show(struct airoha_lddla *lddla, struct seq_file *s)
 	seq_printf(s, "tx power:    %d.%02d dBm\n", tx / 100, abs(tx % 100));
 	seq_printf(s, "rx power:    %d.%02d dBm\n", rx / 100, abs(rx % 100));
 }
+
+static const char *const en7572_debug_names[] = {
+	"en7572_variant",
+	"en7572_mcu_ready",
+	"en7572_tick_cnt",
+	"en7572_ri_assert",
+	"en7572_ap_assert",
+	"en7572_fw_ver",
+	"en7572_mcu_idle",
+	"en7572_los_sta",
+	"en7572_bosa_temp_c",
+	"en7572_vapd_raw",
+	"en7572_rssi_raw",
+	"en7572_ddmi_imod_raw",
+	"en7572_alarm_flags",
+	"en7572_warn_flags",
+	"en7572_rg_loop_en",
+	"en7572_csr_iav",
+	"en7572_csr_ibias_imod",
+	"en7572_rg_tx_dis",
+	"en7572_rg_ocp_status",
+	"en7572_rg_ben_status",
+};
+
+int en7572_get_sset_count(struct airoha_lddla *lddla)
+{
+	return ARRAY_SIZE(en7572_debug_names);
+}
+
+void en7572_get_strings(struct airoha_lddla *lddla, u8 *data)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(en7572_debug_names); i++)
+		bob_debug_put_str(&data, en7572_debug_names[i]);
+}
+
+/* Caller holds lddla->lock. */
+int en7572_get_stats(struct airoha_lddla *lddla, u64 *data)
+{
+	struct en7572_priv *priv = container_of(lddla, struct en7572_priv, lddla);
+
+	*data++ = (s64)priv->variant;
+	*data++ = priv->mcu_ready;
+	*data++ = priv->cnt;
+	*data++ = priv->ri_assert;
+	*data++ = priv->ap_assert;
+
+	if (priv->mcu_ready) {
+		*data++ = en7572_a2_byte(priv, EN7572_A2_FW_VER);
+		*data++ = en7572_a2_byte(priv, EN7572_A2_MCU_IDLE);
+		*data++ = en7572_a2_byte(priv, EN7572_A2_LOS_STA);
+		*data++ = (s64)(s8)en7572_a2_byte(priv, EN7572_A2_BOSA_TEMP);
+		*data++ = en7572_a2_word(priv, EN7572_A2_VAPD);
+		*data++ = en7572_a2_word(priv, EN7572_A2_RSSI_CURRENT);
+		*data++ = en7572_ddmi_word(priv, EN7572_A2_DDMI_IMOD);
+		*data++ = en7572_ddmi_word(priv, EN7572_A2_ALARM_FLAGS);
+		*data++ = en7572_ddmi_word(priv, EN7572_A2_WARN_FLAGS);
+		*data++ = en7572_bit_rd(priv, EN7572_RG_LOOP_EN, 0, 31);
+		*data++ = en7572_bit_rd(priv, EN7572_CSR_IAV, 0, 31);
+		*data++ = en7572_bit_rd(priv, EN7572_CSR_IBIAS_IMOD, 0, 31);
+		*data++ = en7572_bit_rd(priv, EN7572_RG_TX_DIS, 0, 31);
+		*data++ = en7572_bit_rd(priv, EN7572_RG_OCP_STATUS, 0, 31);
+		*data++ = en7572_bit_rd(priv, EN7572_RG_BEN_STATUS, 0, 31);
+	} else {
+		memset(data, 0, 15 * sizeof(*data));
+	}
+
+	return 0;
+}

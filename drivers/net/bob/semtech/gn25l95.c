@@ -1914,17 +1914,322 @@ static int gn25l95_bob_tx_enable(struct bob_device *bob, bool enable)
 	return ret;
 }
 
+static const char *const gn25l9x_common_debug_names[] = {
+	"gn_variant",
+	"gn_native_a0",
+	"gn_eeprom_present",
+	"gn_calibrated",
+	"gn_rx_los_inv",
+	"gn_alarm",
+	"a2_temp_raw",
+	"a2_vcc_raw",
+	"a2_tx_bias_raw",
+	"a2_tx_power_raw",
+	"a2_rx_power_raw",
+	"a2_status_ctrl",
+	"a2_alarm_flags",
+	"a2_warn_flags",
+	"a2_table_select",
+};
+
+static const char *const gn25l95_t2_debug_names[] = {
+	"t2_safe_mode_startup",
+	"t2_tx_ctrl0",
+	"t2_tx_ctrl1",
+	"t2_apc_ctrl",
+	"t2_tx_temp_ctrl",
+	"t2_auto_er_ctrl",
+	"t2_apcset_dac",
+	"t2_bias_dac",
+	"t2_mod_dac",
+	"t2_bias_max",
+	"t2_mod_max",
+	"t2_tx_sd_ctrl",
+	"t2_tx_fault_ctrl",
+	"t2_rogue_ctrl",
+	"t2_rx_los_ctrl",
+	"t2_rx_los_level",
+	"t2_apd_dac_ctrl",
+	"t2_apd_dac",
+	"t2_status_0",
+	"t2_adc_temp",
+	"t2_adc_in",
+	"t2_adc_tx_bias",
+	"t2_adc_tx_power",
+	"t2_adc_rx_power",
+	"t2_adc_tx_mod",
+	"t2_adc_vcc_tx",
+	"t2_adc_vcc_rx",
+};
+
+static const char *const gn25l98_t2_debug_names[] = {
+	"t2_safe_mode_startup",
+	"t2_tx_ctrl",
+	"t2_rx_los_ctrl",
+	"t2_rx_los_level",
+	"t2_apd_dac_ctrl",
+	"t2_apd_dac",
+	"t2_status_0",
+};
+
+static const char *const gn28l96_debug_names[] = {
+	"a2_laser_temp_raw",
+	"a2_apd_fault_status",
+	"t80_tx_dis_ctrl",
+	"t80_tx_ctrl_1",
+	"t80_tx_ctrl_2",
+	"t80_bias_dac",
+	"t80_mod_dac",
+	"t80_apc_ctrl",
+	"t80_tx_fault_mask0",
+	"t80_tx_fault_mask1",
+	"t80_eye_safety_ctrl",
+	"t80_bias_max",
+	"t80_mod_max",
+	"t80_apc_target",
+	"t80_apd_ctrl",
+	"t80_apd_dac",
+	"t80_rx_ctrl_0",
+	"t80_rx_ctrl_1",
+	"t80_rx_los_ctrl",
+	"t80_rx_los_level",
+	"t81_safe_mode_startup",
+	"t81_dig_status",
+	"t81_adc_ch0",
+	"t81_adc_ch1",
+	"t81_adc_ch2",
+	"t81_adc_ch3",
+	"t81_adc_ch4",
+	"t81_adc_ch5",
+	"t81_adc_ch6",
+	"t81_adc_ch7",
+	"t81_adc_ch8",
+	"t81_adc_ch9",
+	"t81_adc_ch10",
+};
+
+static int gn25l95_bob_get_sset_count(struct bob_device *bob)
+{
+	struct gn25l95_priv *priv = bob_get_drvdata(bob);
+	int n = ARRAY_SIZE(gn25l9x_common_debug_names);
+
+	switch (priv->data->variant) {
+	case GN25L9X_VARIANT_95:
+		n += ARRAY_SIZE(gn25l95_t2_debug_names);
+		break;
+	case GN25L9X_VARIANT_98:
+		n += ARRAY_SIZE(gn25l98_t2_debug_names);
+		break;
+	case GN28L9X_VARIANT_96:
+		n += ARRAY_SIZE(gn28l96_debug_names);
+		break;
+	case GN28L9X_VARIANT_98:
+	default:
+		break;
+	}
+	return n;
+}
+
+static void gn25l95_bob_get_strings(struct bob_device *bob, u8 *data)
+{
+	struct gn25l95_priv *priv = bob_get_drvdata(bob);
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(gn25l9x_common_debug_names); i++)
+		bob_debug_put_str(&data, gn25l9x_common_debug_names[i]);
+
+	switch (priv->data->variant) {
+	case GN25L9X_VARIANT_95:
+		for (i = 0; i < ARRAY_SIZE(gn25l95_t2_debug_names); i++)
+			bob_debug_put_str(&data, gn25l95_t2_debug_names[i]);
+		break;
+	case GN25L9X_VARIANT_98:
+		for (i = 0; i < ARRAY_SIZE(gn25l98_t2_debug_names); i++)
+			bob_debug_put_str(&data, gn25l98_t2_debug_names[i]);
+		break;
+	case GN28L9X_VARIANT_96:
+		for (i = 0; i < ARRAY_SIZE(gn28l96_debug_names); i++)
+			bob_debug_put_str(&data, gn28l96_debug_names[i]);
+		break;
+	case GN28L9X_VARIANT_98:
+	default:
+		break;
+	}
+}
+
+static int gn25l95_bob_get_stats(struct bob_device *bob, u64 *data)
+{
+	struct gn25l95_priv *priv = bob_get_drvdata(bob);
+	unsigned int old_table = 0;
+	u8 a2[0x17] = {};
+	int ret, restore;
+	size_t i;
+
+	mutex_lock(&priv->lock);
+	ret = regmap_bulk_read(priv->regmap, GN25L95_DDMI_TEMP, a2, sizeof(a2));
+	if (ret)
+		goto out_unlock;
+	ret = regmap_read(priv->regmap, GN25L95_TABLE_SELECT, &old_table);
+	if (ret)
+		goto out_unlock;
+
+	*data++ = priv->data->variant;
+	*data++ = priv->native_a0;
+	*data++ = priv->eeprom_present;
+	*data++ = priv->calibrated;
+	*data++ = priv->rx_los_inverted;
+	*data++ = priv->alarm;
+	*data++ = get_unaligned_be16(&a2[0x00]);
+	*data++ = get_unaligned_be16(&a2[0x02]);
+	*data++ = get_unaligned_be16(&a2[0x04]);
+	*data++ = get_unaligned_be16(&a2[0x06]);
+	*data++ = get_unaligned_be16(&a2[0x08]);
+	*data++ = a2[0x0e];
+	*data++ = get_unaligned_be16(&a2[0x10]);
+	*data++ = get_unaligned_be16(&a2[0x14]);
+	*data++ = old_table & 0xff;
+
+	switch (priv->data->variant) {
+	case GN25L9X_VARIANT_95: {
+		u8 t2[0x21] = {};
+		u8 adc[16] = {};
+
+		ret = regmap_write(priv->regmap, GN25L95_TABLE_SELECT,
+				   GN25L95_TABLE_2);
+		if (!ret)
+			ret = regmap_bulk_read(priv->regmap, 0xa0, t2,
+					       sizeof(t2));
+		if (!ret)
+			ret = regmap_bulk_read(priv->regmap, 0xe8, adc,
+					       sizeof(adc));
+		restore = regmap_write(priv->regmap, GN25L95_TABLE_SELECT,
+				       old_table);
+		if (!ret)
+			ret = restore;
+		if (ret)
+			goto out_unlock;
+
+		*data++ = t2[0x00];
+		*data++ = t2[0x01];
+		*data++ = t2[0x02];
+		*data++ = t2[0x03];
+		*data++ = t2[0x04];
+		*data++ = t2[0x05];
+		*data++ = t2[0x06];
+		*data++ = get_unaligned_be16(&t2[0x08]);
+		*data++ = get_unaligned_be16(&t2[0x0a]);
+		*data++ = t2[0x0c];
+		*data++ = t2[0x0d];
+		*data++ = t2[0x10];
+		*data++ = t2[0x11];
+		*data++ = t2[0x12];
+		*data++ = t2[0x1b];
+		*data++ = t2[0x1c];
+		*data++ = t2[0x1d];
+		*data++ = t2[0x1e];
+		*data++ = t2[0x20];
+		for (i = 0; i < 8; i++)
+			*data++ = get_unaligned_be16(&adc[i * 2]);
+		break;
+	}
+	case GN25L9X_VARIANT_98: {
+		u8 regs[] = {
+			GN25L98_TABLE2_SAFE_MODE_STARTUP,
+			GN25L98_TABLE2_TX_CTRL,
+			GN25L95_TABLE2_RX_LOS_CTRL,
+			GN25L95_TABLE2_RX_LOS_LEVEL,
+			GN25L95_TABLE2_APD_DAC_CTRL,
+			GN25L95_TABLE2_APD_DAC,
+			GN25L95_TABLE2_STATUS_0,
+		};
+		unsigned int vals[ARRAY_SIZE(regs)] = {};
+
+		ret = regmap_write(priv->regmap, GN25L95_TABLE_SELECT,
+				   GN25L95_TABLE_2);
+		for (i = 0; !ret && i < ARRAY_SIZE(regs); i++)
+			ret = regmap_read(priv->regmap, regs[i], &vals[i]);
+		restore = regmap_write(priv->regmap, GN25L95_TABLE_SELECT,
+				       old_table);
+		if (!ret)
+			ret = restore;
+		if (ret)
+			goto out_unlock;
+
+		for (i = 0; i < ARRAY_SIZE(regs); i++)
+			*data++ = vals[i] & 0xff;
+		break;
+	}
+	case GN28L9X_VARIANT_96: {
+		u8 t80[0x70] = {};
+		u8 t81_sts[2] = {};
+		u8 t81_adc[22] = {};
+
+		ret = gn28l96_read_table(priv, GN28L96_TABLE_CONTROL, 0x80,
+					 t80, sizeof(t80));
+		if (ret)
+			goto out_unlock;
+		ret = gn28l96_read_table(priv, GN28L96_TABLE_DIAGNOSTICS, 0x88,
+					 t81_sts, sizeof(t81_sts));
+		if (ret)
+			goto out_unlock;
+		ret = gn28l96_read_table(priv, GN28L96_TABLE_DIAGNOSTICS, 0xe0,
+					 t81_adc, sizeof(t81_adc));
+		if (ret)
+			goto out_unlock;
+
+		*data++ = get_unaligned_be16(&a2[0x0a]);
+		*data++ = a2[0x16];
+		*data++ = t80[0x00];
+		*data++ = t80[0x01];
+		*data++ = t80[0x02];
+		*data++ = get_unaligned_be16(&t80[0x0e]);
+		*data++ = get_unaligned_be16(&t80[0x12]);
+		*data++ = t80[0x14];
+		*data++ = t80[0x18];
+		*data++ = t80[0x19];
+		*data++ = t80[0x1a];
+		*data++ = get_unaligned_be16(&t80[0x26]);
+		*data++ = get_unaligned_be16(&t80[0x32]);
+		*data++ = get_unaligned_be16(&t80[0x34]);
+		*data++ = t80[0x50];
+		*data++ = get_unaligned_be16(&t80[0x59]);
+		*data++ = t80[0x63];
+		*data++ = t80[0x64];
+		*data++ = t80[0x6d];
+		*data++ = t80[0x6f];
+		*data++ = t81_sts[0];
+		*data++ = t81_sts[1];
+		for (i = 0; i < 11; i++)
+			*data++ = get_unaligned_be16(&t81_adc[i * 2]);
+		break;
+	}
+	case GN28L9X_VARIANT_98:
+	default:
+		break;
+	}
+
+out_unlock:
+	mutex_unlock(&priv->lock);
+	return ret;
+}
+
 static const struct bob_ops gn25l95_bob_ops = {
 	.get_telemetry = gn25l95_bob_get_telemetry,
 	.get_state = gn25l95_bob_get_state,
 	.tx_enable = gn25l95_bob_tx_enable,
 	.tx_rearm = gn25l95_bob_tx_rearm,
+	.get_sset_count = gn25l95_bob_get_sset_count,
+	.get_strings = gn25l95_bob_get_strings,
+	.get_stats = gn25l95_bob_get_stats,
 };
 
 /* GN28L98 vendor calibration/control registers still need documentation. */
 static const struct bob_ops gn28l98_bob_ops = {
 	.get_telemetry = gn25l95_bob_get_telemetry,
 	.get_state = gn25l95_bob_get_state,
+	.get_sset_count = gn25l95_bob_get_sset_count,
+	.get_strings = gn25l95_bob_get_strings,
+	.get_stats = gn25l95_bob_get_stats,
 };
 
 static int gn25l95_diag_show(struct seq_file *s, void *unused)

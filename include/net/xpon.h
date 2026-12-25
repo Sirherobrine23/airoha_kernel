@@ -345,6 +345,11 @@ struct xpon_mac_ops {
 	int (*get_gem_stats)(struct xpon_device *xpon, u16 gem_port_id,
 			     struct xpon_port_stats *stats);
 
+	/* Ethtool-style debug counters & hardware register dumps */
+	int (*get_sset_count)(struct xpon_device *xpon);
+	void (*get_strings)(struct xpon_device *xpon, u8 *data);
+	int (*get_stats)(struct xpon_device *xpon, u64 *data);
+
 	/* Optional callbacks for the shared ITU-T PLOAM FSM in net/xpon/ploam */
 	const struct xpon_ploam_hw_ops *ploam_ops;
 };
