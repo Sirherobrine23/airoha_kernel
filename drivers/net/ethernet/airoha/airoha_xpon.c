@@ -431,8 +431,6 @@ static int gpon_hw_prepare(struct airoha_xpon *p, struct xpon_identity *id)
 	gpon_wr(p, GPON_DBG_GRP_0, ~0U);
 	gpon_wr(p, GPON_DBG_GRP_1, ~0U);
 
-	if (airoha_is(p->eth, 7528, 7523, 7552))
-		gpon_wr(p, GPON_DBG_DLY, DBG_DLY_RESET_DEFAULT);
 	gpon_rmw(p, GPON_DBG_DLY, DBG_DLY_FINE_INT_MASK,
 		 FIELD_PREP(DBG_DLY_FINE_INT_MASK, DBG_DLY_FINE_INT(p->eth)));
 	gpon_rmw(p, GPON_DBG_IDLE_GEM_THLD, GENMASK(15, 0),
@@ -441,9 +439,28 @@ static int gpon_hw_prepare(struct airoha_xpon *p, struct xpon_identity *id)
 	if (!airoha_is(p->eth, 751221, 751627, 7528, 7580))
 		gpon_rmw(p, GPON_GBL_CFG, GBL_CFG_SR_BLK_SIZE_MASK,
 			 GPON_DBRU_BLOCK_SIZE_48B);
-	if (airoha_is(p->eth, 7580, 7523, 7552))
-		gpon_rmw(p, GPON_DBG_BWM_FILTER_CTRL,
-			 BWM_FILTER_LEN_VALID_CHECK_EN, 0);
+
+	/*
+	 * Match vendor gpon_dev_init() / modify_sleep_count(0xFFFFFFFF):
+	 * reload the sleep counter to its maximum so the sleep block never
+	 * expires and filters BWmap grants unexpectedly.
+	 */
+	gpon_wr(p, GPON_SLEEP_CNT, GPON_SLEEP_CNT_DEFAULT);
+	gpon_rmw(p, GPON_SLEEP_GLB_CFG, SLEEP_GLB_CFG_RELOAD_CNT,
+		 SLEEP_GLB_CFG_RELOAD_CNT);
+	gpon_wr(p, GPON_DBG_PLOAMD_FILTER_IN_O5, 0);
+
+	if (airoha_is(p->eth, 7528, 7580, 7523, 7552, 7581, 7583))
+		gpon_rmw(p, GPON_DBG_SW_RDI_CTRL, DBG_SW_RDI_NUM_MASK,
+			 FIELD_PREP(DBG_SW_RDI_NUM_MASK,
+				    GPON_RDI_SEND_NUM_DEFAULT));
+	if (airoha_is(p->eth, 7523, 7552, 7581, 7583))
+		gpon_rmw(p, GPON_DBG_RDI_ERR_CTRL,
+			 DBG_RDI_ERR_EN_MASK | DBG_RDI_ERR_THLD_MASK,
+			 FIELD_PREP(DBG_RDI_ERR_EN_MASK,
+				    GPON_RDI_ERR_EN_DEFAULT) |
+			 FIELD_PREP(DBG_RDI_ERR_THLD_MASK,
+				    GPON_RDI_ERR_THLD_DEFAULT));
 
 	mbi = gpon_rr(p, GPON_MBI_MPI_STOP);
 	if (airoha_is(p->eth, 7528))
@@ -500,7 +517,7 @@ static void gpon_hw_stop(struct airoha_xpon *p)
 	gpon_wr(p, GPON_ONU_ID, GPON_PLOAM_ONU_UNASSIGNED);
 	gpon_wr(p, GPON_ACTIVATION_ST, GPON_O1_INITIAL);
 	gpon_wr(p, GPON_RSP_TIME, GPON_RSP_TIME_RESET);
-	if (airoha_is(p->eth, 7581, 7583))
+	if (airoha_is(p->eth, 7523, 7552, 7581, 7583))
 		stop |= DEL_RX_STOP;
 	gpon_rmw(p, GPON_MBI_MPI_STOP, stop, stop);
 	gpon_set_mpi_stop(p, true);
@@ -760,8 +777,8 @@ static int gpon_ploam_set_overhead(struct xpon_device *xpon,
 		rx_delay = FIELD_GET(DBG_PROBE_RX_DELAY_MASK, probe);
 		rsp_time = gpon_rr(p, GPON_RSP_TIME) & 0xffff;
 		fixed = rx_delay / 2;
-		if (rsp_time > GPON_RSP_TIME_ACT(p->eth))
-			fixed += 4 * (rsp_time - GPON_RSP_TIME_ACT(p->eth));
+		if (rsp_time > GPON_RSP_TIME_BASE)
+			fixed += 4 * (rsp_time - GPON_RSP_TIME_BASE);
 		fixed &= FIELD_MAX(DBG_DLY_FIX_PHY_RX_DLY_MASK);
 		gpon_rmw(p, GPON_DBG_DLY,
 			 DBG_DLY_PHY_RX_DLY_SEL | DBG_DLY_FIX_PHY_RX_DLY_MASK,
@@ -883,12 +900,17 @@ static void gpon_ploam_state_changed(struct xpon_device *xpon,
 		while (drain-- > 0 &&
 		       (gpon_rr(p, GPON_PLOAMd_FIFO_STS) & PLOAMd_FIFO_USED_MASK))
 			(void)gpon_rr(p, GPON_PLOAMd_RDATA);
+		gpon_wr(p, GPON_DBG_PLOAMD_FILTER_IN_O5, 0);
 		gpon_wr(p, GPON_RSP_TIME, GPON_RSP_TIME_ACT(p->eth));
 		gpon_wr(p, GPON_INT_STATUS, U32_MAX);
 		gpon_wr(p, GPON_INT_ENABLE, irq_mask);
 	} else if (state == GPON_O5_OPERATION) {
-		if (airoha_is(p->eth, 7581, 7583))
+		gpon_rmw(p, GPON_DBG_PLOAMD_FILTER_IN_O5, PLOAMD_FILTER_O5_MASK,
+			 PLOAMD_FILTER_O5_MASK);
+		if (airoha_is(p->eth, 7523, 7552, 7581, 7583))
 			gpon_rmw(p, GPON_MBI_MPI_STOP, DEL_RX_STOP, 0);
+		gpon_wr(p, GPON_DBG_GRP_0, U32_MAX);
+		gpon_wr(p, GPON_DBG_GRP_1, U32_MAX);
 	}
 
 	if (p->gpon_o5 && READ_ONCE(p->ber_interval_ms))
