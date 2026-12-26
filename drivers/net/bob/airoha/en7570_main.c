@@ -182,7 +182,7 @@ int en7570_init(struct en7570_priv *priv)
 
 	en7570_rssi_gain_init(priv);
 	en7570_los_level(priv);
-	en7570_tgen(priv, priv->lddla.pon_mode);
+	en7570_tgen_recall(priv, priv->lddla.pon_mode);
 	en7570_tx_load_init_current(priv);
 	en7570_tx_load_mpd_targets(priv);
 	en7570_tx_sd_level(priv);
@@ -275,12 +275,13 @@ void en7570_tick(struct en7570_priv *priv)
 		if (priv->etc_mode == EN7570_ETC_STANDARD)
 			en7570_etc_std(priv);
 		else if (priv->etc_mode == EN7570_ETC_BIAS_TRACK &&
-			 (priv->pattern_enabled || priv->bias_track_sw))
+			 (priv->pattern_enabled ||
+			  READ_ONCE(priv->bias_track_sw)))
 			en7570_bias_track(priv);
 	}
 
 	/* Eye-failure protection when bias falls below the BOSA threshold. */
-	if (dual_cl && priv->tec_en && priv->tec_switch)
+	if (dual_cl && priv->tec_en && READ_ONCE(priv->tec_switch))
 		en7570_tec(priv);
 
 	/* Fiber hot-plug protection (dual-closed-loop, pattern active). */
@@ -381,6 +382,15 @@ static int en7570_op_tx_rearm(struct airoha_lddla *lddla)
 	return ret;
 }
 
+static void en7570_op_set_link_state(struct airoha_lddla *lddla, bool up)
+{
+	struct en7570_priv *priv =
+		container_of(lddla, struct en7570_priv, lddla);
+
+	WRITE_ONCE(priv->tec_switch, up ? 1 : 0);
+	WRITE_ONCE(priv->bias_track_sw, up);
+}
+
 static int en7570_op_set_mode(struct airoha_lddla *lddla, int pon_mode)
 {
 	struct en7570_priv *priv =
@@ -396,7 +406,7 @@ static int en7570_op_set_mode(struct airoha_lddla *lddla, int pon_mode)
 		return 0;
 
 	lddla->pon_mode = pon_mode;
-	en7570_tgen(priv, pon_mode);
+	en7570_tgen_recall(priv, pon_mode);
 	dev_info(lddla->dev, "EN7570 switched mode to %s\n",
 		 pon_mode == EN7570_PON_GPON ? "GPON" : "EPON");
 	return 0;
@@ -407,8 +417,9 @@ static void en7570_op_diag(struct airoha_lddla *lddla, struct seq_file *s)
 	struct en7570_priv *priv = container_of(lddla, struct en7570_priv, lddla);
 
 	seq_printf(s, "variant:     0x%02x\n", priv->variant);
-	seq_printf(s, "loop:        %s\n",
-		   priv->scl ? "single-closed" : priv->dol ? "dual-open" : "dual-closed");
+	seq_printf(s, "loop:        %s (tec_sw=%d bias_track_sw=%u)\n",
+		   priv->scl ? "single-closed" : priv->dol ? "dual-open" : "dual-closed",
+		   READ_ONCE(priv->tec_switch), READ_ONCE(priv->bias_track_sw));
 	seq_printf(s, "etc_mode:    %d\n", priv->etc_mode);
 	seq_printf(s, "bias_valid:  %u last_error: %d control_error: %d tec_attempts: %d\n",
 		   priv->bias_valid, priv->bias_read_error,
@@ -450,6 +461,7 @@ static const struct airoha_lddla_ops en7570_ops = {
 	.diag_show = en7570_op_diag,
 	.tx_rearm = en7570_op_tx_rearm,
 	.tx_timing_calibrate = en7570_op_tx_timing_calibrate,
+	.set_link_state = en7570_op_set_link_state,
 	.set_mode = en7570_op_set_mode,
 };
 

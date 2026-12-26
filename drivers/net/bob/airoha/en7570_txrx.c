@@ -257,7 +257,7 @@ void en7570_mpd_dark(struct en7570_priv *priv)
  */
 s32 en7570_mpd_current(struct en7570_priv *priv)
 {
-	int n = (priv->variant == 0 && priv->tec_switch) ? 10 : 1;
+	int n = (priv->variant == 0 && READ_ONCE(priv->tec_switch)) ? 10 : 1;
 	u32 code, maxc = 0;
 	int i;
 
@@ -315,18 +315,61 @@ int en7570_erc_restart_p0(struct en7570_priv *priv)
 	return ret ? ret : restore;
 }
 
+static u8 en7570_default_t0t1_delay(struct en7570_priv *priv, int mode)
+{
+	u32 t0t1 = lddla_flash_read(&priv->lddla, EN7570_FL_T0T1_DELAY);
+
+	if (t0t1 != EN7570_FLASH_ERASED)
+		return t0t1 & 0xff;
+
+	return mode == EN7570_PON_GPON ? EN7570_T1_T0_DELAY_GPON :
+					 EN7570_T1_T0_DELAY_EPON;
+}
+
+/*
+ * Recall calibrated T0C/T1C burst timing from flash and arm TGEN during
+ * probe or mode switch, before the digital xPON PHY provides a PRBS23 clock.
+ */
+void en7570_tgen_recall(struct en7570_priv *priv, int mode)
+{
+	u32 t0ct1c = lddla_flash_read(&priv->lddla, EN7570_FL_T0CT1C);
+	u8 delay = en7570_default_t0t1_delay(priv, mode);
+	u8 t0c = 0, t1c = 0;
+
+	if (t0ct1c != EN7570_FLASH_ERASED) {
+		t0c = t0ct1c & 0xff;
+		t1c = (t0ct1c >> 16) & 0xff;
+	}
+
+	lddla_wr8(&priv->lddla, EN7570_T1DELAY, delay);
+	mdelay(10);
+	lddla_wr8(&priv->lddla, EN7570_T1DELAY + 1, t1c);
+	lddla_wr8(&priv->lddla, EN7570_T1DELAY + 2, t0c);
+	mdelay(10);
+
+	lddla_update8(&priv->lddla, EN7570_T1DELAY + 3,
+		      EN7570_TGEN_RESET_MASK, EN7570_TGEN_RESET_T1T0);
+	mdelay(10);
+	lddla_update8(&priv->lddla, EN7570_T1DELAY + 3,
+		      EN7570_TGEN_RESET_MASK, 0);
+	mdelay(10);
+
+	lddla_update8(&priv->lddla, EN7570_T1DELAY + 3,
+		      EN7570_ERC_ENABLE_MASK, EN7570_ERC_ENABLE);
+}
+
 /**
  * en7570_tgen() - calibrate the upstream burst timing.
  * @priv:   device
  * @mode: PON mode (EN7570_PON_*)
  *
- * Sweeps the T0/T1 timer reset points 32 times with the line clock locked to
- * the reference clock, then loads the calibrated (or default) delay value.
+ * Sweeps the T0/T1 timer reset points 32 times with the digital PHY driving
+ * PRBS23, then loads the calibrated (or default) delay value.
  */
 int en7570_tgen(struct en7570_priv *priv, int mode)
 {
-	u32 t0t1 = lddla_flash_read(&priv->lddla, EN7570_FL_T0T1_DELAY);
 	u32 t0ct1c = lddla_flash_read(&priv->lddla, EN7570_FL_T0CT1C);
+	u8 swept_t0c, swept_t1c;
 	u8 count[2];
 	u8 t0c = 0, t1c = 0;
 	u8 delay;
@@ -376,19 +419,30 @@ int en7570_tgen(struct en7570_priv *priv, int mode)
 		t1c = max(t1c, count[1]);
 	}
 	mdelay(10);
+	swept_t0c = t0c;
+	swept_t1c = t1c;
 
-	if (t0t1 != EN7570_FLASH_ERASED)
-		delay = t0t1 & 0xff;
-	else
-		delay = mode == EN7570_PON_GPON ? EN7570_T1_T0_DELAY_GPON :
-						 EN7570_T1_T0_DELAY_EPON;
+	delay = en7570_default_t0t1_delay(priv, mode);
 	lddla_wr8(&priv->lddla, EN7570_T1DELAY, delay);
 	mdelay(10);
 
-	/* Production calibration overrides the runtime sweep, as in the SDK. */
+	/*
+	 * Prefer a complete production calibration, matching the SDK. Ignore
+	 * a non-erased word with either timer left at zero so we keep the
+	 * values measured by this runtime sweep instead.
+	 */
 	if (t0ct1c != EN7570_FLASH_ERASED) {
-		t0c = t0ct1c & 0xff;
-		t1c = (t0ct1c >> 16) & 0xff;
+		u8 fixed_t0c = t0ct1c & 0xff;
+		u8 fixed_t1c = (t0ct1c >> 16) & 0xff;
+
+		if (fixed_t0c && fixed_t1c) {
+			t0c = fixed_t0c;
+			t1c = fixed_t1c;
+		} else {
+			dev_warn(priv->lddla.dev,
+				 "ignoring incomplete fixed TGEN timing: t0c=%#04x t1c=%#04x\n",
+				 fixed_t0c, fixed_t1c);
+		}
 	}
 
 	lddla_wr8(&priv->lddla, EN7570_T1DELAY + 1, t1c);
@@ -407,6 +461,10 @@ int en7570_tgen(struct en7570_priv *priv, int mode)
 
 	en7570_cdr(priv, true);			/* back to lock-to-data */
 	en7570_pattern_stop(priv);
+
+	dev_info(priv->lddla.dev,
+		 "EN7570 TGEN calibrated: swept t0c=%#04x t1c=%#04x final t0c=%#04x t1c=%#04x delay=%#04x\n",
+		 swept_t0c, swept_t1c, t0c, t1c, delay);
 	return 0;
 }
 

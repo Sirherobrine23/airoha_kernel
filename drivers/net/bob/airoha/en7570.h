@@ -141,6 +141,7 @@ int en7570_tx_sd_cal(struct en7570_priv *priv);
 void en7570_mpd_dark(struct en7570_priv *priv);
 s32 en7570_mpd_current(struct en7570_priv *priv);
 int en7570_info(struct en7570_priv *priv, u8 channel, u32 *value);
+void en7570_tgen_recall(struct en7570_priv *priv, int mode);
 int en7570_tgen(struct en7570_priv *priv, int mode);
 void en7570_erc_filter(struct en7570_priv *priv);
 void en7570_erc_restart(struct en7570_priv *priv);
