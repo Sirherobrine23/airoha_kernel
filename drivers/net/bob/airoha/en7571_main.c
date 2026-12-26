@@ -163,7 +163,7 @@ int en7571_init(struct en7571_priv *priv)
 	case AIROHA_LDDLA_BOB_MAGIC(AIROHA_LDDLA_BOB_PROFILE_GPON,
 				    EN7571_BOB_VARIANT):
 		priv->lddla.pon_mode = EN7571_PON_GPON;
-		en7571_set_t0t1_delay(priv, EN7571_T1_T0_DELAY_GPON);
+		en7571_set_t0t1_delay(priv, en7571_default_t0t1_delay(priv));
 		en7571_tgen_recall(priv);
 		en7571_apd_init(priv);
 		en7571_apd_control(priv);
@@ -171,7 +171,7 @@ int en7571_init(struct en7571_priv *priv)
 	case AIROHA_LDDLA_BOB_MAGIC(AIROHA_LDDLA_BOB_PROFILE_EPON,
 				    EN7571_BOB_VARIANT):
 		priv->lddla.pon_mode = EN7571_PON_EPON;
-		en7571_set_t0t1_delay(priv, EN7571_T1_T0_DELAY_EPON);
+		en7571_set_t0t1_delay(priv, en7571_default_t0t1_delay(priv));
 		en7571_tgen_recall(priv);
 		/* EPON does not run APD control. */
 		break;
@@ -179,7 +179,7 @@ int en7571_init(struct en7571_priv *priv)
 				    EN7571_BOB_VARIANT):
 		/* Adapter mode: run as GPON but with the EPON burst delay. */
 		priv->lddla.pon_mode = EN7571_PON_GPON;
-		en7571_set_t0t1_delay(priv, EN7571_T1_T0_DELAY_EPON);
+		en7571_set_t0t1_delay(priv, en7571_default_t0t1_delay(priv));
 		en7571_tgen_recall(priv);
 		en7571_apd_init(priv);
 		en7571_apd_control(priv);
@@ -473,8 +473,7 @@ static int en7571_op_set_mode(struct airoha_lddla *lddla, int pon_mode)
 		return 0;
 
 	lddla->pon_mode = pon_mode;
-	en7571_set_t0t1_delay(priv, pon_mode == EN7571_PON_GPON ?
-			      EN7571_T1_T0_DELAY_GPON : EN7571_T1_T0_DELAY_EPON);
+	en7571_set_t0t1_delay(priv, en7571_default_t0t1_delay(priv));
 	en7571_tgen_recall(priv);
 	dev_info(lddla->dev, "EN7571 switched mode to %s\n",
 		 pon_mode == EN7571_PON_GPON ? "GPON" : "EPON");
@@ -507,7 +506,7 @@ static void en7571_op_diag(struct airoha_lddla *lddla, struct seq_file *s)
 	seq_printf(s, "silicon rev: %d\n", priv->ver);
 	seq_printf(s, "loop:        %s\n",
 		   priv->scl ? "single-closed" : priv->dol ? "open" : "dual-closed");
-	seq_printf(s, "kt:          %d\n", priv->kt);
+	seq_printf(s, "kt:          %d (erc=%d)\n", priv->kt, priv->erc);
 	seq_printf(s, "ddmi mod:    0x%04x\n", en7571_mod_ddmi(priv));
 	seq_printf(s, "ic_temp:     %d.%03d degC\n",
 		   priv->ic_temp_mc / 1000, abs(priv->ic_temp_mc % 1000));
