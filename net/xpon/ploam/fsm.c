@@ -841,8 +841,9 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 			dev_warn(xpon->parent,
 				 "xpon%u: GPON Disable_SN denied (mode=0x%02x match=%u)\n",
 				 xpon->id, mode, sn_match);
-			ploam_gpon_deactivate_locked(xpon,
-						     GPON_O7_EMERGENCY_STOP);
+			if (p->state != GPON_O7_EMERGENCY_STOP)
+				ploam_gpon_deactivate_locked(xpon,
+							     GPON_O7_EMERGENCY_STOP);
 		} else if (p->state == GPON_O7_EMERGENCY_STOP &&
 			   (mode == GPON_PLOAM_DISABLE_PARTICIPATE_ALL ||
 			    (mode == GPON_PLOAM_DISABLE_PARTICIPATE && sn_match))) {
