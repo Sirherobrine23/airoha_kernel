@@ -1289,7 +1289,12 @@ static int __br_fdb_add(struct ndmsg *ndm, struct net_bridge *br,
 
 		local_bh_disable();
 		rcu_read_lock();
-		br_fdb_update(br, p, addr, vid, BIT(BR_FDB_ADDED_BY_USER));
+		/* Treat NTF_USE as a learned refresh (used by bridger for
+		 * fast-path entries). Setting BR_FDB_ADDED_BY_USER hides the
+		 * entry from switchdev, leaving stale host entries on foreign
+		 * ports after a roam to a switch port.
+		 */
+		br_fdb_update(br, p, addr, vid, 0);
 		rcu_read_unlock();
 		local_bh_enable();
 	} else if (ndm->ndm_flags & NTF_EXT_LEARNED) {
