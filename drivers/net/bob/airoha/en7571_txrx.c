@@ -69,6 +69,12 @@ int en7571_quiesce(struct en7571_priv *priv, const char *reason)
 {
 	int ret;
 
+	if (!priv->dol && priv->link_up_state) {
+		en7571_open_loop_mode(priv, false);
+		priv->link_up_state = false;
+	}
+	priv->link_up_settle = 0;
+
 	ret = en7571_dcl_stop(priv);
 	if (ret) {
 		/*

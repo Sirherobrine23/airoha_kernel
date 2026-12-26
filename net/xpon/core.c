@@ -522,8 +522,11 @@ static void xpon_hw_stop_locked(struct xpon_device *xpon)
 	/* Always silence optical TX in both BoB and PHY */
 	if (xpon->phy)
 		xpon_phy_set_tx_enable(xpon->phy, false);
-	if (bob)
+	if (bob) {
+		xpon->bob_traffic_up = false;
+		bob_set_link_state(bob, false);
 		bob_tx_enable(bob, false);
+	}
 
 	if (xpon->ops->stop)
 		xpon->ops->stop(xpon);
@@ -956,6 +959,32 @@ static void xpon_notify_work(struct work_struct *work)
 
 	if (!changed)
 		return;
+
+	if (changed & (XPON_EVENT_CARRIER | XPON_EVENT_REGISTRATION |
+		       XPON_EVENT_READINESS | XPON_EVENT_OPTICAL)) {
+		struct bob_device *bob = NULL;
+		bool traffic_up;
+
+		mutex_lock(&xpon->mode_lock);
+		if (xpon->hw_started)
+			bob = xpon_active_bob(xpon);
+		/*
+		 * Mirror vendor gwan_get_traffic_status(): report traffic-up
+		 * once carrier is operational (and across brief O6 popups) so
+		 * burst-mode BoBs such as EN7571 rev 2 can hold their
+		 * converged bias/mod DACs in open-loop during live bursts.
+		 */
+		traffic_up = bob &&
+			     (st.carrier ||
+			      (xpon->bob_traffic_up &&
+			       st.readiness == XPON_HW_ACTIVE && !st.los &&
+			       st.registration == XPON_REGISTRATION_POPUP));
+		if (bob && traffic_up != xpon->bob_traffic_up) {
+			xpon->bob_traffic_up = traffic_up;
+			bob_set_link_state(bob, traffic_up);
+		}
+		mutex_unlock(&xpon->mode_lock);
+	}
 
 	xpon_leds_update(xpon, &st);
 	xpon_sysfs_notify_state(xpon, changed);

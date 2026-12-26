@@ -207,6 +207,7 @@ struct xpon_device {
 	struct work_struct reconcile_work;
 	bool hw_started;
 	bool mode_selected;
+	bool bob_traffic_up;
 
 	/* 1:1 Config */
 	struct mutex cfg_lock;

@@ -384,7 +384,12 @@
 
 /* SW temperature-compensation loop. */
 #define EN7571_SWKT_IMOD_EPISODE	0x02e	/* Imod dead-band */
-#define EN7571_SWKT_PERIOD		10	/* KT loop period (s) */
+#define EN7571_SWKT_PERIOD		10	/* legacy KT loop period (s) */
+#define EN7571_OPKT_PERIOD		30	/* E3-patched OPKT / LUT period (s) */
+#define EN7571_DAC_MAX			0xf7f	/* open-loop DAC upper clamp */
+#define EN7571_IBIAS_HYS_PAV_DELTA	0x0f	/* Pav hysteresis across Ibias MSB */
+#define EN7571_IMOD_HYS_LSB_LOW		0x10	/* Imod hysteresis going up across MSB */
+#define EN7571_IMOD_HYS_LSB_HIGH	0xf0	/* Imod hysteresis going down across MSB */
 
 /* Alarm thresholds (SFF-8472 word units). */
 #define EN7571_TX_PWR_LOW_THLD		0x2710	/* 0.0 dBm   (0.1 uW units) */
