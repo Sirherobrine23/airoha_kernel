@@ -298,7 +298,7 @@
 #define EN7571_FL_DDMI_RX_P2		0x054
 #define EN7571_FL_DDMI_RX_P3		0x058
 #define EN7571_FL_DDMI_RX_ALG_SEL	0x05c	/* 0xfffffff1 = conic Rx fit (unused) */
-#define EN7571_FL_MBI_DELAY		0x060	/* LDD/MBI parameter (cross-Imod udelay) */
+#define EN7571_FL_ERC_SWITCH		0x060	/* != erased: ERC mode (disables KT) */
 #define EN7571_FL_KT			0x064	/* [15:0]=factor_HT, [31:16]=factor_LT */
 #define EN7571_FL_KT_SWITCH		0x068	/* 2=inverse, 3=enhanced */
 #define EN7571_FL_CRS			0x06c	/* 0=disable cross-Imod MBI path */

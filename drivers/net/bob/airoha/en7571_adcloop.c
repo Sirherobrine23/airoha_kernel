@@ -303,6 +303,10 @@ void en7571_config(struct en7571_priv *priv)
 		en7571_lut_recover(priv);
 		en7571_temp_update(priv);
 		en7571_lut_tracking(priv);
+	} else if (lddla_flash_read(&priv->lddla, EN7571_FL_ERC_SWITCH) !=
+		   EN7571_FLASH_ERASED) {
+		priv->erc = 1;
+		priv->kt = EN7571_KT_OFF;
 	} else {
 		priv->kt = EN7571_KT_NORMAL;
 
@@ -316,11 +320,6 @@ void en7571_config(struct en7571_priv *priv)
 	/* Disable the cross-Imod MBI fast path if flash clears it. */
 	if (lddla_flash_read(&priv->lddla, EN7571_FL_CRS) == 0)
 		priv->cross = 0;
-
-	/* MBI settle delay used by the cross-Imod path. */
-	w = lddla_flash_read(&priv->lddla, EN7571_FL_MBI_DELAY);
-	if (w != EN7571_FLASH_ERASED)
-		priv->mbi_delay = w;
 }
 
 /* --- HW KT select (PWR_CTRL_2 byte 0) --- */
@@ -334,18 +333,23 @@ void en7571_hwkt(struct en7571_priv *priv, bool enable)
 /* --- KT coefficient tune (PWR_CTRL_2) --- */
 
 /*
- * Write the 10-bit KT factor into PWR_CTRL_2.  The byte indexing is unusual
- * (byte 2 takes the high bits computed from byte 1, byte 1 takes the low byte):
- * it is reproduced as the silicon expects.
+ * Write the 10-bit KT factor into PWR_CTRL_2 and assert IMOD_ADJ_SEL_KT.
+ * Passing 0xffff clears IMOD_ADJ_SEL_KT to disable hardware KT adjustment.
  */
 void en7571_tune_kt(struct en7571_priv *priv, u16 input)
 {
-	u8 b[4] = { 0 };
+	u8 b[3] = { 0 };
 
-	lddla_rd(&priv->lddla, EN7571_PWR_CTRL_2, b, 4);
-	b[2] = (b[1] & 0xfc) | (input >> 8);
-	b[1] = input & 0xff;
-	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_2, b, 4);
+	lddla_rd(&priv->lddla, EN7571_PWR_CTRL_2, b, sizeof(b));
+	if (input == 0xffff) {
+		b[0] &= EN7571_IMOD_ADJ_SEL_MASK;
+	} else {
+		b[2] = (b[2] & 0xfc) | ((input >> 8) & 0x03);
+		b[1] = input & 0xff;
+		b[0] = (b[0] & EN7571_IMOD_ADJ_SEL_MASK) |
+		       EN7571_IMOD_ADJ_SEL_KT;
+	}
+	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_2, b, sizeof(b));
 }
 
 /* --- Imod / MPDH writers --- */
@@ -382,8 +386,6 @@ void en7571_cross_imod(struct en7571_priv *priv, u32 v)
 	u8 b[2] = { v & 0xff, (v >> 8) & 0x0f };
 
 	lddla_wr(&priv->lddla, EN7571_P1_PWR_CTRL_CS2, b, 2);
-	if (priv->cross && priv->mbi_delay)
-		udelay(priv->mbi_delay);
 }
 
 /* Move the MPDH set-point (PWR_CTRL_D bytes 2-3), freezing Imod variation. */

@@ -127,17 +127,16 @@ void en7571_burst_ctrl(struct en7571_priv *priv)
 }
 
 /*
- * Link-register setup.  The generic vendor EN7571 driver only controls the
- * MPDH step here on revision 2.  Leave TGEN and burst control untouched.
+ * Link-register setup matching the vendor en7571_link_reg() sequence:
+ * on silicon rev 2, link-up freezes MPDH step sizes, clears the T0 nibble of
+ * T1DELAY for burst operation and asserts DUMMY burst-control-off.
  */
 int en7571_link_reg(struct en7571_priv *priv, bool enable)
 {
 	if (priv->ver == 2) {
-		/*
-		 * Do not modify T1DELAY here.  GPON TGEN already programmed
-		 * the production delay and the vendor rev-2 path preserves it.
-		 */
 		en7571_mpdh_stepsize(priv, !enable);
+		en7571_t1delay_setting(priv, !enable);
+		en7571_burst_ctrl(priv);
 	} else {
 		en7571_hwkt(priv, enable);
 		en7571_t1delay_setting(priv, !enable);
@@ -366,13 +365,14 @@ void en7571_load_tx_cal_data(struct en7571_priv *priv)
 u32 en7571_info(struct en7571_priv *priv, u8 select)
 {
 	/*
-	 * The live "NOW" readbacks momentarily freeze the closed loop by
-	 * zeroing the Iav/Imod variation in PWR_CTRL_8 bytes 0-1, take the
-	 * sample, then restore the variation limits.
+	 * Match the vendor en7571_info(): only freeze PWR_CTRL_8 bytes 0-1
+	 * when transmitting a continuous calibration pattern. Freezing the
+	 * variation limits during live PON bursts perturbs the closed loop.
 	 */
 	static const u8 freeze[2] = { 0, 0 };
 	static const u8 thaw[2] = { EN7571_DELTA_IAV_MAX, EN7571_DELTA_IMOD_MAX };
 	u8 b[4] = { 0 };
+	u8 b2[4] = { 0 };
 
 	switch (select) {
 	case EN7571_SELECT_PAV_CAL:
@@ -384,23 +384,35 @@ u32 en7571_info(struct en7571_priv *priv, u8 select)
 		priv->p1_cal = (b[2] | (b[3] << 8)) & 0x3ff;
 		return priv->p1_cal;
 	case EN7571_SELECT_IAV_NOW:
-		lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, freeze, 2);
+		if (priv->pattern_enabled)
+			lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, freeze, 2);
 		lddla_rd(&priv->lddla, EN7571_RO_PWR_CTRL_3, b, 4);
-		lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, thaw, 2);
+		if (priv->pattern_enabled)
+			lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, thaw, 2);
 		priv->iav_now = (b[0] | (b[1] << 8)) & 0xfff;
 		return priv->iav_now;
 	case EN7571_SELECT_IBIAS_NOW:
-		lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, freeze, 2);
+		if (priv->pattern_enabled)
+			lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, freeze, 2);
 		lddla_rd(&priv->lddla, EN7571_P0_PWR_CTRL_CS3, b, 4);
-		lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, thaw, 2);
+		if (priv->pattern_enabled)
+			lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, thaw, 2);
 		priv->ibias_now = (b[2] | (b[3] << 8)) & 0xfff;
 		return priv->ibias_now;
 	case EN7571_SELECT_IMOD_NOW:
-		lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, freeze, 2);
+		if (priv->pattern_enabled)
+			lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, freeze, 2);
 		lddla_rd(&priv->lddla, EN7571_P1_PWR_CTRL_CS3, b, 4);
-		lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, thaw, 2);
+		if (priv->pattern_enabled)
+			lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, thaw, 2);
 		priv->imod_now = (b[2] | (b[3] << 8)) & 0xfff;
 		return priv->imod_now;
+	case EN7571_SELECT_PAV_NOW:
+		lddla_rd(&priv->lddla, EN7571_RO_PWR_CTRL_0, b, 4);
+		lddla_rd(&priv->lddla, EN7571_RO_PWR_CTRL_0, b2, 4);
+		if (b[1] != b2[1])
+			lddla_rd(&priv->lddla, EN7571_RO_PWR_CTRL_0, b2, 4);
+		return (b2[0] | (b2[1] << 8)) & 0xfff;
 	case EN7571_SELECT_P1_NOW:
 		lddla_rd(&priv->lddla, EN7571_RO_PWR_CTRL_0, b, 4);
 		return (b[2] | (b[3] << 8)) & 0x3ff;
@@ -411,6 +423,24 @@ u32 en7571_info(struct en7571_priv *priv, u8 select)
 
 /* --- Burst timing generation --- */
 
+/*
+ * Resolve the T0/T1 burst delay byte: prefer a board-specific fixed value in
+ * flash 0x00c[7:0] (when != 0xff), else select the profile/mode default.
+ */
+u8 en7571_default_t0t1_delay(struct en7571_priv *priv)
+{
+	u32 t0ct1c = lddla_flash_read(&priv->lddla, EN7571_FL_T0CT1C);
+
+	if ((t0ct1c & 0xff) != 0xff)
+		return t0ct1c & 0xff;
+
+	if (priv->lddla.pon_mode == EN7571_PON_GPON &&
+	    priv->lddla.bob_profile != AIROHA_LDDLA_BOB_PROFILE_XPON)
+		return EN7571_T1_T0_DELAY_GPON;
+
+	return EN7571_T1_T0_DELAY_EPON;
+}
+
 /* Program the per-mode T0/T1 burst delay (T1DELAY byte 0). */
 void en7571_set_t0t1_delay(struct en7571_priv *priv, u8 delay)
 {
@@ -418,15 +448,13 @@ void en7571_set_t0t1_delay(struct en7571_priv *priv, u8 delay)
 }
 
 /*
- * Link-state T1 delay: enable loads the per-mode burst delay; disable clears
- * the T0 delay nibble back to normal (keeping the T1 nibble).
+ * Link-state T1 delay: enable loads the per-mode (or fixed flash) burst delay;
+ * disable clears the T0 delay nibble back to normal (keeping the T1 nibble).
  */
 void en7571_t1delay_setting(struct en7571_priv *priv, bool enable)
 {
 	if (enable)
-		en7571_set_t0t1_delay(priv,
-				      priv->lddla.pon_mode == EN7571_PON_GPON ?
-				      EN7571_T1_T0_DELAY_GPON : EN7571_T1_T0_DELAY_EPON);
+		en7571_set_t0t1_delay(priv, en7571_default_t0t1_delay(priv));
 	else
 		lddla_update8(&priv->lddla, EN7571_T1DELAY, EN7571_T1_DELAY_MASK,
 			       EN7571_T1_DELAY_NORMAL);
@@ -480,12 +508,11 @@ int en7571_tgen_calibrate(struct en7571_priv *priv)
 	u8 delay;
 	int i, ret;
 
-	if (priv->lddla.pon_mode == EN7571_PON_GPON)
-		delay = EN7571_T1_T0_DELAY_GPON;
-	else if (priv->lddla.pon_mode == EN7571_PON_EPON)
-		delay = EN7571_T1_T0_DELAY_EPON;
-	else
+	if (priv->lddla.pon_mode != EN7571_PON_GPON &&
+	    priv->lddla.pon_mode != EN7571_PON_EPON)
 		return -ENODATA;
+
+	delay = en7571_default_t0t1_delay(priv);
 
 	/*
 	 * The digital PHY has already selected PRBS23 and TX lock-to-reference

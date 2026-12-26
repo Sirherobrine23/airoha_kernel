@@ -52,10 +52,10 @@ struct en7571_priv {
 	int fast_ddmi;		/* sample all DDMI every tick (not round-robin) */
 	int ver;		/* silicon revision (2 = rev 2) */
 	int kt;			/* EN7571_KT_* temperature-compensation mode */
+	int erc;		/* ERC mode enabled (flash 0x060 != erased) */
 	int scl;		/* single-closed-loop mode (flash LOOP_SEL=1) */
 	int dol;		/* open-loop / LUT mode (flash LOOP_SEL=2) */
 	int cross;		/* use the rev-2 MBI cross-Imod fast path */
-	u32 mbi_delay;		/* cross-Imod MBI settle delay (us), flash 0x060 */
 	int pattern_enabled;	/* calibration pattern is being transmitted */
 
 	/* --- Calibration / measurement (fixed-point) --- */
@@ -145,6 +145,7 @@ void en7571_cdr(struct en7571_priv *priv, bool enable);
 void en7571_load_tx_cal_data(struct en7571_priv *priv);
 void en7571_tgen_recall(struct en7571_priv *priv);
 int en7571_tgen_calibrate(struct en7571_priv *priv);
+u8 en7571_default_t0t1_delay(struct en7571_priv *priv);
 void en7571_set_t0t1_delay(struct en7571_priv *priv, u8 delay);
 void en7571_apd_init(struct en7571_priv *priv);
 void en7571_apd_control(struct en7571_priv *priv);
