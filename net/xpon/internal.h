@@ -133,6 +133,7 @@ struct xpon_ploam_state {
 	struct gpon_ploam_msg dedup_prev;
 	bool dedup_prev_valid;
 	u8 dedup_same_cnt;
+	u8 rei_seq;
 	u8 xgs_reg_seq;
 	bool xgs_keys_ready;
 	struct delayed_work to1_work;
