@@ -175,8 +175,7 @@ static int airoha_xpon_fe_mode(struct airoha_eth *eth, enum xpon_tech mode,
 
 	switch (mode) {
 	case XPON_TECH_GPON:
-		*fe_mode = mac_10g ? AIROHA_XPON_FE_ITU_10G :
-				     AIROHA_XPON_FE_ITU_1G;
+		*fe_mode = AIROHA_XPON_FE_ITU_1G;
 		break;
 	case XPON_TECH_EPON:
 		*fe_mode = mac_10g ? AIROHA_XPON_FE_IEEE_10G :
@@ -378,7 +377,7 @@ static int airoha_xpon_set_mode(struct net_device *netdev,
 	 * for the EN7523 1G GPON MAC only.  Other values of the SDK's
 	 * FE_MISC_CONFIG enum are not literal GDM2 register bitfields.
 	 */
-	if (airoha_is(eth, 7523, 7552))
+	if (airoha_is(eth, 7523, 7552, 7581, 7583))
 		airoha_fe_rmw(eth, REG_GDM_MISC_CFG, GDM2_RLS_MODE_MASK,
 			      gpon_1g ? GDM2_RLS_MODE_MASK : 0);
 
@@ -401,7 +400,7 @@ static int airoha_xpon_set_mode(struct net_device *netdev,
 	 * Do not reuse those thresholds for the xpon_10g QDMA backend: the
 	 * vendor 10G stack uses channel-close status and T-CONT setup instead.
 	 */
-	if (gpon_1g && airoha_is(eth, 7523)) {
+	if (gpon_1g && airoha_is(eth, 7523, 7581, 7583)) {
 		airoha_eth_update_gpon_pse_buf(dev, 1);
 		airoha_qdma_set(qdma, REG_PSE_BUF_USAGE_CFG,
 				PSE_BUF_ESTIMATE_EN_MASK);
