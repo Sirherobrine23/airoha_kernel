@@ -719,25 +719,27 @@ static int gpon_ploam_set_overhead(struct xpon_device *xpon,
 				   bool delay_mode, u16 delay_time)
 {
 	struct airoha_xpon *p = xpon_device_priv(xpon);
-	u8 eff_guard = guard_bits;
+	struct xpon_phy *phy = xpon_device_phy(xpon);
+	u8 phy_guard = guard_bits ?: GPON_PHY_GUARD_BIT_NUM;
+	u8 eff_guard = airoha_is(p->eth, 751221) ?
+		       GPON_PHY_GUARD_BIT_NUM_EN751221 :
+		       GPON_PHY_GUARD_BIT_NUM;
 	u32 pre_dly;
 
-	if (airoha_is(p->eth, 751221)) {
-		struct xpon_phy *phy = xpon_device_phy(xpon);
-
-		eff_guard = GPON_PHY_GUARD_BIT_NUM_EN751221;
-		if (phy) {
-			struct xpon_phy_gpon_overhead ovh = {
-				.guard_bits = eff_guard,
-				.t1_pbits = t1_pbits,
-				.t2_pbits = t2_pbits,
-				.t3_pattern = t3_pbits,
-				.delimiter = { delim[0], delim[1], delim[2] },
-			};
-			xpon_phy_set_gpon_overhead(phy, &ovh);
-		}
-	} else if (!eff_guard) {
-		eff_guard = GPON_PHY_GUARD_BIT_NUM;
+	/*
+	 * Airoha GPON MAC+PHY always programs the fixed PHY TX-enable guard
+	 * length (20 bits, 24 on EN751221) rather than the OLT's guard_bits
+	 * field, paired with the SoC activation response time in GPON_RSP_TIME.
+	 */
+	if (phy && eff_guard != phy_guard) {
+		struct xpon_phy_gpon_overhead ovh = {
+			.guard_bits = eff_guard,
+			.t1_pbits = t1_pbits,
+			.t2_pbits = t2_pbits,
+			.t3_pattern = t3_pbits,
+			.delimiter = { delim[0], delim[1], delim[2] },
+		};
+		xpon_phy_set_gpon_overhead(phy, &ovh);
 	}
 
 	dev_dbg(p->dev,
@@ -746,7 +748,7 @@ static int gpon_ploam_set_overhead(struct xpon_device *xpon,
 		delim[0], delim[1], delim[2], delay_mode, delay_time);
 
 	gpon_wr(p, GPON_PLOu_GUARD_BIT, eff_guard);
-	gpon_wr(p, GPON_PLOu_PRMBL_TYPE1_2, ((u32)t1_pbits << 16) | t2_pbits);
+	gpon_wr(p, GPON_PLOu_PRMBL_TYPE1_2, ((u32)t2_pbits << 8) | t1_pbits);
 	pre_dly = (delay_mode ? PRE_DLY_EN : 0) | (delay_time & PRE_DLY_MASK);
 	gpon_wr(p, GPON_PRE_ASSIGNED_DLY, pre_dly);
 
@@ -773,10 +775,31 @@ static void gpon_ploam_set_t3_preamble(struct xpon_device *xpon,
 				       u8 o3_t3, u8 o5_t3)
 {
 	struct airoha_xpon *p = xpon_device_priv(xpon);
+	struct xpon_phy *phy = xpon_device_phy(xpon);
+	u32 guard = gpon_rr(p, GPON_PLOu_GUARD_BIT) & 0xff;
+	u32 prmb12 = gpon_rr(p, GPON_PLOu_PRMBL_TYPE1_2);
+	u32 delm = gpon_rr(p, GPON_PLOu_DELM_BIT) & 0xff;
+	u32 overhead, max_t3;
+	u8 eff_o3, eff_o5;
 
-	dev_dbg(p->dev, "GPON T3 preamble: O3=%u O5=%u\n", o3_t3, o5_t3);
+	overhead = (guard + (prmb12 & 0xff) + ((prmb12 >> 8) & 0xff) + delm) >> 3;
+	max_t3 = overhead < GPON_PLOU_MAX_OVERHEAD_BYTES ?
+		 GPON_PLOU_MAX_OVERHEAD_BYTES - overhead : 0;
+	eff_o3 = min_t(u32, o3_t3, max_t3);
+	eff_o5 = min_t(u32, o5_t3, max_t3);
+
+	if (phy && (eff_o3 != o3_t3 || eff_o5 != o5_t3)) {
+		struct xpon_phy_gpon_ext_preamble ext = {
+			.o3_o4_preamble = eff_o3,
+			.o5_preamble = eff_o5,
+		};
+		xpon_phy_set_gpon_ext_preamble(phy, &ext);
+	}
+
+	dev_dbg(p->dev, "GPON T3 preamble: O3=%u(eff=%u) O5=%u(eff=%u)\n",
+		o3_t3, eff_o3, o5_t3, eff_o5);
 	gpon_wr(p, GPON_PLOu_PRMBL_TYPE3,
-		BIT(24) | ((u32)o5_t3 << 8) | o3_t3);
+		PLOU_PRMBL_TYPE3_EBL_EN | ((u32)eff_o5 << 8) | eff_o3);
 }
 
 static void gpon_ploam_set_key_switch(struct xpon_device *xpon, u32 superframe)

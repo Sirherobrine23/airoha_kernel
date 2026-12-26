@@ -137,6 +137,8 @@
 #define OMCI_PORT_VLD				BIT(16)
 #define OMCI_GPID_MASK				0xfff
 #define AES_KEY_SWITCH_CNT_MASK			0x3fffffff
+#define PLOU_PRMBL_TYPE3_EBL_EN			BIT(24)
+#define GPON_PLOU_MAX_OVERHEAD_BYTES		128
 #define PRE_DLY_EN				BIT(31)
 #define PRE_DLY_MASK				0xffff
 

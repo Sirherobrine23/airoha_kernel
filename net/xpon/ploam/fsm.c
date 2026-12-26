@@ -703,8 +703,6 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 		    p->state != GPON_O3_SERIAL_NUMBER)
 			break;
 
-		if (hops && hops->gpon_set_t3_preamble)
-			hops->gpon_set_t3_preamble(xpon, o3_t3, o5_t3);
 		if (xpon->phy) {
 			struct xpon_phy_gpon_ext_preamble ext = {
 				.o3_o4_preamble = o3_t3,
@@ -712,6 +710,8 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 			};
 			xpon_phy_set_gpon_ext_preamble(xpon->phy, &ext);
 		}
+		if (hops && hops->gpon_set_t3_preamble)
+			hops->gpon_set_t3_preamble(xpon, o3_t3, o5_t3);
 		break;
 	}
 
