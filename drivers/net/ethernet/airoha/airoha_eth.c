@@ -6849,7 +6849,7 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
 		}
 
 		if (airoha_is(qdma->eth, 7552) ||
-		    (xpon && airoha_is(qdma->eth, 7581, 7583)))
+		    (xpon && airoha_is(qdma->eth, 7523, 7581, 7583)))
 			msg1 |= GENMASK(10, 0);
 
 		if (xpon_oam)
