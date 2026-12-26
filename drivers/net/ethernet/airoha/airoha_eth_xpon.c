@@ -262,6 +262,89 @@ static void airoha_xpon_qdma_reset_channel_close(struct airoha_gdm_dev *dev)
 	spin_unlock_irqrestore(&dev->xpon_txq_lock, flags);
 }
 
+static void airoha_en7523_xpon_init_qdma(struct airoha_eth *eth,
+					 struct airoha_qdma *qdma)
+{
+	u32 total_max, total_min, chnl_max, chnl_min, queue_max, queue_min;
+	u32 n;
+	int i;
+
+	/*
+	 * airoha_fe_init() maps all QDMA1 flow-control channels to GDM2 OQ 0
+	 * for Ethernet WAN (which only uses nbq 0).  In xPON mode, T-CONT/LLID
+	 * n transmits via QDMA1 channel n -> GDM2 OQ n, so restore the silicon
+	 * 1:1 mapping (OQs 0..7 on PSE port 2) so per-T-CONT backpressure works.
+	 */
+	for (i = 0; i < 4; i++) {
+		u32 even = 0x40 + (i << 1);
+		u32 odd = even + 1;
+
+		airoha_fe_wr(eth, EN7523_QDMA_FC_MAPPING(i) + 0x2000,
+			     (odd << 16) | even);
+	}
+
+	if (!qdma->regs || qdma->num_fwd_descs <= 0)
+		return;
+
+	/*
+	 * Mirror vendor EN7523 qdma_wan (qdma_dev_init +
+	 * qdma_set_txq_cngst_auto_config): enable dynamic TXQ congestion drops
+	 * on QDMA1 so sustained bursts on a grant-limited T-CONT shed excess
+	 * frames at QDMA ingress instead of starving the shared PSE/HWFWD pool.
+	 */
+	for (i = 0; i < eth->soc->tx_ring; i++)
+		airoha_qdma_clear(qdma, REG_TX_RING_BLOCKING(i),
+				  TX_RING_IRQ_BLOCKING_MAX_TH_TXRING_EN_MASK |
+				  TX_RING_IRQ_BLOCKING_MIN_TH_TXRING_EN_MASK);
+
+	n = qdma->num_fwd_descs;
+	total_max = min_t(u32, (n * 9) / 10, U16_MAX);
+	chnl_max = min_t(u32, n >> 1, U16_MAX);
+	queue_max = chnl_max;
+	if (n <= 256) {
+		total_min = min_t(u32, 48, total_max);
+		chnl_min = min_t(u32, 2, chnl_max);
+		queue_min = min_t(u32, 2, queue_max);
+	} else {
+		total_min = min_t(u32, n >> 1, total_max);
+		chnl_min = min_t(u32, 256, chnl_max);
+		queue_min = min_t(u32, 32, queue_max);
+	}
+
+	airoha_qdma_wr(qdma, REG_TXQ_DYN_TOTAL_THR,
+		       FIELD_PREP(TXQ_THR_MAX_MASK, total_max) |
+		       FIELD_PREP(TXQ_THR_MIN_MASK, total_min));
+	airoha_qdma_wr(qdma, REG_TXQ_DYN_CHAN_THR,
+		       FIELD_PREP(TXQ_THR_MAX_MASK, chnl_max) |
+		       FIELD_PREP(TXQ_THR_MIN_MASK, chnl_min));
+	airoha_qdma_wr(qdma, REG_TXQ_DYN_QUEUE_THR,
+		       FIELD_PREP(TXQ_THR_MAX_MASK, queue_max) |
+		       FIELD_PREP(TXQ_THR_MIN_MASK, queue_min));
+	airoha_qdma_clear(qdma, REG_TXQ_MIN_DSCP_THR, TXQ_MIN_DSCP_THR_MASK);
+
+	airoha_qdma_wr(qdma, REG_TXQ_DEI_TOTAL_THR,
+		       FIELD_PREP(TXQ_THR_MAX_MASK, total_max >> 1) |
+		       FIELD_PREP(TXQ_THR_MIN_MASK, total_min >> 1));
+	airoha_qdma_wr(qdma, REG_TXQ_DEI_CHAN_THR,
+		       FIELD_PREP(TXQ_THR_MAX_MASK, chnl_max >> 1) |
+		       FIELD_PREP(TXQ_THR_MIN_MASK, chnl_min >> 1));
+	airoha_qdma_wr(qdma, REG_TXQ_DEI_QUEUE_THR,
+		       FIELD_PREP(TXQ_THR_MAX_MASK, queue_max >> 1) |
+		       FIELD_PREP(TXQ_THR_MIN_MASK, queue_min >> 1));
+
+	airoha_qdma_rmw(qdma, REG_TXQ_CNGST_CFG,
+			TXQ_CNGST_DROP_EN | TXQ_CNGST_DYN_EN |
+			TXQ_CNGST_UPD_WRR | TXQ_CNGST_UPD_TXRX |
+			TXQ_CNGST_UPD_TICK | TXQ_CNGST_TICK_MASK,
+			TXQ_CNGST_DROP_EN | TXQ_CNGST_DYN_EN |
+			TXQ_CNGST_UPD_WRR | TXQ_CNGST_UPD_TXRX |
+			TXQ_CNGST_UPD_TICK |
+			FIELD_PREP(TXQ_CNGST_TICK_MASK, 250));
+
+	/* Setting bit 7 disables non-blocking mode for queue 7. */
+	airoha_qdma_set(qdma, REG_TXQ_CNGST_QUEUE_NONBLOCKING, BIT(7));
+}
+
 static int airoha_xpon_set_mode(struct net_device *netdev,
 				enum xpon_tech mode)
 {
@@ -286,6 +369,9 @@ static int airoha_xpon_set_mode(struct net_device *netdev,
 	itu = fe_mode == AIROHA_XPON_FE_ITU_1G ||
 	      fe_mode == AIROHA_XPON_FE_ITU_10G;
 	gpon_1g = fe_mode == AIROHA_XPON_FE_ITU_1G;
+
+	if (airoha_is(eth, 7523))
+		airoha_en7523_xpon_init_qdma(eth, qdma);
 
 	/*
 	 * FE_API_SET_GDMA_MISC_CONFIG() in the SDK modifies GDM2_RLS_MODE
