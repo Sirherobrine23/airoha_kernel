@@ -407,7 +407,7 @@ int xpon_omci_mib_set(struct xpon_device *xpon, u16 class_id, u16 entity_id,
 int xpon_omci_mib_del(struct xpon_device *xpon, u16 class_id, u16 entity_id);
 void xpon_omci_mib_reset(struct xpon_device *xpon);
 int xpon_omci_send_dying_gasp(struct xpon_device *xpon);
-ssize_t xpon_omci_mib_dump_text(struct xpon_device *xpon, char *buf, size_t len);
+char *xpon_omci_mib_dump_text(struct xpon_device *xpon, bool rules, size_t *len);
 int xpon_omci_ctl_cmd(struct xpon_device *xpon, const char *cmd);
 #else
 static inline int xpon_omci_init(struct xpon_device *xpon) { return 0; }
@@ -429,7 +429,7 @@ static inline int xpon_omci_mib_set(struct xpon_device *xpon, u16 c, u16 e,
 static inline int xpon_omci_mib_del(struct xpon_device *xpon, u16 c, u16 e) { return -EOPNOTSUPP; }
 static inline void xpon_omci_mib_reset(struct xpon_device *xpon) {}
 static inline int xpon_omci_send_dying_gasp(struct xpon_device *xpon) { return -EOPNOTSUPP; }
-static inline ssize_t xpon_omci_mib_dump_text(struct xpon_device *xpon, char *b, size_t l) { return 0; }
+static inline char *xpon_omci_mib_dump_text(struct xpon_device *xpon, bool r, size_t *l) { *l = 0; return NULL; }
 static inline int xpon_omci_ctl_cmd(struct xpon_device *xpon, const char *c) { return -EOPNOTSUPP; }
 #endif
 

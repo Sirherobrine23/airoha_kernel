@@ -2420,6 +2420,7 @@ int xpon_omci_mib_set(struct xpon_device *xpon, u16 class_id, u16 entity_id,
 			mutex_unlock(&ctx->lock);
 			return -ENOMEM;
 		}
+		obj->origin = OMCI_ME_ORIGIN_LOCAL;
 	}
 	omci_mib_apply_attrs(ctx, obj, attr_mask, data, len, false);
 	ctx->mib_sync = (ctx->mib_sync + 1) & 0xff;
@@ -2483,28 +2484,52 @@ void xpon_omci_mib_reset(struct xpon_device *xpon)
 	xpon_queue_event(xpon, XPON_EVENT_OMCI);
 }
 
-ssize_t xpon_omci_mib_dump_text(struct xpon_device *xpon, char *buf, size_t len)
+/*
+ * Render the full MIB index (one line per instance) or, when rules is true,
+ * the raw Extended VLAN rule rows (ME 171). Returns a kvmalloc'd buffer that
+ * the caller frees with kvfree(), since provisioned lines outgrow PAGE_SIZE.
+ */
+char *xpon_omci_mib_dump_text(struct xpon_device *xpon, bool rules,
+			      size_t *len)
 {
 	struct xpon_omci_ctx *ctx = xpon->omci;
 	struct omci_me_obj *obj;
 	unsigned long idx;
-	ssize_t pos = 0;
+	size_t size = 0, pos = 0;
+	char *buf;
+	u8 i;
 
+	*len = 0;
 	if (!ctx)
-		return 0;
+		return NULL;
 
 	mutex_lock(&ctx->lock);
+	xa_for_each(&ctx->mib, idx, obj)
+		size += rules ? obj->ext_vlan_count * 64 : 128;
+	buf = kvmalloc(size + 1, GFP_KERNEL);
+	if (!buf) {
+		mutex_unlock(&ctx->lock);
+		return NULL;
+	}
 	xa_for_each(&ctx->mib, idx, obj) {
-		const struct omci_me_class_desc *desc =
-			omci_find_class_profile(ctx->profile_effective, obj->class_id);
+		const struct omci_me_class_desc *desc;
 
-		if (pos >= len - 64)
-			break;
-		pos += scnprintf(buf + pos, len - pos,
-				 "class=%u(%s) entity=0x%04x mask=0x%04x\n",
+		if (rules) {
+			for (i = 0; i < obj->ext_vlan_count; i++)
+				pos += scnprintf(buf + pos, size + 1 - pos,
+						 "entity=0x%04x rule=%16phN\n",
+						 obj->entity_id,
+						 obj->ext_vlan_rules[i]);
+			continue;
+		}
+		desc = omci_find_class_profile(ctx->profile_effective,
+					       obj->class_id);
+		pos += scnprintf(buf + pos, size + 1 - pos,
+				 "class=%u(%s) entity=0x%04x mask=0x%04x origin=%u\n",
 				 obj->class_id, desc ? desc->name : "vendor",
-				 obj->entity_id, obj->present_mask);
+				 obj->entity_id, obj->present_mask, obj->origin);
 	}
 	mutex_unlock(&ctx->lock);
-	return pos;
+	*len = pos;
+	return buf;
 }

@@ -371,6 +371,7 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 				break;
 			}
 		}
+		obj->origin = OMCI_ME_ORIGIN_OLT;
 		obj->seeded = false;
 		omci_mib_apply_attrs(ctx, obj, 0xffff, content, content_len, true);
 		omci_bump_sync(ctx);
@@ -436,6 +437,8 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 			*rc_out = OMCI_RC_PROC_ERR;
 			break;
 		}
+		if (!obj->seeded && obj->origin == OMCI_ME_ORIGIN_DEFAULT)
+			obj->origin = OMCI_ME_ORIGIN_OLT;
 		omci_mib_apply_attrs(ctx, obj, mask, content + 2,
 				     content_len > 2 ? content_len - 2 : 0,
 				     false);

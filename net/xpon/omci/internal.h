@@ -37,12 +37,18 @@ struct omci_me_class_desc {
 	const struct omci_me_attr_desc *attrs;
 };
 
+/* Who created an ME instance, reported in omci/mib. */
+#define OMCI_ME_ORIGIN_DEFAULT	0	/* ONU MIB reset seed */
+#define OMCI_ME_ORIGIN_LOCAL	1	/* netlink local set */
+#define OMCI_ME_ORIGIN_OLT	2	/* OLT Create or Set */
+
 struct omci_me_obj {
 	u16 class_id;
 	u16 entity_id;
 	u16 present_mask;
 	u8 owner_profile;
 	bool seeded;
+	u8 origin;		/* OMCI_ME_ORIGIN_* */
 	u8 data[OMCI_ME_DATA_MAX];
 	u16 attr_off[OMCI_ME_MAX_ATTRS];
 	u8 attr_len[OMCI_ME_MAX_ATTRS];

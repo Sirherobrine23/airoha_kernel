@@ -11,6 +11,7 @@
 #include <linux/device.h>
 #include <linux/kernel.h>
 #include <linux/of.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
 
@@ -971,12 +972,38 @@ static ssize_t omci_status_show(struct device *dev,
 }
 static DEVICE_ATTR(omci_status, 0444, omci_status_show, NULL);
 
-static ssize_t mib_show(struct device *dev, struct device_attribute *attr,
-			char *buf)
+/* Binary attributes: the MIB text outgrows PAGE_SIZE and is read in slices. */
+static ssize_t omci_text_read(struct kobject *kobj, char *buf, loff_t off,
+			      size_t count, bool rules)
 {
-	return xpon_omci_mib_dump_text(dev_to_xpon(dev), buf, PAGE_SIZE);
+	struct device *dev = kobj_to_dev(kobj);
+	size_t len;
+	char *text = xpon_omci_mib_dump_text(dev_to_xpon(dev), rules, &len);
+	ssize_t ret = 0;
+
+	if (text && off < len) {
+		ret = min_t(size_t, count, len - off);
+		memcpy(buf, text + off, ret);
+	}
+	kvfree(text);
+	return ret;
 }
-static DEVICE_ATTR_RO(mib);
+
+static ssize_t mib_read(struct file *f, struct kobject *kobj,
+			const struct bin_attribute *a, char *buf, loff_t off,
+			size_t count)
+{
+	return omci_text_read(kobj, buf, off, count, false);
+}
+static const BIN_ATTR_RO(mib, 0);
+
+static ssize_t ext_vlan_read(struct file *f, struct kobject *kobj,
+			     const struct bin_attribute *a, char *buf,
+			     loff_t off, size_t count)
+{
+	return omci_text_read(kobj, buf, off, count, true);
+}
+static const BIN_ATTR_RO(ext_vlan, 0);
 
 static ssize_t omci_ctl_store(struct device *dev, struct device_attribute *attr,
 			      const char *buf, size_t count)
@@ -989,14 +1016,20 @@ static DEVICE_ATTR(ctl, 0200, NULL, omci_ctl_store);
 
 static struct attribute *xpon_omci_attrs[] = {
 	&dev_attr_omci_status.attr,
-	&dev_attr_mib.attr,
 	&dev_attr_ctl.attr,
+	NULL,
+};
+
+static const struct bin_attribute *const xpon_omci_bin_attrs[] = {
+	&bin_attr_mib,
+	&bin_attr_ext_vlan,
 	NULL,
 };
 
 static const struct attribute_group xpon_omci_group = {
 	.name = "omci",
 	.attrs = xpon_omci_attrs,
+	.bin_attrs = xpon_omci_bin_attrs,
 };
 
 /* ---------------- oam/ (separate status + ctl) ---------------- */
