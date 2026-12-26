@@ -4883,8 +4883,7 @@ static void airoha_fe_set_pse_queue_rsv_pages(struct airoha_eth *eth,
 {
 	airoha_fe_rmw(eth, REG_FE_PSE_QUEUE_CFG_VAL, PSE_CFG_OQ_RSV_MASK,
 		      FIELD_PREP(PSE_CFG_OQ_RSV_MASK, val));
-	// if (!airoha_is(eth, 7523))
-		airoha_fe_rmw(eth, REG_FE_PSE_QUEUE_CFG_WR,
+	airoha_fe_rmw(eth, REG_FE_PSE_QUEUE_CFG_WR,
 		      PSE_CFG_PORT_ID_MASK | PSE_CFG_QUEUE_ID_MASK |
 		      PSE_CFG_WR_EN_MASK | PSE_CFG_OQRSV_SEL_MASK,
 		      FIELD_PREP(PSE_CFG_PORT_ID_MASK, port) |
@@ -4910,12 +4909,6 @@ static int airoha_fe_set_pse_oq_rsv(struct airoha_eth *eth,
 	all_rsv += (val - orig_val);
 	airoha_fe_rmw(eth, REG_FE_PSE_BUF_SET, PSE_ALLRSV_MASK,
 		      FIELD_PREP(PSE_ALLRSV_MASK, all_rsv));
-
-	if (airoha_is(eth, 7523)) {
-		airoha_fe_wr(eth, REG_FE_PSE_BUF_SET, 0x2b4);
-		airoha_fe_wr(eth, REG_PSE_SHARE_USED_THD, 0x1e001f4);
-		return 0;
-	}
 
 	/* modify hthd */
 	fq_limit = airoha_fe_get(eth, PSE_FQ_CFG(eth), PSE_FQ_LIMIT_MASK);
@@ -5247,13 +5240,17 @@ static void airoha_fe_pse_init(struct airoha_eth *eth)
 		airoha_fe_wr(eth, PSE_FQ_CFG(eth), 0x500);
 	}
 
-	if (!airoha_is(eth, 7552))
+	if (!airoha_is(eth, 7523, 7552))
 		reset |= FE_RST_GDM3_MBI_ARB_MASK | FE_RST_GDM4_MBI_ARB_MASK;
 	airoha_fe_wr(eth, REG_FE_RST_GLO_CFG, reset);
 	usleep_range(1000, 2000);
 
-	/* AN7552 uses a fixed threshold and keeps silicon OQ reservations. */
-	if (airoha_is(eth, 7552))
+	/* EN7523 and AN7552 use a fixed share threshold and keep silicon OQ
+	 * reservations.
+	 */
+	if (airoha_is(eth, 7523))
+		airoha_fe_wr(eth, REG_PSE_SHARE_USED_THD, 0x01e001f4);
+	else if (airoha_is(eth, 7552))
 		airoha_fe_wr(eth, AN7552_PSE_SHARE_USED_THD, 0x01e001f4);
 }
 
@@ -5464,8 +5461,10 @@ static int airoha_fe_init(struct airoha_eth *eth)
 		airoha_fe_clear(eth, REG_PSE_FC_CFG,
 				EN7581_PSE_TDMA_SHARE_DIS_MASK);
 
-	/* AN7552 retains silicon OQ reservations and the fixed share threshold. */
-	if (!airoha_is(eth, 7552))
+	/* EN7523 and AN7552 retain silicon OQ reservations and the fixed share
+	 * threshold.
+	 */
+	if (!airoha_is(eth, 7523, 7552))
 		airoha_fe_pse_ports_init(eth);
 
 	/* The vendor SDK enables these GDM2 handshake modes only on the
