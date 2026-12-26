@@ -121,9 +121,13 @@ struct airoha_xpon {
 	u16 ploam_head;
 	u16 ploam_tail;
 	atomic_t gpon_diag_irq;
+	atomic_t gpon_err_irq;
 	atomic_t gpon_aes_switched;
 	atomic_t xgs_reg_sent;
+	u32 gpon_o5_err_latch;
 	unsigned long gpon_diag_next;
+	unsigned long gpon_err_next;
+	unsigned long gpon_resync_next;
 	struct work_struct gpon_irq_work;
 	struct work_struct xgs_irq_work;
 
@@ -553,8 +557,12 @@ static int gpon_hw_prepare_regs(struct airoha_xpon *p,
 		p->ploam_tail = 0;
 	}
 	atomic_set(&p->gpon_diag_irq, 0);
+	atomic_set(&p->gpon_err_irq, 0);
 	atomic_set(&p->gpon_aes_switched, 0);
+	p->gpon_o5_err_latch = 0;
 	p->gpon_diag_next = jiffies;
+	WRITE_ONCE(p->gpon_err_next, jiffies);
+	p->gpon_resync_next = jiffies;
 	return 0;
 }
 
@@ -968,6 +976,10 @@ static void gpon_ploam_state_changed(struct xpon_device *xpon,
 			gpon_rmw(p, GPON_MBI_MPI_STOP, DEL_RX_STOP, 0);
 		gpon_wr(p, GPON_DBG_GRP_0, U32_MAX);
 		gpon_wr(p, GPON_DBG_GRP_1, U32_MAX);
+		p->gpon_o5_err_latch = 0;
+		atomic_set(&p->gpon_err_irq, 0);
+		WRITE_ONCE(p->gpon_err_next, jiffies);
+		p->gpon_resync_next = jiffies;
 	} else if (state == GPON_O7_EMERGENCY_STOP) {
 		gpon_wr(p, GPON_DBG_PLOAMD_FILTER_IN_O5, 0);
 		gpon_wr(p, GPON_INT_STATUS, U32_MAX);
@@ -979,6 +991,19 @@ static void gpon_ploam_state_changed(struct xpon_device *xpon,
 				 msecs_to_jiffies(READ_ONCE(p->ber_interval_ms)));
 	else if (!p->gpon_o5)
 		cancel_delayed_work(&p->ber_work);
+}
+
+static void gpon_sw_resync(struct airoha_xpon *p)
+{
+	/*
+	 * Pulse GPON MAC software resync (0x364), clearing both enable and
+	 * trigger bits afterwards (matching EcoNet private_econet
+	 * gponDevSwResync()).
+	 */
+	gpon_wr(p, GPON_DBG_SW_RESYNC, DBG_SW_RESYNC_EN | DBG_SW_RESYNC_TRIG);
+	usleep_range(GPON_SW_RESYNC_INTERVAL_US,
+		     GPON_SW_RESYNC_INTERVAL_US + 200);
+	gpon_wr(p, GPON_DBG_SW_RESYNC, 0);
 }
 
 static void gpon_ploam_deactivate(struct xpon_device *xpon)
@@ -993,6 +1018,21 @@ static void gpon_ploam_deactivate(struct xpon_device *xpon)
 
 	mutex_lock(&p->lock);
 	cancel_delayed_work(&p->ber_work);
+	if (p->gpon_o5) {
+		u32 err_latch = p->gpon_o5_err_latch |
+				atomic_xchg(&p->gpon_err_irq, 0);
+
+		dev_info(p->dev,
+			 "GPON deactivate diag: sfifo=%#08x bfifo=%#08x int=%#08x err=%#08x grp0=%#08x grp1=%#08x err_ctrl=%#08x dly=%#08x tx_bst=%u\n",
+			 gpon_rr(p, GPON_DBG_BWM_SFIFO_STS),
+			 gpon_rr(p, GPON_DBG_BWM_BFIFO_STS),
+			 gpon_rr(p, GPON_INT_STATUS), err_latch,
+			 gpon_rr(p, GPON_DBG_GRP_0),
+			 gpon_rr(p, GPON_DBG_GRP_1),
+			 gpon_rr(p, GPON_DBG_ERR_CTRL),
+			 gpon_rr(p, GPON_DBG_DLY),
+			 gpon_rr(p, GPON_DBG_TX_BST_CNT));
+	}
 	gpon_wr(p, GPON_INT_ENABLE, 0);
 	gpon_wr(p, GPON_INT_STATUS, U32_MAX);
 	if (p->mac_irq > 0)
@@ -1014,6 +1054,8 @@ static void gpon_ploam_deactivate(struct xpon_device *xpon)
 	p->gpon_eqd = 0;
 	p->gpon_key_sf = 0;
 	p->aes_key_active = false;
+	p->gpon_o5_err_latch = 0;
+	atomic_set(&p->gpon_err_irq, 0);
 	atomic_set(&p->gpon_aes_switched, 0);
 	bitmap_zero(p->encrypted_gems, GPON_MAX_GEM_ID);
 
@@ -1042,11 +1084,64 @@ static void gpon_ploam_deactivate(struct xpon_device *xpon)
 	mutex_unlock(&p->lock);
 }
 
+static void gpon_handle_o5_errors(struct airoha_xpon *p, u32 err)
+{
+	u32 sfifo, bfifo, grp0, grp1, err_ctrl, sfifo_used, bfifo_used;
+	bool need_resync;
+
+	mutex_lock(&p->lock);
+	if (!p->started || !p->gpon_o5) {
+		mutex_unlock(&p->lock);
+		return;
+	}
+
+	p->gpon_o5_err_latch |= err;
+	sfifo = gpon_rr(p, GPON_DBG_BWM_SFIFO_STS);
+	bfifo = gpon_rr(p, GPON_DBG_BWM_BFIFO_STS);
+	grp0 = gpon_rr(p, GPON_DBG_GRP_0);
+	grp1 = gpon_rr(p, GPON_DBG_GRP_1);
+	err_ctrl = gpon_rr(p, GPON_DBG_ERR_CTRL);
+	sfifo_used = FIELD_GET(DBG_BWM_FIFO_USED_MASK, sfifo);
+	bfifo_used = FIELD_GET(DBG_BWM_FIFO_USED_MASK, bfifo);
+
+	need_resync = (err & (INT_SFIFO_FULL | INT_BFIFO_FULL |
+			      INT_BST_SGL_DIFF)) ||
+		      sfifo_used >= GPON_BWM_FIFO_RESYNC_THRESH ||
+		      bfifo_used >= GPON_BWM_FIFO_RESYNC_THRESH;
+
+	if (need_resync && time_after_eq(jiffies, p->gpon_resync_next)) {
+		u32 sfifo_after, bfifo_after;
+
+		p->gpon_resync_next = jiffies +
+			msecs_to_jiffies(GPON_SW_RESYNC_COOLDOWN_MS);
+		gpon_sw_resync(p);
+		sfifo_after = gpon_rr(p, GPON_DBG_BWM_SFIFO_STS);
+		bfifo_after = gpon_rr(p, GPON_DBG_BWM_BFIFO_STS);
+		dev_warn_ratelimited(p->dev,
+				     "GPON O5 SW resync: irq=%#x sfifo=%#08x->%#08x bfifo=%#08x->%#08x grp1=%#08x err_ctrl=%#08x\n",
+				     err, sfifo, sfifo_after, bfifo, bfifo_after,
+				     grp1, err_ctrl);
+		gpon_wr(p, GPON_DBG_GRP_0, U32_MAX);
+		gpon_wr(p, GPON_DBG_GRP_1, U32_MAX);
+	} else if (time_after_eq(jiffies, READ_ONCE(p->gpon_err_next))) {
+		WRITE_ONCE(p->gpon_err_next, jiffies + 3 * HZ);
+		dev_dbg(p->dev,
+			"GPON O5 err: irq=%#x sfifo=%#08x bfifo=%#08x grp0=%#08x grp1=%#08x crc=%u hec_uc=%u err_ctrl=%#08x tx_bst=%u\n",
+			err, sfifo, bfifo, grp0, grp1,
+			gpon_rr(p, GPON_DBG_RX_CRC_ERR_CNT),
+			gpon_rr(p, GPON_DBG_GEM_HEC_UC_ERR_CNT),
+			err_ctrl, gpon_rr(p, GPON_DBG_TX_BST_CNT));
+		gpon_wr(p, GPON_DBG_GRP_0, U32_MAX);
+		gpon_wr(p, GPON_DBG_GRP_1, U32_MAX);
+	}
+	mutex_unlock(&p->lock);
+}
+
 static void gpon_irq_work_fn(struct work_struct *work)
 {
 	struct airoha_xpon *p = container_of(work, struct airoha_xpon,
 					     gpon_irq_work);
-	u32 diag;
+	u32 diag, err;
 
 	while (READ_ONCE(p->ploam_tail) != READ_ONCE(p->ploam_head)) {
 		u16 tail = p->ploam_tail;
@@ -1066,6 +1161,10 @@ static void gpon_irq_work_fn(struct work_struct *work)
 		dev_info(p->dev, "GPON AES key switch done (sf=%u)\n",
 			 gpon_read_superframe(p));
 	}
+
+	err = atomic_xchg(&p->gpon_err_irq, 0);
+	if (err && READ_ONCE(p->started))
+		gpon_handle_o5_errors(p, err);
 
 	diag = atomic_xchg(&p->gpon_diag_irq, 0);
 	if (diag && READ_ONCE(p->started) && !p->gpon_o5 &&
@@ -2311,7 +2410,7 @@ static irqreturn_t airoha_xpon_mac_irq(int irq, void *data)
 
 	if (p->mode.tech == XPON_TECH_GPON) {
 		u32 st = gpon_rr(p, GPON_INT_STATUS) & gpon_rr(p, GPON_INT_ENABLE);
-		u32 diag;
+		u32 diag, err;
 
 		if (!st)
 			return IRQ_NONE;
@@ -2323,6 +2422,14 @@ static irqreturn_t airoha_xpon_mac_irq(int irq, void *data)
 		if (st & INT_AES_KEY_SWITCH_DONE) {
 			atomic_set(&p->gpon_aes_switched, 1);
 			schedule_work(&p->gpon_irq_work);
+		}
+
+		err = st & GPON_INT_ERR_MASK;
+		if (err) {
+			atomic_or(err, &p->gpon_err_irq);
+			if ((err & GPON_INT_TX_SYNC_ERR_MASK) ||
+			    time_after_eq(jiffies, READ_ONCE(p->gpon_err_next)))
+				schedule_work(&p->gpon_irq_work);
 		}
 
 		diag = st & (INT_SN_REQ_RECV | INT_SN_ONU_SEND_O3 |
