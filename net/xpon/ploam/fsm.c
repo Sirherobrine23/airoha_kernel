@@ -210,6 +210,7 @@ static void ploam_gpon_deactivate_locked(struct xpon_device *xpon,
 	p->key_switch_superframe = 0;
 	p->dedup_prev_valid = false;
 	p->dedup_same_cnt = 0;
+	p->rei_seq = 0;
 
 	if (hops && hops->gpon_deactivate)
 		hops->gpon_deactivate(xpon);
@@ -479,6 +480,7 @@ void xpon_ploam_start(struct xpon_device *xpon, bool is_xgs)
 	p->key_switch_superframe = 0;
 	p->dedup_prev_valid = false;
 	p->dedup_same_cnt = 0;
+	p->rei_seq = 0;
 
 	if (is_xgs) {
 		WRITE_ONCE(p->onu_id, XGSPON_PLOAM_ONU_ID_UNASSIGNED);
@@ -1192,8 +1194,11 @@ void xpon_ploam_gpon_notify_ber(struct xpon_device *xpon, u32 bip_count)
 	rei.onu_id = p->onu_id;
 	rei.msg_id = GPON_PLOAM_UP_REI;
 	put_unaligned_be32(bip_count, &rei.content[0]);
-	if (!hops->gpon_send_upstream(xpon, &rei, 1))
+	rei.content[4] = p->rei_seq & 0x0f;
+	if (!hops->gpon_send_upstream(xpon, &rei, 1)) {
+		p->rei_seq = (p->rei_seq + 1) & 0x0f;
 		p->tx_messages++;
+	}
 	mutex_unlock(&p->lock);
 }
 EXPORT_SYMBOL_GPL(xpon_ploam_gpon_notify_ber);
