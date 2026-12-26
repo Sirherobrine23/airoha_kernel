@@ -29,6 +29,7 @@
 #include <linux/random.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/timer.h>
@@ -405,7 +406,54 @@ static void gpon_load_aes_shadow(struct airoha_xpon *p, const u8 key[16],
 	gpon_wr(p, GPON_AES_CFG, switch_superframe & AES_KEY_SWITCH_CNT_MASK);
 }
 
-static int gpon_hw_prepare(struct airoha_xpon *p, struct xpon_identity *id)
+static void gpon_reset_gem_table(struct airoha_xpon *p)
+{
+	u16 id;
+
+	/*
+	 * Wipe all 4096 hardware GEM entries (valid=0, encrypt=0), matching
+	 * vendor gponDevResetGemInfo(). Without this, stale GEM valid/encrypt
+	 * bits can survive across sessions and cause downstream CRC errors.
+	 */
+	for (id = 0; id < GPON_MAX_GEM_ID; id++) {
+		gpon_wr(p, GPON_GEM_PORT_CFG, GEM_CMD_WRITE | id);
+		udelay(1);
+		(void)gpon_wait_bits(p, GPON_GEM_PORT_STS, GEM_CMD_DONE, 10);
+		if ((id & 0xff) == 0xff)
+			cond_resched();
+	}
+}
+
+static int gpon_reset_mac(struct airoha_xpon *p)
+{
+	u32 stop = MBI_RX_STOP | MBI_TX_STOP;
+	int ret;
+
+	if (airoha_is(p->eth, 7523, 7552, 7581, 7583))
+		stop |= DEL_RX_STOP;
+
+	gpon_rmw(p, GPON_MBI_MPI_STOP, stop, stop);
+	gpon_set_mpi_stop(p, true);
+	udelay(1);
+
+	ret = airoha_xpon_reset_mac(p);
+	if (ret)
+		return ret;
+
+	/*
+	 * Re-assert MBI/MPI stop after releasing the SCU reset so the MAC
+	 * stays quiescent until gpon_hw_prepare_regs() re-enables the
+	 * datapath, matching vendor gponDevResetCtrl().
+	 */
+	gpon_rmw(p, GPON_MBI_MPI_STOP, stop, stop);
+	gpon_set_mpi_stop(p, true);
+	udelay(1);
+	return 0;
+}
+
+static int gpon_hw_prepare_regs(struct airoha_xpon *p,
+				const struct xpon_identity *id,
+				bool reset_queues)
 {
 	struct net_device *ndev = xpon_device_netdev(p->xpon);
 	u32 sn_cfg, mbi, stop_mask = MBI_RX_STOP | MBI_TX_STOP;
@@ -470,6 +518,8 @@ static int gpon_hw_prepare(struct airoha_xpon *p, struct xpon_identity *id)
 		return -EIO;
 	}
 
+	gpon_reset_gem_table(p);
+
 	/* Reset activation context (IRQs stay masked until PLOAM enters O2) */
 	gpon_wr(p, GPON_INT_ENABLE, 0);
 	gpon_rmw(p, GPON_GBL_CFG, GBL_CFG_US_FEC_EN, 0);
@@ -498,12 +548,19 @@ static int gpon_hw_prepare(struct airoha_xpon *p, struct xpon_identity *id)
 	p->gpon_o5 = false;
 	p->aes_key_active = false;
 	bitmap_zero(p->encrypted_gems, GPON_MAX_GEM_ID);
-	p->ploam_head = 0;
-	p->ploam_tail = 0;
+	if (reset_queues) {
+		p->ploam_head = 0;
+		p->ploam_tail = 0;
+	}
 	atomic_set(&p->gpon_diag_irq, 0);
 	atomic_set(&p->gpon_aes_switched, 0);
 	p->gpon_diag_next = jiffies;
 	return 0;
+}
+
+static int gpon_hw_prepare(struct airoha_xpon *p, struct xpon_identity *id)
+{
+	return gpon_hw_prepare_regs(p, id, true);
 }
 
 static void gpon_hw_stop(struct airoha_xpon *p)
@@ -911,6 +968,10 @@ static void gpon_ploam_state_changed(struct xpon_device *xpon,
 			gpon_rmw(p, GPON_MBI_MPI_STOP, DEL_RX_STOP, 0);
 		gpon_wr(p, GPON_DBG_GRP_0, U32_MAX);
 		gpon_wr(p, GPON_DBG_GRP_1, U32_MAX);
+	} else if (state == GPON_O7_EMERGENCY_STOP) {
+		gpon_wr(p, GPON_DBG_PLOAMD_FILTER_IN_O5, 0);
+		gpon_wr(p, GPON_INT_STATUS, U32_MAX);
+		gpon_wr(p, GPON_INT_ENABLE, INT_PLOAMD_RECV);
 	}
 
 	if (p->gpon_o5 && READ_ONCE(p->ber_interval_ms))
@@ -924,21 +985,61 @@ static void gpon_ploam_deactivate(struct xpon_device *xpon)
 {
 	struct airoha_xpon *p = xpon_device_priv(xpon);
 	struct net_device *ndev = xpon_device_netdev(xpon);
+	struct xpon_identity id;
 	u16 slot;
+	int ret;
+
+	xpon_device_get_identity(xpon, &id);
+
+	mutex_lock(&p->lock);
+	cancel_delayed_work(&p->ber_work);
+	gpon_wr(p, GPON_INT_ENABLE, 0);
+	gpon_wr(p, GPON_INT_STATUS, U32_MAX);
+	if (p->mac_irq > 0)
+		synchronize_irq(p->mac_irq);
 
 	gpon_wr(p, GPON_OMCI_ID, 0);
 	gpon_wr(p, GPON_EQD, 0);
 	gpon_wr(p, GPON_PRE_ASSIGNED_DLY, 0);
+	gpon_wr(p, GPON_PLOu_PRMBL_TYPE3, 0);
+	gpon_wr(p, GPON_DBG_PLOAMD_FILTER_IN_O5, 0);
 	gpon_rmw(p, GPON_GBL_CFG, GBL_CFG_US_FEC_EN, 0);
 	gpon_wr(p, GPON_AES_CFG, 0);
 	for (slot = 0; slot < GPON_MAX_TCONT; slot++)
 		gpon_set_tcont_hw(p, slot, 0, false);
+
+	p->gpon_o5 = false;
+	p->byte_delay = 0;
+	p->bit_delay = 0;
+	p->gpon_eqd = 0;
 	p->gpon_key_sf = 0;
 	p->aes_key_active = false;
 	atomic_set(&p->gpon_aes_switched, 0);
 	bitmap_zero(p->encrypted_gems, GPON_MAX_GEM_ID);
-	if (ndev)
+
+	if (p->started) {
+		ret = gpon_reset_mac(p);
+		if (ret)
+			dev_warn(p->dev,
+				 "GPON MAC reset on deactivate failed: %d\n",
+				 ret);
+	}
+
+	if (ndev) {
 		airoha_eth_xpon_retire_all(ndev);
+		if (p->started)
+			airoha_eth_set_xpon_datapath(ndev, XPON_TECH_GPON,
+						     false);
+	}
+
+	if (p->started) {
+		ret = gpon_hw_prepare_regs(p, &id, false);
+		if (ret)
+			dev_err(p->dev,
+				"GPON MAC re-init after deactivate failed: %d\n",
+				ret);
+	}
+	mutex_unlock(&p->lock);
 }
 
 static void gpon_irq_work_fn(struct work_struct *work)
