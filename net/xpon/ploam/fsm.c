@@ -911,6 +911,11 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 		p->omcc_gem_port = activate ? port_id : 0;
 		p->omcc_valid = activate;
 		ploam_gpon_send_ack_locked(xpon, msg);
+		if (activate) {
+			mutex_unlock(&p->lock);
+			xpon_omci_reconcile(xpon);
+			mutex_lock(&p->lock);
+		}
 		break;
 	}
 
@@ -1377,6 +1382,11 @@ int xpon_ploam_xgs_rx(struct xpon_device *xpon, const void *body, size_t len,
 		mutex_lock(&p->lock);
 		ploam_xgs_send_ack_locked(xpon, msg.seq_no,
 					  XGSPON_PLOAM_ACK_OK);
+		if (msg.assign_alloc_id.type == XGSPON_PLOAM_ALLOC_ASSIGN) {
+			mutex_unlock(&p->lock);
+			xpon_omci_reconcile(xpon);
+			mutex_lock(&p->lock);
+		}
 		break;
 
 	case XGSPON_PLOAM_DOWN_KEY_CONTROL: {

@@ -1381,27 +1381,56 @@ static void omci_mib_detect_veip_from_obj(struct xpon_omci_ctx *ctx,
 	omci_mib_sync_veip_slot(ctx);
 }
 
+static void omci_mib_apply_tcont(struct xpon_omci_ctx *ctx,
+				 struct omci_me_obj *obj, bool removed,
+				 bool rebind_gems)
+{
+	struct xpon_device *xpon = ctx->xpon;
+	struct omci_me_obj *gem_obj;
+	__be16 raw_alloc = 0;
+	unsigned long idx;
+	u16 alloc_id;
+	u8 policy = 0;
+
+	if (omci_mib_read_attr(obj, 0, &raw_alloc, 2) != 2)
+		return;
+	omci_mib_read_attr(obj, 2, &policy, 1);
+	alloc_id = be16_to_cpu(raw_alloc);
+	if (alloc_id == 0xffff || alloc_id == 0x00ff)
+		return;
+
+	xpon_tcont_set(xpon, alloc_id, obj->entity_id, policy, !removed);
+
+	if (!rebind_gems)
+		return;
+
+	/*
+	 * OLTs may create GEM Port Network CTP (ME 268) before programming
+	 * T-CONT (ME 262) alloc_id. Re-apply any GEM CTP pointing to this
+	 * T-CONT so its hardware and software tcont_alloc_id stays bound.
+	 */
+	xa_for_each(&ctx->mib, idx, gem_obj) {
+		__be16 raw_tcont_ptr = 0;
+
+		if (gem_obj->class_id != OMCI_ME_GEM_PORT_CTP)
+			continue;
+		if (omci_mib_read_attr(gem_obj, 1, &raw_tcont_ptr, 2) != 2)
+			continue;
+		if (be16_to_cpu(raw_tcont_ptr) == obj->entity_id)
+			omci_mib_apply_gem_ctp(ctx, gem_obj, false);
+	}
+}
+
 void omci_mib_apply_provisioning(struct xpon_omci_ctx *ctx,
 				 struct omci_me_obj *obj, bool removed)
 {
 	struct xpon_device *xpon = ctx->xpon;
 
 	switch (obj->class_id) {
-	case OMCI_ME_TCONT: {
-		__be16 raw_alloc = 0;
-		u16 alloc_id;
-		u8 policy = 0;
-
-		if (omci_mib_read_attr(obj, 0, &raw_alloc, 2) != 2)
-			return;
-		omci_mib_read_attr(obj, 2, &policy, 1);
-		alloc_id = be16_to_cpu(raw_alloc);
-		if (alloc_id == 0xffff || alloc_id == 0x00ff)
-			return;
-		xpon_tcont_set(xpon, alloc_id, obj->entity_id, policy, !removed);
+	case OMCI_ME_TCONT:
+		omci_mib_apply_tcont(ctx, obj, removed, true);
 		omci_mib_reconcile_services(ctx);
 		break;
-	}
 
 	case OMCI_ME_GEM_PORT_CTP:
 		omci_mib_apply_gem_ctp(ctx, obj, removed);
@@ -2423,9 +2452,12 @@ int xpon_omci_mib_set(struct xpon_device *xpon, u16 class_id, u16 entity_id,
 		obj->origin = OMCI_ME_ORIGIN_LOCAL;
 	}
 	omci_mib_apply_attrs(ctx, obj, attr_mask, data, len, false);
-	ctx->mib_sync = (ctx->mib_sync + 1) & 0xff;
-	if (!ctx->mib_sync)
-		ctx->mib_sync = 1;
+	/*
+	 * Per ITU-T G.988, mib_data_sync tracks only OLT-originated mutating
+	 * OMCI requests. Incrementing it on local userspace writes would
+	 * desynchronize the ONU from the OLT and force a MIB Reset on the
+	 * next audit or reconnect.
+	 */
 	mutex_unlock(&ctx->lock);
 	xpon_queue_event(xpon, XPON_EVENT_OMCI);
 	return 0;
@@ -2452,6 +2484,10 @@ void omci_mib_replay_provisioning(struct xpon_omci_ctx *ctx)
 	struct omci_me_obj *obj;
 	unsigned long idx;
 
+	xa_for_each(&ctx->mib, idx, obj) {
+		if (obj->class_id == OMCI_ME_TCONT)
+			omci_mib_apply_tcont(ctx, obj, false, false);
+	}
 	xa_for_each(&ctx->mib, idx, obj) {
 		if (obj->class_id == OMCI_ME_GEM_PORT_CTP)
 			omci_mib_apply_gem_ctp(ctx, obj, false);
