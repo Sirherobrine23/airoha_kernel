@@ -38,6 +38,10 @@ struct bob_device {
 
 	struct list_head list;
 	struct mutex op_lock;
+	/* Leaf lock protecting optional MAC TX pause callback */
+	struct mutex tx_pause_lock;
+	int (*tx_pause_cb)(void *priv, bool pause);
+	void *tx_pause_priv;
 	bool registered;
 	bool ready;
 
@@ -383,6 +387,11 @@ static void bob_unregister(void *data)
 	bob->registered = false;
 	mutex_unlock(&bob->op_lock);
 
+	mutex_lock(&bob->tx_pause_lock);
+	bob->tx_pause_cb = NULL;
+	bob->tx_pause_priv = NULL;
+	mutex_unlock(&bob->tx_pause_lock);
+
 	mutex_lock(&bobs_lock);
 	list_del_init(&bob->list);
 	for (;;) {
@@ -447,6 +456,7 @@ struct bob_device *devm_bob_register(struct device *dev,
 
 	INIT_LIST_HEAD(&bob->list);
 	mutex_init(&bob->op_lock);
+	mutex_init(&bob->tx_pause_lock);
 	bob->provider = dev;
 	bob->desc = desc;
 	bob->ops = ops;
@@ -810,6 +820,35 @@ int bob_tx_timing_calibrate(struct bob_device *bob)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(bob_tx_timing_calibrate);
+
+void bob_set_tx_pause_cb(struct bob_device *bob,
+			 int (*cb)(void *priv, bool pause), void *priv)
+{
+	if (!bob)
+		return;
+
+	mutex_lock(&bob->tx_pause_lock);
+	bob->tx_pause_cb = cb;
+	bob->tx_pause_priv = cb ? priv : NULL;
+	mutex_unlock(&bob->tx_pause_lock);
+}
+EXPORT_SYMBOL_GPL(bob_set_tx_pause_cb);
+
+int bob_tx_pause(struct bob_device *bob, bool pause)
+{
+	int ret = 0;
+
+	if (!bob)
+		return 0;
+
+	mutex_lock(&bob->tx_pause_lock);
+	if (bob->tx_pause_cb)
+		ret = bob->tx_pause_cb(bob->tx_pause_priv, pause);
+	mutex_unlock(&bob->tx_pause_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(bob_tx_pause);
 
 int bob_set_link_state(struct bob_device *bob, bool up)
 {

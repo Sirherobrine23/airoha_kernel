@@ -379,22 +379,35 @@ void en7571_change_ibias(struct en7571_priv *priv, u32 v)
 }
 
 /*
- * Fast Imod write.  With the cross path enabled the DAC write would normally be
- * bracketed by an IRQ-off MBI window; that window is a SoC-layer facility, so
- * the write is issued directly and the configured MBI settle delay is honoured.
+ * Fast Imod/Ibias writes across an 8-bit DAC MSB boundary (0x?ff <-> 0x?00).
+ * A 2-byte I2C write updates the LSB ~90 us before the MSB, which would
+ * produce a mid-burst power drop or spike unless the MAC pauses MBI TX across
+ * the transaction (matching vendor mbi_ctrl_set()).
  */
 void en7571_cross_imod(struct en7571_priv *priv, u32 v)
 {
 	u8 b[2] = { v & 0xff, (v >> 8) & 0x0f };
 
-	lddla_wr(&priv->lddla, EN7571_P1_PWR_CTRL_CS2, b, 2);
+	if (priv->cross) {
+		bob_tx_pause(priv->lddla.bob_dev, true);
+		lddla_wr(&priv->lddla, EN7571_P1_PWR_CTRL_CS2, b, 2);
+		bob_tx_pause(priv->lddla.bob_dev, false);
+	} else {
+		lddla_wr(&priv->lddla, EN7571_P1_PWR_CTRL_CS2, b, 2);
+	}
 }
 
 void en7571_cross_ibias(struct en7571_priv *priv, u32 v)
 {
 	u8 b[2] = { v & 0xff, (v >> 8) & 0x0f };
 
-	lddla_wr(&priv->lddla, EN7571_P0_PWR_CTRL_CS2, b, 2);
+	if (priv->cross) {
+		bob_tx_pause(priv->lddla.bob_dev, true);
+		lddla_wr(&priv->lddla, EN7571_P0_PWR_CTRL_CS2, b, 2);
+		bob_tx_pause(priv->lddla.bob_dev, false);
+	} else {
+		lddla_wr(&priv->lddla, EN7571_P0_PWR_CTRL_CS2, b, 2);
+	}
 }
 
 /* Move the MPDH set-point (PWR_CTRL_D bytes 2-3), freezing Imod variation. */

@@ -239,6 +239,9 @@ int bob_get_mode(struct bob_device *bob, struct bob_mode *mode);
 int bob_tx_enable(struct bob_device *bob, bool enable);
 int bob_tx_rearm(struct bob_device *bob);
 int bob_tx_timing_calibrate(struct bob_device *bob);
+void bob_set_tx_pause_cb(struct bob_device *bob,
+			 int (*cb)(void *priv, bool pause), void *priv);
+int bob_tx_pause(struct bob_device *bob, bool pause);
 int bob_set_link_state(struct bob_device *bob, bool up);
 int bob_set_apd_enable(struct bob_device *bob, bool enable);
 int bob_get_state(struct bob_device *bob, struct bob_state *state);
@@ -350,6 +353,17 @@ static inline int bob_tx_rearm(struct bob_device *bob)
 static inline int bob_tx_timing_calibrate(struct bob_device *bob)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline void bob_set_tx_pause_cb(struct bob_device *bob,
+				       int (*cb)(void *priv, bool pause),
+				       void *priv)
+{
+}
+
+static inline int bob_tx_pause(struct bob_device *bob, bool pause)
+{
+	return 0;
 }
 
 static inline int bob_set_link_state(struct bob_device *bob, bool up)

@@ -312,6 +312,7 @@ struct xpon_mac_ops {
 			    const struct xpon_identity *id);
 	int (*set_tod)(struct xpon_device *xpon, const struct xpon_tod *tod);
 	int (*send_dying_gasp)(struct xpon_device *xpon);
+	int (*set_tx_pause)(struct xpon_device *xpon, bool pause);
 
 	int (*set_tcont)(struct xpon_device *xpon, u16 hw_slot,
 			 u16 alloc_id, bool valid);

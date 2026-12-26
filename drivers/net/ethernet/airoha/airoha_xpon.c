@@ -98,6 +98,7 @@ struct airoha_xpon {
 	struct delayed_work dying_gasp_reenable_work;
 
 	struct mutex lock;
+	spinlock_t mbi_lock; /* serializes MBI TX pause with MAC start/stop */
 	struct xpon_link_mode mode;
 	bool started;
 	bool xgs_keys_ready;
@@ -2581,13 +2582,19 @@ static int airoha_mac_start(struct xpon_device *xpon)
 	if (ret && xpon_tech_is_ieee(p->mode.tech))
 		epon_hw_stop(p);
 	if (!ret) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&p->mbi_lock, flags);
 		WRITE_ONCE(p->started, true);
+		spin_unlock_irqrestore(&p->mbi_lock, flags);
 		if (airoha_is(p->eth, 751221, 751627, 7528) && ndev) {
 			ret = airoha_eth_register_xpon_mac_irq(ndev,
 							       airoha_xpon_mac_irq,
 							       p);
 			if (ret) {
+				spin_lock_irqsave(&p->mbi_lock, flags);
 				WRITE_ONCE(p->started, false);
+				spin_unlock_irqrestore(&p->mbi_lock, flags);
 				if (p->mode.tech == XPON_TECH_GPON)
 					gpon_hw_stop(p);
 				else if (is_xgs_mode(&p->mode))
@@ -2607,9 +2614,12 @@ static void airoha_mac_stop(struct xpon_device *xpon)
 {
 	struct airoha_xpon *p = xpon_device_priv(xpon);
 	struct net_device *ndev = xpon_device_netdev(xpon);
+	unsigned long flags;
 
 	mutex_lock(&p->lock);
+	spin_lock_irqsave(&p->mbi_lock, flags);
 	WRITE_ONCE(p->started, false);
+	spin_unlock_irqrestore(&p->mbi_lock, flags);
 	if (p->mode.tech == XPON_TECH_GPON)
 		gpon_hw_stop(p);
 	else if (is_xgs_mode(&p->mode))
@@ -3139,12 +3149,58 @@ static const struct xpon_ploam_hw_ops airoha_ploam_hw_ops = {
 	.xgs_send_upstream	= xgs_ploam_send_up,
 };
 
+/*
+ * Briefly pause/resume MAC TX MBI bursts while a BoB updates multi-byte DAC
+ * registers across an 8-bit MSB boundary (mirrors vendor mbi_ctrl_set()).
+ */
+static int airoha_mac_set_tx_pause(struct xpon_device *xpon, bool pause)
+{
+	struct airoha_xpon *p = xpon_device_priv(xpon);
+	unsigned long flags;
+	enum xpon_tech tech;
+
+	spin_lock_irqsave(&p->mbi_lock, flags);
+	if (!READ_ONCE(p->started)) {
+		spin_unlock_irqrestore(&p->mbi_lock, flags);
+		return 0;
+	}
+
+	tech = READ_ONCE(p->mode.tech);
+	if (tech == XPON_TECH_GPON) {
+		gpon_rmw(p, GPON_MBI_MPI_STOP, MBI_TX_STOP,
+			 pause ? MBI_TX_STOP : 0);
+		gpon_rr(p, GPON_MBI_MPI_STOP);
+	} else if (xpon_tech_is_ieee(tech)) {
+		u32 val = epon_rr(p, EPON_GLB_CFG);
+
+		if (pause)
+			val |= GLB_CFG_TXMBI_STOP;
+		else
+			val &= ~GLB_CFG_TXMBI_STOP;
+		epon_wr(p, EPON_GLB_CFG, val);
+		epon_rr(p, EPON_GLB_CFG);
+	} else if (is_xgs_mode(&p->mode)) {
+		u32 val = xgs_rr(p, XGSPON_MAC_MBI_MPI_STOP);
+
+		if (pause)
+			val |= XGSPON_MAC_MBI_TX_STOP;
+		else
+			val &= ~XGSPON_MAC_MBI_TX_STOP;
+		xgs_wr(p, XGSPON_MAC_MBI_MPI_STOP, val);
+		xgs_rr(p, XGSPON_MAC_MBI_MPI_STOP);
+	}
+	spin_unlock_irqrestore(&p->mbi_lock, flags);
+
+	return 0;
+}
+
 static const struct xpon_mac_ops airoha_mac_ops = {
 	.prepare_mode		= airoha_mac_prepare_mode,
 	.start			= airoha_mac_start,
 	.stop			= airoha_mac_stop,
 	.set_identity		= airoha_mac_set_identity,
 	.set_tod		= airoha_mac_set_tod,
+	.set_tx_pause		= airoha_mac_set_tx_pause,
 	.set_tcont		= airoha_mac_set_tcont,
 	.set_gem		= airoha_mac_set_gem,
 	.set_omcc		= airoha_mac_set_omcc,
@@ -3235,6 +3291,7 @@ int airoha_xpon_add_hw(struct airoha_eth *eth, struct device_node *np,
 	priv->desc = desc;
 
 	mutex_init(&priv->lock);
+	spin_lock_init(&priv->mbi_lock);
 	mutex_init(&priv->epon_dba_lock);
 	spin_lock_init(&priv->ploam_tx_lock);
 	spin_lock_init(&priv->epon_lock);

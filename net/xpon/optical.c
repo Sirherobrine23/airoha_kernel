@@ -95,6 +95,16 @@ void xpon_optical_detach_hwmon(struct xpon_device *xpon)
 	xpon->hwmon_dev = NULL;
 }
 
+static int xpon_bob_tx_pause(void *priv, bool pause)
+{
+	struct xpon_device *xpon = priv;
+
+	if (!xpon->ops->set_tx_pause)
+		return 0;
+
+	return xpon->ops->set_tx_pause(xpon, pause);
+}
+
 static void xpon_bob_attached(void *priv, struct bob_device *bob)
 {
 	struct xpon_bob_path *path = priv;
@@ -103,6 +113,8 @@ static void xpon_bob_attached(void *priv, struct bob_device *bob)
 	mutex_lock(&xpon->mode_lock);
 	if (!READ_ONCE(xpon->unregistering)) {
 		path->bob = bob_get(bob);
+		if (xpon->ops->set_tx_pause)
+			bob_set_tx_pause_cb(bob, xpon_bob_tx_pause, xpon);
 		xpon_optical_attach_hwmon(xpon, bob_get_provider(bob));
 		xpon_sysfs_refresh_links(xpon);
 	}
@@ -155,8 +167,10 @@ static void xpon_bob_detaching(void *priv, struct bob_device *bob)
 	}
 	mutex_unlock(&xpon->mode_lock);
 
-	if (old)
+	if (old) {
+		bob_set_tx_pause_cb(old, NULL, NULL);
 		bob_put(old);
+	}
 
 	xpon_schedule_reconcile(xpon);
 	xpon_queue_event(xpon, XPON_EVENT_OPTICAL | XPON_EVENT_READINESS);
@@ -248,6 +262,7 @@ void xpon_optical_cleanup(struct xpon_device *xpon)
 			path->sub = NULL;
 		}
 		if (path->bob) {
+			bob_set_tx_pause_cb(path->bob, NULL, NULL);
 			bob_put(path->bob);
 			path->bob = NULL;
 		}
