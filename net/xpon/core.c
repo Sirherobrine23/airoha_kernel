@@ -960,8 +960,8 @@ static void xpon_notify_work(struct work_struct *work)
 	if (!changed)
 		return;
 
-	if (changed & (XPON_EVENT_CARRIER | XPON_EVENT_REGISTRATION |
-		       XPON_EVENT_READINESS | XPON_EVENT_OPTICAL)) {
+	if (changed & (XPON_EVENT_REGISTRATION | XPON_EVENT_READINESS |
+		       XPON_EVENT_OPTICAL)) {
 		struct bob_device *bob = NULL;
 		bool traffic_up;
 
@@ -969,15 +969,16 @@ static void xpon_notify_work(struct work_struct *work)
 		if (xpon->hw_started)
 			bob = xpon_active_bob(xpon);
 		/*
-		 * Mirror vendor gwan_get_traffic_status(): report traffic-up
-		 * once carrier is operational (and across brief O6 popups) so
-		 * burst-mode BoBs such as EN7571 rev 2 can hold their
-		 * converged bias/mod DACs in open-loop during live bursts.
+		 * Mirror vendor traffic_status_refresh(): report link-up to
+		 * the BoB as soon as PON registration becomes operational
+		 * (GPON/XGS-PON O5 or EPON registered, and across brief O6
+		 * popups) rather than waiting for OMCI rules / netdev carrier.
+		 * Burst-mode BoBs such as EN7571 rev 2 latch their converged
+		 * bias/mod DACs into open-loop on this transition.
 		 */
-		traffic_up = bob &&
-			     (st.carrier ||
+		traffic_up = bob && st.readiness == XPON_HW_ACTIVE && !st.los &&
+			     (st.registration == XPON_REGISTRATION_OPERATIONAL ||
 			      (xpon->bob_traffic_up &&
-			       st.readiness == XPON_HW_ACTIVE && !st.los &&
 			       st.registration == XPON_REGISTRATION_POPUP));
 		if (bob && traffic_up != xpon->bob_traffic_up) {
 			xpon->bob_traffic_up = traffic_up;
