@@ -18,6 +18,7 @@
 #ifndef _EN7571_H
 #define _EN7571_H
 
+#include <linux/atomic.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
@@ -25,8 +26,8 @@
 #include "airoha_lddla.h"
 #include "en7571_regs.h"
 
-/* Driver version reported in diagnostics. */
-#define EN7571_VERSION			3
+/* Driver version reported in diagnostics (matches vendor E3-patched v11). */
+#define EN7571_VERSION			11
 #define EN7571_DEFAULT_FW		"airoha/en7571_bob.bin"
 
 /*
@@ -51,6 +52,8 @@ struct en7571_priv {
 	int internal_ddmi;	/* 0=off, 1=on, 2=fast */
 	int fast_ddmi;		/* sample all DDMI every tick (not round-robin) */
 	int ver;		/* silicon revision (2 = rev 2) */
+	int sys_mode;		/* 0 = E3-patched open-loop O5, 1 = legacy DCL */
+	int pav_loop;		/* 1 = run 1 Hz SW Pavg loop while in O5 */
 	int kt;			/* EN7571_KT_* temperature-compensation mode */
 	int erc;		/* ERC mode enabled (flash 0x060 != erased) */
 	int scl;		/* single-closed-loop mode (flash LOOP_SEL=1) */
@@ -99,6 +102,17 @@ struct en7571_priv {
 	u32 tx_high_power_streak;
 	u32 tx_high_bias_streak;
 	u32 rogue_rearm_count;
+
+	/* --- E3-patched O5 open-loop tracking --- */
+	bool traffic_up;	/* operational PON traffic state from net/xpon */
+	atomic_t traffic_dropped; /* latches transient drops between 1 Hz ticks */
+	bool link_up_state;	/* true while DCL is held in O5 open-loop */
+	u8 link_up_settle;	/* 1 Hz settle ticks before latching O5 DACs */
+	u32 ibias_linkup_now;
+	u32 imod_linkup_now;
+	s32 iav_linkup_now;
+	u32 cross_cnt_ibias;
+	u32 cross_cnt_imod;
 
 	/* Free-running 1 Hz tick counter. */
 	u32 cnt;
@@ -180,6 +194,11 @@ void en7571_swkt(struct en7571_priv *priv);
 void en7571_change_imod(struct en7571_priv *priv, u32 v);
 void en7571_change_ibias(struct en7571_priv *priv, u32 v);
 void en7571_cross_imod(struct en7571_priv *priv, u32 v);
+void en7571_cross_ibias(struct en7571_priv *priv, u32 v);
 void en7571_change_mpdh(struct en7571_priv *priv, u32 v);
+void en7571_closeloop_reset(struct en7571_priv *priv);
+void en7571_is_link_status_change(struct en7571_priv *priv);
+void en7571_pavg_close_loop(struct en7571_priv *priv);
+void en7571_opkt(struct en7571_priv *priv);
 
 #endif /* _EN7571_H */

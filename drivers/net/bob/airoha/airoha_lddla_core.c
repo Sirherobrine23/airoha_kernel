@@ -685,6 +685,17 @@ static int airoha_lddla_bob_tx_timing_calibrate(struct bob_device *bob)
 	return ret;
 }
 
+static int airoha_lddla_bob_set_link_state(struct bob_device *bob, bool up)
+{
+	struct airoha_lddla *lddla = bob_get_drvdata(bob);
+
+	if (!lddla || !lddla->ops->set_link_state)
+		return -EOPNOTSUPP;
+
+	lddla->ops->set_link_state(lddla, up);
+	return 0;
+}
+
 static const struct bob_ops airoha_lddla_bob_ops = {
 	.set_mode = airoha_lddla_bob_set_mode,
 	.get_telemetry = airoha_lddla_bob_get_telemetry,
@@ -692,6 +703,7 @@ static const struct bob_ops airoha_lddla_bob_ops = {
 	.tx_enable = airoha_lddla_bob_tx_enable,
 	.tx_rearm = airoha_lddla_bob_tx_rearm,
 	.tx_timing_calibrate = airoha_lddla_bob_tx_timing_calibrate,
+	.set_link_state = airoha_lddla_bob_set_link_state,
 };
 
 static struct airoha_lddla *airoha_lddla_from_frontend_dev(struct device *dev)

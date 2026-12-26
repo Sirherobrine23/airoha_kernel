@@ -320,6 +320,8 @@ void en7571_config(struct en7571_priv *priv)
 	/* Disable the cross-Imod MBI fast path if flash clears it. */
 	if (lddla_flash_read(&priv->lddla, EN7571_FL_CRS) == 0)
 		priv->cross = 0;
+
+	priv->pav_loop = 1;
 }
 
 /* --- HW KT select (PWR_CTRL_2 byte 0) --- */
@@ -388,6 +390,13 @@ void en7571_cross_imod(struct en7571_priv *priv, u32 v)
 	lddla_wr(&priv->lddla, EN7571_P1_PWR_CTRL_CS2, b, 2);
 }
 
+void en7571_cross_ibias(struct en7571_priv *priv, u32 v)
+{
+	u8 b[2] = { v & 0xff, (v >> 8) & 0x0f };
+
+	lddla_wr(&priv->lddla, EN7571_P0_PWR_CTRL_CS2, b, 2);
+}
+
 /* Move the MPDH set-point (PWR_CTRL_D bytes 2-3), freezing Imod variation. */
 void en7571_change_mpdh(struct en7571_priv *priv, u32 v)
 {
@@ -429,6 +438,283 @@ void en7571_swkt(struct en7571_priv *priv)
 	ratio_now = 100 * (s32)en7571_info(priv, EN7571_SELECT_IAV_NOW) / iav_cal - 100;
 
 	en7571_tune_kt(priv, ratio_now >= 0 ? factor_ht : factor_lt);
+}
+
+/* --- E3-patched rev-2 open-loop O5 control (sys_mode == 0) --- */
+
+/*
+ * Convert an Iav target code into the corresponding Ibias DAC code using the
+ * fixed current-per-code slopes (0.02198 mA/code for Iav/Imod, 0.02442 mA/code
+ * for Ibias):
+ *   Ibias = (Iav * 0.02198 - Imod * 0.02198 / 2) / 0.02442
+ */
+static s32 en7571_ibias_transfer(struct en7571_priv *priv, s32 iav_target)
+{
+	s64 num = (s64)(2 * iav_target - (s32)priv->imod_linkup_now) *
+		  EN7571_MOD_UA_PER_CODE_X100;
+
+	return div_s64(num, 2 * EN7571_BIAS_UA_PER_CODE_X100);
+}
+
+/* Recompute tracked Iav from the current open-loop Ibias and Imod codes. */
+static void en7571_iavg_transfer(struct en7571_priv *priv)
+{
+	s64 num = (s64)priv->ibias_linkup_now * 2 * EN7571_BIAS_UA_PER_CODE_X100 +
+		  (s64)priv->imod_linkup_now * EN7571_MOD_UA_PER_CODE_X100;
+
+	priv->iav_linkup_now = div_s64(num, 2 * EN7571_MOD_UA_PER_CODE_X100);
+	priv->iav_now = max_t(s32, priv->iav_linkup_now, 0);
+}
+
+/*
+ * Reset the closed-loop hardware DCL when dropping out of O5 back to ranging,
+ * matching vendor en7571_closeloop_reset(). Only restarts DCL if TX is armed.
+ */
+void en7571_closeloop_reset(struct en7571_priv *priv)
+{
+	en7571_dcl_stop(priv);
+	lddla_update8(&priv->lddla, EN7571_PWR_CTRL_0,
+		      EN7571_PWR_CTRL_EN_MASK, 0);
+	en7571_hw_reset(priv);
+	en7571_7571_enable(priv);
+	if (priv->lddla.tx_enabled && !priv->lddla.tx_fault_latched)
+		en7571_dcl_start(priv);
+}
+
+/*
+ * Prevent chattering across 8-bit coarse Ibias DAC boundaries (0x?ff <-> 0x?00)
+ * unless Pav error exceeds EN7571_IBIAS_HYS_PAV_DELTA.
+ */
+static u32 en7571_ibias_hysteresis(struct en7571_priv *priv, s32 ibias_target,
+				   s32 pav_delta, bool *need_crossing)
+{
+	int hsb_target = (ibias_target >> 8) & 0xff;
+	int hsb_now = (priv->ibias_linkup_now >> 8) & 0xff;
+	s32 target_hys;
+
+	*need_crossing = false;
+	if (hsb_target != hsb_now) {
+		if (abs(pav_delta) <= EN7571_IBIAS_HYS_PAV_DELTA) {
+			target_hys = priv->ibias_linkup_now;
+		} else {
+			*need_crossing = true;
+			target_hys = ibias_target;
+		}
+	} else {
+		target_hys = ibias_target;
+	}
+
+	return clamp_t(s32, target_hys, EN7571_DA_IBIAS_MIN, EN7571_DAC_MAX);
+}
+
+/*
+ * Prevent chattering across 8-bit coarse Imod DAC boundaries unless the target
+ * moves past the dead-band (LSB > 0x10 going up, LSB < 0xf0 going down).
+ */
+static u32 en7571_imod_hysteresis(u32 imod_now, s32 imod_target,
+				  bool *need_crossing)
+{
+	int hsb_now = (imod_now >> 8) & 0xff;
+	int hsb_target = (imod_target >> 8) & 0xff;
+	int lsb_target = imod_target & 0xff;
+	s32 update = imod_target;
+
+	*need_crossing = false;
+	if (hsb_now < hsb_target) {
+		if (lsb_target <= EN7571_IMOD_HYS_LSB_LOW)
+			update = imod_now;
+		else
+			*need_crossing = true;
+	} else if (hsb_now > hsb_target) {
+		if (lsb_target >= EN7571_IMOD_HYS_LSB_HIGH)
+			update = imod_now;
+		else
+			*need_crossing = true;
+	}
+
+	return clamp_t(s32, update, EN7571_DA_IMOD_MIN, EN7571_DAC_MAX);
+}
+
+/* Snapshot converged DCL currents and preload the open-loop coarse DACs. */
+static bool en7571_get_linkup_info(struct en7571_priv *priv)
+{
+	u32 imod = en7571_info(priv, EN7571_SELECT_IMOD_NOW);
+	u32 ibias = en7571_info(priv, EN7571_SELECT_IBIAS_NOW);
+	u32 iav = en7571_info(priv, EN7571_SELECT_IAV_NOW);
+
+	if (!ibias && !imod)
+		return false;
+
+	priv->imod_linkup_now = imod;
+	en7571_change_imod(priv, imod);
+
+	priv->ibias_linkup_now = ibias;
+	en7571_change_ibias(priv, ibias);
+
+	priv->iav_linkup_now = iav;
+	return true;
+}
+
+/*
+ * Transition EN7571 rev 2 ("E3 patched") between hardware closed-loop DCL
+ * (ranging / idle) and software-regulated open-loop mode (O5 live traffic),
+ * matching vendor en7571_islinkstauschange().
+ */
+void en7571_is_link_status_change(struct en7571_priv *priv)
+{
+	bool traffic_up = READ_ONCE(priv->traffic_up) &&
+			  priv->lddla.tx_enabled &&
+			  !priv->lddla.tx_fault_latched;
+	bool dropped = atomic_xchg(&priv->traffic_dropped, 0) != 0;
+
+	if (priv->link_up_state && (!traffic_up || dropped)) {
+		en7571_open_loop_mode(priv, false);
+		en7571_closeloop_reset(priv);
+		priv->link_up_state = false;
+		priv->link_up_settle = 0;
+		dev_dbg(priv->lddla.dev,
+			"EN7571 link down: restored closed-loop DCL\n");
+		return;
+	}
+
+	if (!priv->link_up_state && traffic_up) {
+		/*
+		 * Wait one full 1 Hz tick in operational traffic so the
+		 * hardware DCL converges on live O5 bursts before locking its
+		 * Ibias/Imod/Iav codes into open-loop control.
+		 */
+		if (priv->link_up_settle < 1) {
+			priv->link_up_settle++;
+			return;
+		}
+		if (!en7571_get_linkup_info(priv))
+			return;
+		en7571_open_loop_mode(priv, true);
+		priv->link_up_state = true;
+		dev_dbg(priv->lddla.dev,
+			"EN7571 link up: open-loop latched (ibias=0x%03x imod=0x%03x iav=0x%03x)\n",
+			priv->ibias_linkup_now, priv->imod_linkup_now,
+			priv->iav_linkup_now);
+	} else if (!traffic_up) {
+		priv->link_up_settle = 0;
+	}
+}
+
+/*
+ * 1 Hz software average-power loop for E3-patched open-loop O5 operation:
+ * steps Iav by +/-4 toward Pav_cal, translates to Ibias with MSB hysteresis,
+ * and updates the P0 DAC cleanly without running the hardware DCL.
+ */
+void en7571_pavg_close_loop(struct en7571_priv *priv)
+{
+	u32 pav_cal, pav_now, ibias_hys;
+	s32 pav_delta, iav_target, ibias_target;
+	bool need_crossing = false;
+
+	if (priv->pattern_enabled || !priv->link_up_state)
+		return;
+
+	pav_cal = en7571_info(priv, EN7571_SELECT_PAV_CAL);
+	if (!pav_cal)
+		return;
+	pav_now = en7571_info(priv, EN7571_SELECT_PAV_NOW);
+	pav_delta = (s32)pav_cal - (s32)pav_now;
+
+	if (pav_delta < 0)
+		iav_target = priv->iav_linkup_now - 4;
+	else if (pav_delta > 0)
+		iav_target = priv->iav_linkup_now + 4;
+	else
+		iav_target = priv->iav_linkup_now;
+
+	if (priv->iav_linkup_now < 0)
+		iav_target = priv->iav_linkup_now + 0x80;
+
+	ibias_target = en7571_ibias_transfer(priv, iav_target);
+	ibias_hys = en7571_ibias_hysteresis(priv, ibias_target, pav_delta,
+					    &need_crossing);
+
+	if (need_crossing) {
+		en7571_cross_ibias(priv, ibias_hys);
+		priv->cross_cnt_ibias++;
+	} else {
+		en7571_change_ibias(priv, ibias_hys);
+	}
+
+	priv->ibias_linkup_now = ibias_hys;
+	priv->ibias_now = ibias_hys;
+	en7571_iavg_transfer(priv);
+}
+
+/*
+ * 30 s software temperature-compensation (OPKT) loop for E3-patched open-loop
+ * O5 operation: computes compensated Imod from Iav deviation and updates P1
+ * DAC with 8-bit MSB crossing hysteresis.
+ */
+void en7571_opkt(struct en7571_priv *priv)
+{
+	u32 iav_imod = lddla_flash_read(&priv->lddla, EN7571_FL_IAV_IMOD);
+	u32 kt_flash = lddla_flash_read(&priv->lddla, EN7571_FL_KT);
+	u32 iav_cal, imod_cal, factor_ht, factor_lt, imod_hys;
+	s32 ratio_now, iav_delta, imod_target = 0;
+	s64 num;
+	bool need_crossing = false;
+
+	if (!priv->link_up_state || iav_imod == EN7571_FLASH_ERASED)
+		return;
+
+	iav_cal = (iav_imod & EN7571_FL_IAV_MASK) >> 16;
+	if (!iav_cal)
+		return;
+	imod_cal = iav_imod & EN7571_FL_IMOD_MASK;
+
+	if (kt_flash == EN7571_FLASH_ERASED)
+		kt_flash = EN7571_FL_KT_DEFAULT;
+	factor_ht = kt_flash & 0xffff;
+	factor_lt = (kt_flash >> 16) & 0xffff;
+
+	ratio_now = (100 * priv->iav_linkup_now) / (s32)iav_cal - 100;
+	iav_delta = priv->iav_linkup_now - (s32)iav_cal;
+
+	if (ratio_now >= 0) {
+		if (priv->kt == EN7571_KT_ENHANCED) {
+			num = (s64)imod_cal *
+			      (0x400LL + (s64)ratio_now * factor_ht);
+			imod_target = num > 0 ? (s32)(num >> 12) : 0;
+		} else {
+			num = (s64)imod_cal *
+			      (0x20000LL + (s64)iav_delta * factor_ht);
+			imod_target = num > 0 ? (s32)(num >> 17) : 0;
+		}
+	} else {
+		if (priv->kt == EN7571_KT_NORMAL) {
+			num = (s64)imod_cal *
+			      (0x20000LL + (s64)iav_delta * factor_lt);
+			imod_target = num > 0 ? (s32)(num >> 17) : 0;
+		} else if (priv->kt == EN7571_KT_INVERSE) {
+			num = (s64)imod_cal *
+			      (0x20000LL - (s64)iav_delta * factor_lt);
+			imod_target = num > 0 ? (s32)(num >> 17) : 0;
+		} else if (priv->kt == EN7571_KT_ENHANCED) {
+			num = (s64)imod_cal *
+			      (0x400LL + (s64)ratio_now * factor_lt);
+			imod_target = num > 0 ? (s32)(num >> 12) : 0;
+		}
+	}
+
+	imod_hys = en7571_imod_hysteresis(priv->imod_linkup_now, imod_target,
+					  &need_crossing);
+
+	if (need_crossing) {
+		en7571_cross_imod(priv, imod_hys);
+		priv->cross_cnt_imod++;
+	} else {
+		en7571_change_imod(priv, imod_hys);
+	}
+
+	priv->imod_linkup_now = imod_hys;
+	priv->imod_now = imod_hys;
+	en7571_iavg_transfer(priv);
 }
 
 /* --- Single-closed / open-loop (LUT) modes --- */

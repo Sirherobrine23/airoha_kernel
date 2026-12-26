@@ -811,6 +811,24 @@ int bob_tx_timing_calibrate(struct bob_device *bob)
 }
 EXPORT_SYMBOL_GPL(bob_tx_timing_calibrate);
 
+int bob_set_link_state(struct bob_device *bob, bool up)
+{
+	int ret = -EOPNOTSUPP;
+
+	if (!bob)
+		return -EINVAL;
+
+	mutex_lock(&bob->op_lock);
+	if (!bob->registered)
+		ret = -ENODEV;
+	else if (bob->ops->set_link_state)
+		ret = bob->ops->set_link_state(bob, up);
+	mutex_unlock(&bob->op_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(bob_set_link_state);
+
 int bob_set_apd_enable(struct bob_device *bob, bool enable)
 {
 	int ret = -EOPNOTSUPP;

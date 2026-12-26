@@ -54,11 +54,11 @@ int en7571_detect(struct en7571_priv *priv)
 		return 0;
 
 	/*
-	 * Every detected part is treated as silicon rev 2 once
-	 * id1==0x03 && id2>=0x03; the rev-2 burst / Imod paths are therefore
-	 * always taken.
+	 * Every detected part is treated as silicon rev 2 ("E3 patched") once
+	 * id1==0x03 && id2>=0x03, matching vendor en7571_EN7571_detection().
 	 */
 	priv->ver = 2;
+	priv->sys_mode = 0;
 	return 1;
 }
 
@@ -210,9 +210,9 @@ int en7571_init(struct en7571_priv *priv)
 	priv->lddla.ready = true;
 
 	dev_info(priv->lddla.dev,
-		 "EN7571 initialised (TX loop not started until enabled): %s, rev %d, KT%d, DDMI%d\n",
+		 "EN7571 initialised (TX loop not started until enabled): %s, rev %d (sys_mode=%d), KT%d, DDMI%d\n",
 		 priv->lddla.pon_mode == EN7571_PON_GPON ? "GPON" : "EPON",
-		 priv->ver, priv->kt, priv->internal_ddmi);
+		 priv->ver, priv->sys_mode, priv->kt, priv->internal_ddmi);
 	return 0;
 
 invalid_bob:
@@ -277,13 +277,34 @@ void en7571_tick(struct en7571_priv *priv)
 		}
 	}
 
-	if (priv->scl || priv->dol) {
-		/* Open-loop / single-closed-loop: track the bias/mod LUT. */
-		if (c % EN7571_SWKT_PERIOD == EN7571_SWKT_PERIOD - 3)
-			en7571_lut_tracking(priv);
-	} else if (priv->kt != EN7571_KT_OFF) {
-		/* Temperature-compensation (KT) runs every tick while up. */
-		en7571_swkt(priv);
+	if (priv->sys_mode != 0 || priv->pattern_enabled) {
+		if (priv->scl || priv->dol) {
+			/* Open-loop / single-closed-loop: track bias/mod LUT. */
+			if (c % EN7571_SWKT_PERIOD == EN7571_SWKT_PERIOD - 3)
+				en7571_lut_tracking(priv);
+		} else if (priv->kt != EN7571_KT_OFF) {
+			/* Legacy KT runs every tick while up. */
+			en7571_swkt(priv);
+		}
+	} else {
+		/*
+		 * E3-patched rev-2 mode (sys_mode == 0): hold converged DAC
+		 * currents in open-loop once O5 traffic is up and track Pav
+		 * (1 Hz) and KT/Imod (30 s) in software with MSB hysteresis.
+		 */
+		if (priv->scl || priv->dol) {
+			if (c % EN7571_OPKT_PERIOD == EN7571_OPKT_PERIOD - 3)
+				en7571_lut_tracking(priv);
+		} else {
+			en7571_is_link_status_change(priv);
+
+			if (c % EN7571_OPKT_PERIOD == EN7571_OPKT_PERIOD - 3) {
+				if (priv->kt != EN7571_KT_OFF)
+					en7571_opkt(priv);
+			} else if (priv->pav_loop) {
+				en7571_pavg_close_loop(priv);
+			}
+		}
 	}
 
 	priv->cnt++;
@@ -368,6 +389,16 @@ static int en7571_op_tx_timing_calibrate(struct airoha_lddla *lddla)
 		container_of(lddla, struct en7571_priv, lddla);
 
 	return en7571_tgen_calibrate(priv);
+}
+
+static void en7571_op_set_link_state(struct airoha_lddla *lddla, bool up)
+{
+	struct en7571_priv *priv =
+		container_of(lddla, struct en7571_priv, lddla);
+
+	WRITE_ONCE(priv->traffic_up, up);
+	if (!up)
+		atomic_set(&priv->traffic_dropped, 1);
 }
 
 #define EN7571_MAX_ROGUE_REARMS		3
@@ -503,10 +534,14 @@ static void en7571_op_diag(struct airoha_lddla *lddla, struct seq_file *s)
 	lddla_rd32(lddla, EN7571_SAFE_PROTECT, &safe);
 
 	seq_printf(s, "version:     %d\n", EN7571_VERSION);
-	seq_printf(s, "silicon rev: %d\n", priv->ver);
-	seq_printf(s, "loop:        %s\n",
-		   priv->scl ? "single-closed" : priv->dol ? "open" : "dual-closed");
-	seq_printf(s, "kt:          %d (erc=%d)\n", priv->kt, priv->erc);
+	seq_printf(s, "silicon rev: %d (sys_mode=%d)\n",
+		   priv->ver, priv->sys_mode);
+	seq_printf(s, "loop:        %s (traffic_up=%u open_loop_o5=%u)\n",
+		   priv->scl ? "single-closed" : priv->dol ? "open" : "dual-closed",
+		   READ_ONCE(priv->traffic_up), priv->link_up_state);
+	seq_printf(s, "kt:          %d (erc=%d, cross_ibias=%u cross_imod=%u)\n",
+		   priv->kt, priv->erc, priv->cross_cnt_ibias,
+		   priv->cross_cnt_imod);
 	seq_printf(s, "ddmi mod:    0x%04x\n", en7571_mod_ddmi(priv));
 	seq_printf(s, "ic_temp:     %d.%03d degC\n",
 		   priv->ic_temp_mc / 1000, abs(priv->ic_temp_mc % 1000));
@@ -559,6 +594,7 @@ static const struct airoha_lddla_ops en7571_ops = {
 	.tx_enable = en7571_op_tx_enable,
 	.tx_rearm = en7571_op_tx_rearm,
 	.tx_timing_calibrate = en7571_op_tx_timing_calibrate,
+	.set_link_state = en7571_op_set_link_state,
 	.set_mode = en7571_op_set_mode,
 };
 
@@ -571,6 +607,8 @@ static void en7571_set_defaults(struct en7571_priv *priv)
 	priv->lddla.pon_mode = EN7571_PON_UNKNOWN;
 	priv->internal_ddmi = EN7571_DDMI_ON;
 	priv->ver = 1;
+	priv->sys_mode = 1;
+	priv->pav_loop = 1;
 	priv->cross = 1;
 	priv->kt = EN7571_KT_OFF;
 	priv->t_apd = EN7571_T_APD_DEFAULT;
