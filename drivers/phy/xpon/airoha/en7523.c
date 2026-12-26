@@ -6,6 +6,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/sizes.h>
 
@@ -39,9 +40,14 @@
 #define EN7523_PMA_SYS_CTRL1_ALL_TX_RST	BIT(26)
 #define EN7523_PMA_SYS_CTRL1_ALL_RX_RST	BIT(27)
 #define EN7523_PMA_KBAND_4614		0x4614
+#define EN7523_PMA_KBAND_4614_CDR_DIS	BIT(26)
 #define EN7523_PMA_FREQ_4618		0x4618
 #define EN7523_PMA_KBAND_461C		0x461c
 #define EN7523_PMA_KBAND_4620		0x4620
+#define EN7523_PMA_KBAND_4620_CDR_EN	BIT(20)
+#define EN7523_SERDES_BEN_FORCE_MASK	GENMASK(31, 28)
+#define EN7523_SERDES_BEN_FORCE_OFF	BIT(28)
+#define EN7523_SERDES_BEN_FORCE_ON	(BIT(29) | BIT(28))
 
 #define EN7523_NCPO_GPON_25M		0x63886595
 #define EN7523_NCPO_GPON_40M		0x3e353f7c
@@ -55,6 +61,7 @@ struct en7523_xpon_phy_priv {
 	struct regmap *chip_scu;
 	bool xtal_40m;
 	u32 ncpo_online;
+	u32 trans_invert;
 };
 
 static bool en7523_xpon_phy_is_xtal_40m(struct airoha_xpon_phy *priv)
@@ -139,17 +146,20 @@ airoha_xpon_phy_configure_integrated_pma(struct airoha_xpon_phy *priv)
 	struct en7523_xpon_phy_priv *ep = priv->soc_priv;
 	bool gpon = priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON;
 	bool xtal_40m = en7523_xpon_phy_is_xtal_40m(priv);
+	u32 invert = ep ? ep->trans_invert : XPON_SETTING_RX_SD_INV;
 	u32 ncpo, val;
 
 	if (ep)
 		ep->xtal_40m = xtal_40m;
 
 	/*
-	 * Transceiver polarity bits (matching phy_xpon_trans_val = 0x14f for
-	 * EN7571): PMA RX-SD and SerDes burst-enable polarity.
+	 * Transceiver polarity bits: PMA RX-SD and SerDes burst-enable
+	 * polarity mirror XPON_SETTING_RX_SD_INV / XPON_SETTING_BURST_EN_INV.
 	 */
-	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL0, BIT(29), BIT(29));
-	airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL0, BIT(24), 0);
+	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL0, BIT(29),
+			    (invert & XPON_SETTING_RX_SD_INV) ? BIT(29) : 0);
+	airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL0, BIT(24),
+			    (invert & XPON_SETTING_BURST_EN_INV) ? BIT(24) : 0);
 
 	airoha_xpon_phy_rmw(priv, EN7523_PMA_TDC_FLT1,
 			    EN7523_PMA_TDC_FLT1_GPON_SEL,
@@ -194,7 +204,6 @@ airoha_xpon_phy_configure_integrated_pma(struct airoha_xpon_phy *priv)
 	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL12, BIT(16), BIT(16));
 	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL0, BIT(28), 0);
 	airoha_xpon_phy_write(priv, XPON_SERDES_CTRL18, 0x00000002);
-	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL8, GENMASK(11, 0), 0x101);
 	if (xtal_40m)
 		airoha_xpon_phy_write(priv, EN7523_PMA_TDC_FLT0, 0x00000304);
 	airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL0, BIT(0), BIT(0));
@@ -224,15 +233,16 @@ airoha_xpon_phy_configure_integrated_pma(struct airoha_xpon_phy *priv)
 	mdelay(1);
 
 	/*
-	 * Program the integrated-PMA EN7571 values before resetting the xPON
-	 * PLL and counters. The vendor EN7523/EN7528 sequence relies on these
-	 * values being present when the reset is released. Resetting first can
-	 * make the initial power-on miss PHY_READY.
+	 * Program the integrated-PMA transceiver values before resetting the
+	 * xPON PLL and counters. The vendor EN7523/EN7528 sequence relies on
+	 * these values being present when the reset is released. Resetting
+	 * first can make the initial power-on miss PHY_READY.
 	 */
 	airoha_xpon_phy_write(priv, XPON_TDCSET2, XPON_TDCSET2_EN7571);
 	airoha_xpon_phy_write(priv, XPON_GPON_DELIMITER_GUARD,
 			      XPON_GPON_DELIMITER_DEFAULT);
-	airoha_xpon_phy_write(priv, XPON_SETTING, XPON_SETTING_EN7571);
+	val = (ECONET_XPON_SETTING_EN757X & ~XPON_SETTING_INV_MASK) | invert;
+	airoha_xpon_phy_write(priv, XPON_SETTING, val);
 
 	/* Reset the PLL and counters only after all mode-dependent values have
 	 * been programmed, matching the vendor bring-up order.
@@ -266,6 +276,7 @@ static int airoha_en7523_xpon_phy_probe(struct airoha_xpon_phy *priv,
 {
 	struct en7523_xpon_phy_priv *ep;
 	struct regmap *chip_scu;
+	bool rx_sd_normal;
 
 	ep = devm_kzalloc(priv->dev, sizeof(*ep), GFP_KERNEL);
 	if (!ep)
@@ -274,6 +285,19 @@ static int airoha_en7523_xpon_phy_probe(struct airoha_xpon_phy *priv,
 	chip_scu = syscon_regmap_lookup_by_compatible("airoha,chip-scu");
 	if (!IS_ERR(chip_scu))
 		ep->chip_scu = chip_scu;
+
+	/*
+	 * Preserve EN7571's active-low RX-SD default (XPON_SETTING = 0x14f)
+	 * when no explicit polarity override is present in DT, while allowing
+	 * EN7570 and active-high transceivers to opt into 0x10f via
+	 * rx-sd-normal / airoha,rx-sd-normal and honoring all invert flags.
+	 */
+	ep->trans_invert = priv->trans_invert;
+	rx_sd_normal = device_property_read_bool(priv->dev, "rx-sd-normal") ||
+		       device_property_read_bool(priv->dev,
+						 "airoha,rx-sd-normal");
+	if (!rx_sd_normal)
+		ep->trans_invert |= XPON_SETTING_RX_SD_INV;
 
 	priv->soc_priv = ep;
 	return 0;
@@ -359,15 +383,55 @@ static void en7523_xpon_phy_reset_rx(struct airoha_xpon_phy *priv)
 	airoha_xpon_phy_write(priv, XPON_PHYSET3, val);
 }
 
+static int en7523_xpon_phy_set_tx_calibration_mode(struct airoha_xpon_phy *priv,
+						   bool enable)
+{
+	u32 val;
+
+	if (enable) {
+		/*
+		 * Mirror vendor en7571_TGEN()/mt7570_TGEN(): disable CDR
+		 * lock-to-data, assert internal SerDes BEN, and drive PRBS23
+		 * while the BoB sweeps T0C/T1C (optical TX stays gated off).
+		 */
+		airoha_xpon_phy_rmw(priv, EN7523_PMA_KBAND_4620,
+				    EN7523_PMA_KBAND_4620_CDR_EN,
+				    EN7523_PMA_KBAND_4620_CDR_EN);
+		airoha_xpon_phy_rmw(priv, EN7523_PMA_KBAND_4614,
+				    EN7523_PMA_KBAND_4614_CDR_DIS,
+				    EN7523_PMA_KBAND_4614_CDR_DIS);
+		airoha_xpon_phy_rmw(priv, XPON_SERDES_BEN_CTRL,
+				    EN7523_SERDES_BEN_FORCE_ON,
+				    EN7523_SERDES_BEN_FORCE_ON);
+		airoha_xpon_phy_write(priv, XPON_BISTCTL_LOOPBACK_SEL,
+				      XPON_BIST_PRBS23);
+		airoha_xpon_phy_write(priv, XPON_BISTCTL_PRBS_TX_EN, 1);
+	} else {
+		airoha_xpon_phy_write(priv, XPON_BISTCTL_PRBS_TX_EN, 0);
+		airoha_xpon_phy_write(priv, XPON_BISTCTL_LOOPBACK_SEL, 0);
+		val = airoha_xpon_phy_read(priv, XPON_SERDES_BEN_CTRL) &
+		      ~EN7523_SERDES_BEN_FORCE_MASK;
+		airoha_xpon_phy_write(priv, XPON_SERDES_BEN_CTRL,
+				      val | EN7523_SERDES_BEN_FORCE_OFF);
+		airoha_xpon_phy_write(priv, XPON_SERDES_BEN_CTRL, val);
+		airoha_xpon_phy_rmw(priv, EN7523_PMA_KBAND_4614,
+				    EN7523_PMA_KBAND_4614_CDR_DIS, 0);
+	}
+
+	return 0;
+}
+
 static const struct airoha_xpon_phy_soc_data airoha_en7523_xpon_phy_data = {
 	.name = "EN7523",
 	/* Same latch/read/clear sequence in the stock phy_bip_counter(). */
 	.has_gpon_bip = true,
+	.needs_tx_calib = true,
 	.min_size = 0x480c,
 	.gpon_bit_delay_reg = XPON_GPON_TX_BIT_DELAY,
 	.gpon_bit_delay_mask = XPON_GPON_TX_BIT_DELAY_MASK,
 	.has_integrated_pma = true,
 	.probe = airoha_en7523_xpon_phy_probe,
+	.set_tx_calibration_mode = en7523_xpon_phy_set_tx_calibration_mode,
 	.complete_ready = en7523_xpon_phy_complete_ready,
 	.reset_rx = en7523_xpon_phy_reset_rx,
 	.configure = airoha_en7523_xpon_phy_configure,

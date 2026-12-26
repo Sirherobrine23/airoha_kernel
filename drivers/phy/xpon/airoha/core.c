@@ -382,7 +382,7 @@ static int airoha_xpon_phy_op_set_tx_mode(struct xpon_phy *xphy,
 	if (mode != XPON_PHY_TX_BURST && mode != XPON_PHY_TX_CALIB_PRBS)
 		return -EOPNOTSUPP;
 
-	if (!airoha_xpon_phy_gpon_active(priv))
+	if (!priv->initialized || !READ_ONCE(priv->powered))
 		return -EHOSTDOWN;
 
 	enable = (mode == XPON_PHY_TX_CALIB_PRBS);
