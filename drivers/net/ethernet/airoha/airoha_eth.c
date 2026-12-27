@@ -3506,6 +3506,7 @@ static void airoha_qdma_init_qos_stats(struct airoha_qdma *qdma)
 static int airoha_qdma_modern_hw_init(struct airoha_qdma *qdma)
 {
 	bool compact_irq = airoha_qdma_irq_reg_count(qdma) == 2;
+	u32 glb_cfg;
 	int i;
 
 	/* Status words are shared by the four IRQ output banks. */
@@ -3572,15 +3573,17 @@ static int airoha_qdma_modern_hw_init(struct airoha_qdma *qdma)
 		}
 	}
 
-	airoha_qdma_wr(qdma, REG_QDMA_GLOBAL_CFG,
-		       FIELD_PREP(GLOBAL_CFG_DMA_PREFERENCE_MASK, 3) |
-		       GLOBAL_CFG_CPU_TXR_RR_MASK |
-		       GLOBAL_CFG_PAYLOAD_BYTE_SWAP_MASK |
-		       GLOBAL_CFG_MULTICAST_MODIFY_FP_MASK |
-		       GLOBAL_CFG_MULTICAST_EN_MASK |
-		       GLOBAL_CFG_IRQ0_EN_MASK | GLOBAL_CFG_IRQ1_EN_MASK |
-		       GLOBAL_CFG_TX_WB_DONE_MASK |
-		       FIELD_PREP(GLOBAL_CFG_MAX_ISSUE_NUM_MASK, 2));
+	glb_cfg = FIELD_PREP(GLOBAL_CFG_DMA_PREFERENCE_MASK, 3) |
+		  GLOBAL_CFG_CPU_TXR_RR_MASK |
+		  GLOBAL_CFG_PAYLOAD_BYTE_SWAP_MASK |
+		  GLOBAL_CFG_IRQ0_EN_MASK | GLOBAL_CFG_IRQ1_EN_MASK |
+		  GLOBAL_CFG_TX_WB_DONE_MASK |
+		  FIELD_PREP(GLOBAL_CFG_MAX_ISSUE_NUM_MASK, 2);
+	/* On EN7523, vendor firmware only enables QDMA multicast on QDMA0 (LAN). */
+	if (!airoha_is(qdma->eth, 7523) || qdma->id == 0)
+		glb_cfg |= GLOBAL_CFG_MULTICAST_MODIFY_FP_MASK |
+			   GLOBAL_CFG_MULTICAST_EN_MASK;
+	airoha_qdma_wr(qdma, REG_QDMA_GLOBAL_CFG, glb_cfg);
 
 	airoha_qdma_init_qos(qdma);
 
@@ -3588,12 +3591,17 @@ static int airoha_qdma_modern_hw_init(struct airoha_qdma *qdma)
 	airoha_qdma_set_rx_coalesce(qdma);
 
 	/* EN7523: block on congestion; dropping costs TCP retransmits. */
-	if (airoha_is(qdma->eth, 7523))
+	if (airoha_is(qdma->eth, 7523)) {
 		airoha_qdma_clear(qdma, REG_TXQ_CNGST_CFG,
 				  TXQ_CNGST_DROP_EN | TXQ_CNGST_DEI_DROP_EN);
-	else
+		airoha_qdma_rmw(qdma, REG_QOS_AGING_CFG,
+				QOS_AGING_EN_MASK | QOS_AGING_METHOD_MASK |
+				QOS_AGING_FAST_REPLACE_MASK,
+				QOS_AGING_EN_MASK | QOS_AGING_FAST_REPLACE_MASK);
+	} else {
 		airoha_qdma_set(qdma, REG_TXQ_CNGST_CFG,
 				TXQ_CNGST_DROP_EN | TXQ_CNGST_DEI_DROP_EN);
+	}
 	airoha_qdma_init_qos_stats(qdma);
 
 	return 0;
@@ -3863,14 +3871,14 @@ static int airoha_qdma_init_hfwd(struct airoha_qdma *qdma)
 				FIELD_PREP(FWD_DSCP_LOW_THR_MASK,
 					   airoha_qdma_fwd_threshold(qdma)));
 
-		/* AN7552 clears LMGR_SRAM_MODE_MASK to use DRAM mode. */
+		/* EN7523 and AN7552 store HWFWD descriptors in DRAM (LMGR_SRAM_MODE=0). */
 		lmgr_reg = REG_LMGR_INIT_CFG;
 		airoha_qdma_rmw(qdma, lmgr_reg,
 				LMGR_INIT_START | LMGR_SRAM_MODE_MASK |
 				HW_FWD_DESC_NUM_MASK,
 				FIELD_PREP(HW_FWD_DESC_NUM_MASK, num_desc) |
 				LMGR_INIT_START |
-				(airoha_is(qdma->eth, 7552) ?
+				(airoha_is(qdma->eth, 7523, 7552) ?
 				 0 : LMGR_SRAM_MODE_MASK));
 	}
 
