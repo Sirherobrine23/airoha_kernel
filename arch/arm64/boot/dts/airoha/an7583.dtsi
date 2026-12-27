@@ -808,6 +808,8 @@
 					  "wdt4", "wdt5", "wdt6", "wdt7", "wlan0",
 					  "wlan1", "wlan2", "wlan3", "wlan4", "wlan5";
 
+			airoha,scu = <&scuclk>;
+
 			memory-region = <&npu_binary>;
 			memory-region-names = "binary";
 
