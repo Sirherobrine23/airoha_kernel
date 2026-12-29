@@ -70,6 +70,7 @@ config AIROHA_XPON
 	depends on MFD_SYSCON
 	depends on PTP_1588_CLOCK_OPTIONAL
 	imply BOB
+	select CRYPTO_LIB_AES
 	select XPON_PHY_AIROHA
 	select XPON
 	select XPON_OMCI

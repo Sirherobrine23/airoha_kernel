@@ -564,9 +564,11 @@ struct airoha_foe_mac_info {
 #define AIROHA_FOE_IB2_DSCP			GENMASK(31, 24)
 #define AIROHA_FOE_IB2_PORT_AG			GENMASK(23, 13)
 #define AIROHA_FOE_IB2_PCP			BIT(12)
+#define EN7580_AIROHA_FOE_IB2_PCP		BIT(11)
 #define AIROHA_FOE_IB2_MULTICAST		BIT(11)
 #define EN7580_AIROHA_FOE_IB2_MULTICAST		BIT(10)
 #define AIROHA_FOE_IB2_FAST_PATH		BIT(10)
+#define EN7580_AIROHA_FOE_IB2_FAST_PATH		BIT(9)
 #define AIROHA_FOE_IB2_PSE_QOS			BIT(9)
 #define EN7580_AIROHA_FOE_IB2_PSE_QOS		BIT(8)
 #define AIROHA_FOE_IB2_PSE_PORT			GENMASK(8, 5)
@@ -1091,8 +1093,14 @@ struct xpon_vlan_rule {
 	__be16 inner_tpid;
 	u16 inner_tci;
 	u16 inner_tci_mask;
+	__be16 new_inner_tpid;
+	u16 new_inner_tci;
+	u16 new_inner_tci_mask;
+	u8 pop_tags;
 	u8 tag_mode;
 	bool drop;
+	bool push_outer;
+	bool push_inner;
 };
 
 struct xpon_vlan_config {
@@ -1103,6 +1111,7 @@ struct xpon_vlan_config {
 	struct xpon_vlan_rule upstream;
 	struct xpon_vlan_rule downstream;
 	bool downstream_valid;
+	bool downstream_only;
 };
 
 struct airoha_xpon_oam_handler {
@@ -1227,6 +1236,11 @@ struct airoha_xpon_vlan_undo {
 	__wsum csum;
 	u8 ip_summed;
 	bool accelerated;
+	u8 orig_tags;
+	__be16 orig_tpid[2];
+	u16 orig_tci[2];
+	u8 popped;
+	u8 pushed;
 };
 
 struct airoha_xpon_vlan_packet {
@@ -1558,6 +1572,7 @@ struct airoha_eth {
 	unsigned long state;
 	void __iomem *fe_regs;
 	void __iomem *gdmp_regs; /* use gdmp to expand pse buffer */
+	spinlock_t pse_lock;
 
 	struct airoha_npu __rcu *npu;
 
@@ -1780,8 +1795,26 @@ int airoha_eth_xpon_replace_vlan(struct net_device *netdev,
 				 const struct xpon_vlan_config *config);
 int airoha_eth_xpon_delete_vlan(struct net_device *netdev, u32 cookie);
 void airoha_eth_xpon_retire_all(struct net_device *netdev);
+#define REG_TXQ_CNGST_CHAN_NONBLOCKING	0x1030
+
 int airoha_eth_xpon_retire_channel(struct net_device *netdev,
 				   unsigned int channel);
+int airoha_eth_set_xpon_tcont_channel(struct net_device *netdev,
+				      unsigned int channel, bool enable);
+int airoha_eth_xpon_set_epon_fec_mode(struct net_device *netdev, u16 llid_idx,
+				      bool enable, bool is_10g_10g);
+int airoha_eth_xpon_set_epon_fec(struct net_device *netdev, u16 llid_idx,
+				 bool enable);
+void airoha_ppe_xpon_purge_channel(struct airoha_eth *eth,
+				   unsigned int channel);
+int airoha_fe_set_pse_oq_rsv(struct airoha_eth *eth,
+			     u32 port, u32 queue, u32 val);
+int airoha_qdma_set_xpon_tcont_qos(struct net_device *netdev,
+				   const struct xpon_tcont_qos *qos);
+int airoha_qdma_set_xpon_tcont_trtcm(struct net_device *netdev,
+				     const struct xpon_tcont_trtcm *trtcm);
+int airoha_qdma_set_xpon_queue_drop(struct net_device *netdev,
+				    const struct xpon_queue_drop_cfg *cfg);
 int airoha_eth_register_xdsl(struct net_device *netdev,
 			     const struct airoha_xdsl_link_ops *ops,
 			     void *priv);
@@ -1821,6 +1854,7 @@ int airoha_gdm_xpon_start(struct airoha_gdm_dev *dev);
 void airoha_gdm_xpon_stop(struct airoha_gdm_dev *dev);
 int airoha_qdma_set_gpon_dba_report(struct net_device *netdev,
 				    int channel, bool enable);
+int airoha_qdma_set_tx_prio_sched(struct net_device *dev, int channel);
 int econet_validate_xpon_gdm2(struct net_device *netdev,
 			      struct airoha_gdm_dev **gdm);
 int airoha_validate_xpon_gdm2(struct net_device *netdev,

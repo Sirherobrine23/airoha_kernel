@@ -136,27 +136,42 @@ static void airoha_eth_update_gpon_pse_buf(struct airoha_gdm_dev *dev,
 					   unsigned int active_channels)
 {
 	struct airoha_qdma *qdma = &dev->eth->qdma[1];
+	bool double_buf = airoha_is(dev->eth, 7581, 7583);
 	u32 chan_thr, total_thr, val;
 
+	if (!qdma->regs || !airoha_is(dev->eth, 7523, 7552, 7581, 7583))
+		return;
+
 	/* gpon_init_qdma_tx_buff() starts with conservative thresholds while
-	 * only the implicit ONU-ID T-CONT exists. xpon_reset_qdma_tx_buf()
-	 * expands them after service T-CONTs have been provisioned.
+	 * only the implicit ONU-ID T-CONT exists on 1G SoCs.
+	 * xpon_reset_qdma_tx_buf() expands them after service T-CONTs/LLIDs
+	 * are provisioned, with 2x budget on AN7581/AN7583.
 	 */
-	if (active_channels <= 1) {
+	if (active_channels <= 1 && !double_buf) {
 		chan_thr = EN7523_GPON_PSE_BUF_INIT_CHAN_THR;
 		total_thr = EN7523_GPON_PSE_BUF_INIT_TOTAL_THR;
-	} else if (active_channels <= EN7523_GPON_PSE_BUF_FEW_CHAN_MAX) {
-		chan_thr = EN7523_GPON_PSE_BUF_FEW_CHAN_THR;
-		total_thr = (EN7523_GPON_PSE_BUF_FEW_CHAN_THR +
-			     EN7523_GPON_PSE_BUF_CHAN_OVERHEAD - 1) *
-			    active_channels;
 	} else {
-		chan_thr = EN7523_GPON_PSE_BUF_MANY_CHAN_THR;
-		total_thr = (EN7523_GPON_PSE_BUF_MANY_CHAN_THR +
-			     EN7523_GPON_PSE_BUF_CHAN_OVERHEAD - 1) *
-			    (active_channels - 1) + 1;
+		unsigned int ch = max(active_channels, 1U);
+
+		if (ch <= EN7523_GPON_PSE_BUF_FEW_CHAN_MAX) {
+			chan_thr = double_buf ? 0x40 :
+						EN7523_GPON_PSE_BUF_FEW_CHAN_THR;
+			total_thr = (EN7523_GPON_PSE_BUF_FEW_CHAN_THR +
+				     EN7523_GPON_PSE_BUF_CHAN_OVERHEAD - 1) *
+				    ch;
+		} else {
+			chan_thr = double_buf ? 0x10 :
+						EN7523_GPON_PSE_BUF_MANY_CHAN_THR;
+			total_thr = (EN7523_GPON_PSE_BUF_MANY_CHAN_THR +
+				     EN7523_GPON_PSE_BUF_CHAN_OVERHEAD - 1) *
+				    (ch - 1) + 1;
+		}
+		if (double_buf)
+			total_thr *= 2;
 	}
 
+	chan_thr = min_t(u32, chan_thr, FIELD_MAX(PSE_BUF_CHAN_THR_MASK));
+	total_thr = min_t(u32, total_thr, FIELD_MAX(PSE_BUF_TOTAL_THR_MASK));
 	val = FIELD_PREP(PSE_BUF_CHAN_THR_MASK, chan_thr) |
 	      FIELD_PREP(PSE_BUF_TOTAL_THR_MASK, total_thr);
 	airoha_qdma_rmw(qdma, REG_PSE_BUF_USAGE_CFG1,
@@ -274,12 +289,14 @@ static void airoha_en7523_xpon_init_qdma(struct airoha_eth *eth,
 	 * n transmits via QDMA1 channel n -> GDM2 OQ n, so restore the silicon
 	 * 1:1 mapping (OQs 0..7 on PSE port 2) so per-T-CONT backpressure works.
 	 */
-	for (i = 0; i < 4; i++) {
-		u32 even = 0x40 + (i << 1);
-		u32 odd = even + 1;
+	if (airoha_is(eth, 7523)) {
+		for (i = 0; i < 4; i++) {
+			u32 even = 0x40 + (i << 1);
+			u32 odd = even + 1;
 
-		airoha_fe_wr(eth, EN7523_QDMA_FC_MAPPING(i) + 0x2000,
-			     (odd << 16) | even);
+			airoha_fe_wr(eth, EN7523_QDMA_FC_MAPPING(i) + 0x2000,
+				     (odd << 16) | even);
+		}
 	}
 
 	if (!qdma->regs || qdma->num_fwd_descs <= 0)
@@ -369,7 +386,7 @@ static int airoha_xpon_set_mode(struct net_device *netdev,
 	      fe_mode == AIROHA_XPON_FE_ITU_10G;
 	gpon_1g = fe_mode == AIROHA_XPON_FE_ITU_1G;
 
-	if (airoha_is(eth, 7523))
+	if (airoha_is(eth, 7523, 7552, 7581, 7583))
 		airoha_en7523_xpon_init_qdma(eth, qdma);
 
 	/*
@@ -396,17 +413,17 @@ static int airoha_xpon_set_mode(struct net_device *netdev,
 			      GDM_DROP_CRC_ERR_MASK);
 
 	/*
-	 * The EN7523 GPON QDMA/PSE estimator requires its threshold table.
-	 * Do not reuse those thresholds for the xpon_10g QDMA backend: the
-	 * vendor 10G stack uses channel-close status and T-CONT setup instead.
+	 * Enable the QDMA/PSE buffer estimator across EN7523/AN7552/AN7581/AN7583
+	 * for both 1G and 10G xPON modes (xpon_reset_qdma_tx_buf()).
 	 */
-	if (gpon_1g && airoha_is(eth, 7523, 7581, 7583)) {
+	if (airoha_is(eth, 7523, 7552, 7581, 7583) && qdma->regs) {
 		airoha_eth_update_gpon_pse_buf(dev, 1);
 		airoha_qdma_set(qdma, REG_PSE_BUF_USAGE_CFG,
 				PSE_BUF_ESTIMATE_EN_MASK);
-	} else
+	} else if (qdma->regs) {
 		airoha_qdma_clear(qdma, REG_PSE_BUF_USAGE_CFG,
 				  PSE_BUF_ESTIMATE_EN_MASK);
+	}
 
 	if (fe_mode == AIROHA_XPON_FE_IEEE_1G && qdma->regs) {
 		if (airoha_is(eth, 7523, 7552)) {
@@ -416,7 +433,8 @@ static int airoha_xpon_set_mode(struct net_device *netdev,
 			airoha_qdma_wr(qdma, 0x630, 0);
 			airoha_qdma_wr(qdma, 0x634, 0xcf506);
 		}
-	} else if (fe_mode == AIROHA_XPON_FE_IEEE_10G && qdma->regs) {
+	} else if (fe_mode == AIROHA_XPON_FE_IEEE_10G && qdma->regs &&
+		   !airoha_is(eth, 7580)) {
 		airoha_qdma_wr(qdma, 0x1130, 0);
 	}
 
@@ -505,7 +523,7 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 {
 	struct airoha_gdm_dev *dev;
 	enum airoha_xpon_fe_mode fe_mode;
-	bool gpon_1g, gpon_10g, ieee_10g, setup_dba;
+	bool gpon_1g, gpon_10g, ieee_1g, ieee_10g, setup_dba;
 	u32 mask;
 	int ret;
 
@@ -521,9 +539,10 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 
 	gpon_1g = fe_mode == AIROHA_XPON_FE_ITU_1G;
 	gpon_10g = fe_mode == AIROHA_XPON_FE_ITU_10G;
+	ieee_1g = fe_mode == AIROHA_XPON_FE_IEEE_1G;
 	ieee_10g = fe_mode == AIROHA_XPON_FE_IEEE_10G;
-	if (!gpon_1g && !gpon_10g && !ieee_10g)
-		return -EOPNOTSUPP;
+	if (ieee_1g && channel >= 8)
+		return -EINVAL;
 
 	setup_dba = gpon_1g && !airoha_shared_irq(dev->eth) &&
 		    !airoha_is(dev->eth, 7552);
@@ -534,6 +553,22 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 			return ret;
 	}
 
+	/*
+	 * Configure default Strict Priority (SP) scheduling across the 8 QDMA
+	 * queues of each enabled T-CONT channel (ITU-T G.988 Priority Queue).
+	 */
+	if ((gpon_1g || gpon_10g) && enable && !airoha_is_econet(dev->eth)) {
+		ret = airoha_qdma_set_tx_prio_sched(netdev, channel);
+		if (ret)
+			return ret;
+	}
+
+	/* Keep OMCC channel (0) non-blocking in QDMA congestion control (0 = ON). */
+	if ((gpon_1g || gpon_10g) && enable && channel == 0 &&
+	    !airoha_is_econet(dev->eth) && dev->eth->qdma[1].regs)
+		airoha_qdma_clear(&dev->eth->qdma[1],
+				  REG_TXQ_CNGST_CHAN_NONBLOCKING, BIT(0));
+
 	/* xpon_10g/gpon_wan.c opens/closes all eight WAN QDMA TX queues
 	 * for the T-CONT; its CDM2 HWF call is commented out in the SDK.
 	 */
@@ -543,13 +578,17 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 			return ret;
 	}
 
+	if (airoha_is(dev->eth, 7583) && channel > 5)
+		airoha_fe_set_pse_oq_rsv(dev->eth, FE_PSE_PORT_GDM2,
+					 channel, 0);
+
 	mask = BIT(channel);
-	if (ieee_10g && channel < 16)
+	if ((ieee_10g && channel < 16) || (ieee_1g && channel < 8))
 		airoha_fe_rmw(dev->eth, REG_GDM_RXCHN_EN(AIROHA_GDM2_IDX),
 			      mask, enable ? mask : 0);
 	airoha_fe_rmw(dev->eth, REG_GDM_TXCHN_EN(AIROHA_GDM2_IDX),
 		      mask, enable ? mask : 0);
-	if (gpon_1g || (ieee_10g && channel < 8))
+	if (gpon_1g || ((ieee_1g || ieee_10g) && channel < 8))
 		airoha_fe_rmw(dev->eth, REG_CDM_HWF_CHN_EN(2),
 			      mask, enable ? mask : 0);
 
@@ -560,22 +599,25 @@ static int airoha_xpon_set_tcont_channel(struct net_device *netdev,
 		/* Channel retirement is performed via retire_channel(). */
 	}
 
-	if (gpon_1g) {
+	if (!enable)
+		airoha_ppe_xpon_purge_channel(dev->eth, channel);
+
+	if (airoha_is(dev->eth, 7523, 7552, 7581, 7583)) {
 		u32 tx_channels;
 
 		tx_channels = airoha_fe_rr(dev->eth,
 					   REG_GDM_TXCHN_EN(AIROHA_GDM2_IDX));
 		airoha_eth_update_gpon_pse_buf(dev, hweight32(tx_channels));
+	}
 
-		if (setup_dba && !enable) {
-			ret = airoha_qdma_set_gpon_dba_report(netdev, channel, false);
-			if (ret)
-				return ret;
-		}
+	if (gpon_1g && setup_dba && !enable) {
+		ret = airoha_qdma_set_gpon_dba_report(netdev, channel, false);
+		if (ret)
+			return ret;
 	}
 
 	netdev_dbg(netdev, "%s channel %u %s\n",
-		   ieee_10g ? "LLID" : "T-CONT", channel,
+		   (ieee_1g || ieee_10g) ? "LLID" : "T-CONT", channel,
 		   enable ? "enabled" : "disabled");
 	return 0;
 }
@@ -888,12 +930,117 @@ static int airoha_xpon_ndev_set_mode(struct net_device *netdev,
 	return airoha_eth_set_xpon_datapath(netdev, m, true);
 }
 
+static void airoha_xpon_fill_vlan_rule(struct xpon_vlan_rule *dst,
+				       const struct xpon_vlan_match *match,
+				       const struct xpon_vlan_action *action)
+{
+	dst->tag_mode = (match->tag_count == 0) ? XPON_VLAN_UNTAGGED :
+			((match->tag_count == 2) ? XPON_VLAN_DOUBLE_TAG :
+						   XPON_VLAN_SINGLE_TAG);
+	dst->tpid = match->outer_tpid;
+	if (match->outer_vid < 4096) {
+		dst->tci |= match->outer_vid & VLAN_VID_MASK;
+		dst->tci_mask |= VLAN_VID_MASK;
+	}
+	if (match->outer_pcp < 8) {
+		dst->tci |= FIELD_PREP(VLAN_PRIO_MASK, match->outer_pcp);
+		dst->tci_mask |= VLAN_PRIO_MASK;
+	}
+	dst->inner_tpid = match->inner_tpid;
+	if (match->inner_vid < 4096) {
+		dst->inner_tci |= match->inner_vid & VLAN_VID_MASK;
+		dst->inner_tci_mask |= VLAN_VID_MASK;
+	}
+	if (match->inner_pcp < 8) {
+		dst->inner_tci |= FIELD_PREP(VLAN_PRIO_MASK, match->inner_pcp);
+		dst->inner_tci_mask |= VLAN_PRIO_MASK;
+	}
+
+	dst->drop = action->drop;
+	dst->pop_tags = action->pop_tags;
+	dst->push_outer = action->push_outer;
+	if (action->push_outer) {
+		dst->new_tpid = action->new_outer_tpid;
+		if (action->new_outer_vid < 4096) {
+			dst->new_tci |= action->new_outer_vid & VLAN_VID_MASK;
+			dst->new_tci_mask |= VLAN_VID_MASK;
+		}
+		if (action->new_outer_pcp < 8) {
+			dst->new_tci |= FIELD_PREP(VLAN_PRIO_MASK,
+						   action->new_outer_pcp);
+			dst->new_tci_mask |= VLAN_PRIO_MASK;
+		}
+	}
+	dst->push_inner = action->push_inner;
+	if (action->push_inner) {
+		dst->new_inner_tpid = action->new_inner_tpid;
+		if (action->new_inner_vid < 4096) {
+			dst->new_inner_tci |= action->new_inner_vid & VLAN_VID_MASK;
+			dst->new_inner_tci_mask |= VLAN_VID_MASK;
+		}
+		if (action->new_inner_pcp < 8) {
+			dst->new_inner_tci |= FIELD_PREP(VLAN_PRIO_MASK,
+							 action->new_inner_pcp);
+			dst->new_inner_tci_mask |= VLAN_PRIO_MASK;
+		}
+	}
+}
+
+static void airoha_xpon_invert_vlan_rule(const struct xpon_vlan_rule *up,
+					 struct xpon_vlan_rule *down)
+{
+	unsigned int in_tags = up->tag_mode == XPON_VLAN_UNTAGGED ? 0 :
+			       (up->tag_mode == XPON_VLAN_DOUBLE_TAG ? 2 : 1);
+	unsigned int out_tags = in_tags - up->pop_tags +
+				!!up->push_inner + !!up->push_outer;
+
+	memset(down, 0, sizeof(*down));
+	down->tag_mode = out_tags == 0 ? XPON_VLAN_UNTAGGED :
+			 (out_tags >= 2 ? XPON_VLAN_DOUBLE_TAG :
+					  XPON_VLAN_SINGLE_TAG);
+
+	if (up->push_outer) {
+		down->tpid = up->new_tpid ?: up->tpid;
+		down->tci = (up->tci & ~up->new_tci_mask) | up->new_tci;
+		down->tci_mask = up->tci_mask | up->new_tci_mask;
+	} else {
+		down->tpid = up->tpid;
+		down->tci = up->tci;
+		down->tci_mask = up->tci_mask;
+	}
+	if (up->push_inner) {
+		down->inner_tpid = up->new_inner_tpid ?: up->inner_tpid;
+		down->inner_tci = (up->inner_tci & ~up->new_inner_tci_mask) |
+				  up->new_inner_tci;
+		down->inner_tci_mask = up->inner_tci_mask | up->new_inner_tci_mask;
+	} else {
+		down->inner_tpid = up->inner_tpid;
+		down->inner_tci = up->inner_tci;
+		down->inner_tci_mask = up->inner_tci_mask;
+	}
+
+	down->pop_tags = (up->push_outer ? 1 : 0) + (up->push_inner ? 1 : 0);
+	if (up->pop_tags >= 1) {
+		down->push_outer = true;
+		down->new_tpid = up->tpid;
+		down->new_tci = up->tci;
+		down->new_tci_mask = up->tci_mask;
+	}
+	if (up->pop_tags >= 2) {
+		down->push_inner = true;
+		down->new_inner_tpid = up->inner_tpid;
+		down->new_inner_tci = up->inner_tci;
+		down->new_inner_tci_mask = up->inner_tci_mask;
+	}
+}
+
 static int airoha_xpon_ndev_offload_rule(struct net_device *netdev,
 					 const struct xpon_rule *rule,
 					 bool add)
 {
 	struct xpon_vlan_config vcfg = {};
 	struct airoha_xpon_service_cfg scfg = {};
+	bool has_vlan_action;
 	int ret;
 
 	if (!add) {
@@ -902,13 +1049,43 @@ static int airoha_xpon_ndev_offload_rule(struct net_device *netdev,
 		return 0;
 	}
 
+	has_vlan_action = rule->action.drop || rule->action.pop_tags ||
+			  rule->action.push_outer || rule->action.push_inner;
+
 	/*
-	 * Downstream-only rules (e.g. Multicast GEM IWTP) do not carry
-	 * upstream TX traffic and have no T-CONT; never program them into
-	 * the upstream TX classifier where they could hijack default_service.
+	 * Downstream-only rules (e.g. Multicast GEM IWTP for IPTV or
+	 * asymmetric ME 171 DS rules) do not carry upstream TX traffic and
+	 * have no T-CONT; skip the upstream TX classifier, but install the
+	 * downstream VLAN translation/drop rule.
 	 */
-	if (rule->dir == XPON_UAPI_RULE_DOWNSTREAM)
-		return 0;
+	if (rule->dir == XPON_UAPI_RULE_DOWNSTREAM) {
+		if (!has_vlan_action)
+			return 0;
+
+		vcfg.cookie = rule->id;
+		vcfg.port_id = rule->uni_id;
+		vcfg.wire_id = rule->wire_id;
+		vcfg.priority = rule->priority;
+		vcfg.downstream_only = true;
+		vcfg.downstream_valid = true;
+		airoha_xpon_fill_vlan_rule(&vcfg.downstream, &rule->match,
+					   &rule->action);
+		return airoha_eth_xpon_replace_vlan(netdev, &vcfg);
+	}
+
+	/*
+	 * Drop rules (e.g. ME 171 rm==3) must not install an upstream
+	 * GEM/T-CONT classifier entry or become default_service.
+	 */
+	if (rule->action.drop) {
+		vcfg.cookie = rule->id;
+		vcfg.port_id = rule->uni_id;
+		vcfg.wire_id = rule->wire_id;
+		vcfg.priority = rule->priority;
+		airoha_xpon_fill_vlan_rule(&vcfg.upstream, &rule->match,
+					   &rule->action);
+		return airoha_eth_xpon_replace_vlan(netdev, &vcfg);
+	}
 
 	scfg.cookie = rule->id;
 	scfg.gem_port_id = rule->wire_id;
@@ -925,35 +1102,23 @@ static int airoha_xpon_ndev_offload_rule(struct net_device *netdev,
 	if (ret)
 		return ret;
 
-	if (rule->action.drop ||
-	    (rule->action.push_outer && rule->action.new_outer_vid < 4096)) {
+	if (has_vlan_action) {
 		vcfg.cookie = rule->id;
 		vcfg.port_id = rule->uni_id;
 		vcfg.wire_id = rule->wire_id;
 		vcfg.priority = rule->priority;
-		vcfg.upstream.tag_mode = (rule->match.tag_count == 0) ?
-					 XPON_VLAN_UNTAGGED :
-					 ((rule->match.tag_count == 2) ?
-					  XPON_VLAN_DOUBLE_TAG :
-					  XPON_VLAN_SINGLE_TAG);
-		vcfg.upstream.drop = rule->action.drop;
-		if (scfg.vlan_valid) {
-			vcfg.upstream.tci = scfg.vlan_id;
-			vcfg.upstream.tci_mask = VLAN_VID_MASK;
-		}
-		if (rule->action.push_outer && rule->action.new_outer_vid < 4096) {
-			vcfg.upstream.new_tpid = rule->action.new_outer_tpid;
-			vcfg.upstream.new_tci = rule->action.new_outer_vid;
-			vcfg.upstream.new_tci_mask = VLAN_VID_MASK;
+		airoha_xpon_fill_vlan_rule(&vcfg.upstream, &rule->match,
+					   &rule->action);
+		if (rule->dir != XPON_UAPI_RULE_UPSTREAM) {
 			vcfg.downstream_valid = true;
-			vcfg.downstream.tag_mode = vcfg.upstream.tag_mode;
-			vcfg.downstream.tpid = vcfg.upstream.new_tpid;
-			vcfg.downstream.tci = vcfg.upstream.new_tci;
-			vcfg.downstream.tci_mask = vcfg.upstream.new_tci_mask;
-			vcfg.downstream.new_tci = vcfg.upstream.tci;
-			vcfg.downstream.new_tci_mask = vcfg.upstream.tci_mask;
+			airoha_xpon_invert_vlan_rule(&vcfg.upstream,
+						     &vcfg.downstream);
 		}
-		airoha_eth_xpon_replace_vlan(netdev, &vcfg);
+		ret = airoha_eth_xpon_replace_vlan(netdev, &vcfg);
+		if (ret) {
+			airoha_eth_xpon_del_service(netdev, rule->id, NULL);
+			return ret;
+		}
 	}
 	return 0;
 }
@@ -963,6 +1128,9 @@ static const struct xpon_netdev_ops airoha_xpon_netdev_ops = {
 	.data_xmit	= airoha_xpon_ndev_data_xmit,
 	.set_mode	= airoha_xpon_ndev_set_mode,
 	.offload_rule	= airoha_xpon_ndev_offload_rule,
+	.set_tcont_qos	= airoha_qdma_set_xpon_tcont_qos,
+	.set_tcont_trtcm = airoha_qdma_set_xpon_tcont_trtcm,
+	.set_queue_drop	= airoha_qdma_set_xpon_queue_drop,
 };
 
 int airoha_eth_attach_xpon(struct airoha_eth *eth,
@@ -1602,6 +1770,7 @@ static int airoha_retire_channel(struct net_device *netdev,
 
 	ret = airoha_retire_channel_hw(eth, channel);
 
+	airoha_ppe_xpon_purge_channel(eth, channel);
 	airoha_retire_txbuf_restore(eth, &txbuf);
 	airoha_fe_wr(eth, REG_CDM_HWF_CHN_EN(2), hwf);
 
@@ -1713,6 +1882,9 @@ static void airoha_retire_all(struct net_device *netdev)
 					  8 : 32);
 	else
 		airoha_retire_drop(eth, netdev);
+
+	if (airoha_is(eth, 7523, 7552, 7581, 7583))
+		airoha_eth_update_gpon_pse_buf(dev, 1);
 
 	WRITE_ONCE(dev->xpon_tx_stopped, false);
 }
@@ -2257,7 +2429,7 @@ int airoha_eth_xpon_replace_vlan(struct net_device *netdev,
 	*next = dev->xpon_vlans;
 
 	i = airoha_xpon_find_cookie(&dev->xpon_services, config->cookie);
-	if (!config->upstream.drop &&
+	if (!config->downstream_only && !config->upstream.drop &&
 	    (i < 0 || dev->xpon_services.rules[i].gem_port_id != config->wire_id))
 		ret = -ENOENT;
 
@@ -2403,4 +2575,89 @@ int airoha_eth_xpon_retire_channel(struct net_device *netdev,
 		ops->retire_channel(netdev, channel) : -EOPNOTSUPP;
 }
 EXPORT_SYMBOL_GPL(airoha_eth_xpon_retire_channel);
+
+/*
+ * Synchronize QDMA1/FE EPON FEC overhead accounting registers:
+ *   EN7528: QDMA1 0x630 (FE 0x5630) + overhead 0x634 (FE 0x5634 = 0xcf506)
+ *   EN7523/AN7552 (1G): QDMA1 0x1130 (FE 0x7130) + overhead 0x1134 = 0x010c
+ *   AN7581/AN7583: QDMA1 0x1130 only (0x1134 is QDMA_CSR_VCHNL_WEIGHT_CFG!);
+ *                  10G/10G XEPON forces 0x1130 = 0 (AN7581.c:523-531).
+ *   EN7580: neither register is touched by en7580_epon_set_llid_tx_fec().
+ */
+int airoha_eth_xpon_set_epon_fec_mode(struct net_device *netdev, u16 llid_idx,
+				      bool enable, bool is_10g_10g)
+{
+	struct airoha_gdm_dev *dev;
+	struct airoha_qdma *qdma;
+	struct airoha_eth *eth;
+	u32 reg, ovh_reg = 0, ovh_val = 0, val;
+	unsigned int max_llid;
+	unsigned long flags;
+	enum xpon_tech mode;
+
+	if (!netdev)
+		return -EINVAL;
+
+	dev = airoha_gdm_from_netdev(netdev);
+	if (!dev || !dev->eth)
+		return -ENODEV;
+
+	eth = dev->eth;
+	qdma = &eth->qdma[1];
+	if (!qdma->regs)
+		return -ENODEV;
+
+	if (airoha_is(eth, 7580))
+		return 0;
+
+	mode = READ_ONCE(dev->xpon_mode);
+	if (airoha_is(eth, 7528)) {
+		reg = 0x630;
+		ovh_reg = 0x634;
+		ovh_val = 0xcf506;
+		max_llid = 8;
+	} else if (airoha_is(eth, 7523, 7552)) {
+		reg = 0x1130;
+		if (mode == XPON_TECH_EPON) {
+			ovh_reg = 0x1134;
+			ovh_val = 0x010c;
+		}
+		max_llid = 8;
+	} else if (airoha_is(eth, 7581, 7583)) {
+		reg = 0x1130;
+		max_llid = 32;
+	} else {
+		return -EOPNOTSUPP;
+	}
+
+	if (llid_idx >= max_llid)
+		return -EINVAL;
+
+	spin_lock_irqsave(&dev->xpon_state_lock, flags);
+	if (airoha_is(eth, 7581, 7583) && mode == XPON_TECH_XEPON &&
+	    is_10g_10g) {
+		airoha_qdma_wr(qdma, reg, 0);
+	} else {
+		if (ovh_reg)
+			airoha_qdma_wr(qdma, ovh_reg, ovh_val);
+		val = airoha_qdma_rr(qdma, reg);
+		if (enable)
+			val |= BIT(llid_idx);
+		else
+			val &= ~BIT(llid_idx);
+		airoha_qdma_wr(qdma, reg, val);
+	}
+	spin_unlock_irqrestore(&dev->xpon_state_lock, flags);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(airoha_eth_xpon_set_epon_fec_mode);
+
+int airoha_eth_xpon_set_epon_fec(struct net_device *netdev, u16 llid_idx,
+				 bool enable)
+{
+	return airoha_eth_xpon_set_epon_fec_mode(netdev, llid_idx, enable,
+						 false);
+}
+EXPORT_SYMBOL_GPL(airoha_eth_xpon_set_epon_fec);
 

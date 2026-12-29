@@ -65,22 +65,47 @@ static bool airoha_xpon_vlan_overlap(const struct xpon_vlan_rule *a,
 static bool airoha_xpon_vlan_action_equal(const struct xpon_vlan_rule *a,
 					  const struct xpon_vlan_rule *b)
 {
-	return a->drop == b->drop && a->new_tpid == b->new_tpid &&
-	       a->new_tci == b->new_tci && a->new_tci_mask == b->new_tci_mask;
+	return a->drop == b->drop && a->pop_tags == b->pop_tags &&
+	       a->push_outer == b->push_outer && a->new_tpid == b->new_tpid &&
+	       a->new_tci == b->new_tci && a->new_tci_mask == b->new_tci_mask &&
+	       a->push_inner == b->push_inner &&
+	       a->new_inner_tpid == b->new_inner_tpid &&
+	       a->new_inner_tci == b->new_inner_tci &&
+	       a->new_inner_tci_mask == b->new_inner_tci_mask;
+}
+
+static unsigned int airoha_xpon_vlan_mode_tags(u8 tag_mode)
+{
+	if (tag_mode == XPON_VLAN_UNTAGGED)
+		return 0;
+	if (tag_mode == XPON_VLAN_DOUBLE_TAG)
+		return 2;
+	return 1;
 }
 
 static int airoha_xpon_vlan_check_rule(const struct xpon_vlan_rule *rule)
 {
-	if (rule->tag_mode > XPON_VLAN_UNTAGGED ||
-	    (rule->tag_mode == XPON_VLAN_UNTAGGED && !rule->drop))
+	unsigned int in_tags, out_tags;
+
+	if (rule->tag_mode > XPON_VLAN_UNTAGGED)
+		return -EOPNOTSUPP;
+
+	in_tags = airoha_xpon_vlan_mode_tags(rule->tag_mode);
+	if (rule->pop_tags > in_tags)
+		return -EINVAL;
+
+	out_tags = in_tags - rule->pop_tags + !!rule->push_inner + !!rule->push_outer;
+	if (out_tags > 2)
 		return -EOPNOTSUPP;
 
 	if ((rule->inner_tpid && !eth_type_vlan(rule->inner_tpid)) ||
-	    (rule->inner_tci & ~rule->inner_tci_mask))
+	    (rule->inner_tci & ~rule->inner_tci_mask) ||
+	    (rule->new_inner_tci & ~rule->new_inner_tci_mask))
 		return -EINVAL;
 
 	if ((rule->tpid && !eth_type_vlan(rule->tpid)) ||
-	    (rule->new_tpid && !eth_type_vlan(rule->new_tpid)))
+	    (rule->new_tpid && !eth_type_vlan(rule->new_tpid)) ||
+	    (rule->new_inner_tpid && !eth_type_vlan(rule->new_inner_tpid)))
 		return -EOPNOTSUPP;
 
 	if ((rule->tci & ~rule->tci_mask) ||
@@ -124,12 +149,14 @@ int airoha_xpon_vlan_validate(const struct xpon_vlan_config *configs, size_t cou
 	for (i = 0; i < count; i++) {
 		const struct xpon_vlan_config *a = &configs[i];
 
-		if (!a->cookie || a->wire_id >= 4096)
+		if (!a->cookie || a->wire_id >= U16_MAX)
 			return -EINVAL;
 
-		ret = airoha_xpon_vlan_check_rule(&a->upstream);
-		if (ret)
-			return ret;
+		if (!a->downstream_only) {
+			ret = airoha_xpon_vlan_check_rule(&a->upstream);
+			if (ret)
+				return ret;
+		}
 
 		if (a->downstream_valid) {
 			ret = airoha_xpon_vlan_check_rule(&a->downstream);
@@ -143,17 +170,19 @@ int airoha_xpon_vlan_validate(const struct xpon_vlan_config *configs, size_t cou
 
 			if (a->cookie == b->cookie)
 				return -EEXIST;
-		
+
 			/* pon0 has no ingress UNI metadata: never guess between UNIs. */
-			if (airoha_xpon_vlan_overlap(&a->upstream, &b->upstream) &&
+			if (!a->downstream_only && !b->downstream_only &&
+			    airoha_xpon_vlan_overlap(&a->upstream, &b->upstream) &&
 			    (a->port_id != b->port_id || a->priority == b->priority) &&
 			    (a->wire_id != b->wire_id ||
 			     !airoha_xpon_vlan_action_equal(&a->upstream, &b->upstream)))
 				return -EOPNOTSUPP;
-		
-			if (a->upstream.drop || b->upstream.drop)
+
+			if ((!a->downstream_valid && (a->downstream_only || a->upstream.drop)) ||
+			    (!b->downstream_valid && (b->downstream_only || b->upstream.drop)))
 				continue;
-		
+
 			down_a = airoha_xpon_vlan_downstream(a);
 			down_b = airoha_xpon_vlan_downstream(b);
 			if (a->wire_id == b->wire_id &&
@@ -242,7 +271,8 @@ int airoha_xpon_vlan_lookup_tags(const struct airoha_xpon_vlan_table *table,
 		const struct xpon_vlan_rule *rule;
 
 		if ((wire_id != U16_MAX && wire_id != candidate->wire_id) ||
-		    (downstream && !candidate->downstream_valid))
+		    (downstream && !candidate->downstream_valid) ||
+		    (!downstream && candidate->downstream_only))
 			continue;
 
 		rule = downstream ? &candidate->downstream : &candidate->upstream;
@@ -289,12 +319,98 @@ int airoha_xpon_vlan_select(const struct airoha_xpon_vlan_table *table,
 	return airoha_xpon_vlan_lookup_tags(table, &packet, wire_id, downstream, config);
 }
 
+static int airoha_xpon_vlan_pop_one(struct sk_buff *skb)
+{
+	u16 popped_tci;
+
+	if (skb_vlan_tag_present(skb)) {
+		__vlan_hwaccel_clear_tag(skb);
+		return 0;
+	}
+
+	skb_reset_mac_header(skb);
+	return __skb_vlan_pop(skb, &popped_tci);
+}
+
+static int airoha_xpon_vlan_push_one(struct sk_buff *skb, __be16 tpid, u16 tci)
+{
+	int ret;
+
+	/* Materialize any accelerated outer tag before inserting underneath/above. */
+	if (skb_vlan_tag_present(skb)) {
+		skb_reset_mac_header(skb);
+		ret = __vlan_insert_tag(skb, skb->vlan_proto, skb_vlan_tag_get(skb));
+		if (ret)
+			return ret;
+		__vlan_hwaccel_clear_tag(skb);
+	}
+
+	skb_reset_mac_header(skb);
+	ret = __vlan_insert_tag(skb, tpid, tci);
+	if (ret)
+		return ret;
+
+	skb->protocol = tpid;
+	if (skb->ip_summed == CHECKSUM_COMPLETE)
+		skb->ip_summed = CHECKSUM_NONE;
+	return 0;
+}
+
+static int airoha_xpon_vlan_push_inner(struct sk_buff *skb,
+				       __be16 tpid, u16 tci)
+{
+	__be16 outer_tpid;
+	u16 outer_tci;
+	int ret;
+
+	/*
+	 * If the outer tag is offloaded in skb->vlan_tci, inserting inline
+	 * places the new tag directly behind the outer tag.
+	 */
+	if (skb_vlan_tag_present(skb)) {
+		skb_reset_mac_header(skb);
+		ret = __vlan_insert_tag(skb, tpid, tci);
+		if (ret)
+			return ret;
+
+		skb->protocol = tpid;
+		if (skb->ip_summed == CHECKSUM_COMPLETE)
+			skb->ip_summed = CHECKSUM_NONE;
+		return 0;
+	}
+
+	if (!pskb_may_pull(skb, VLAN_ETH_HLEN))
+		return -EINVAL;
+
+	outer_tpid = ((const struct ethhdr *)skb->data)->h_proto;
+	if (!eth_type_vlan(outer_tpid))
+		return -EINVAL;
+
+	ret = skb_cow_head(skb, VLAN_HLEN);
+	if (ret)
+		return ret;
+
+	skb_reset_mac_header(skb);
+	ret = __skb_vlan_pop(skb, &outer_tci);
+	if (ret)
+		return ret;
+
+	ret = airoha_xpon_vlan_push_one(skb, tpid, tci);
+	if (ret) {
+		__vlan_insert_tag(skb, outer_tpid, outer_tci);
+		return ret;
+	}
+
+	return airoha_xpon_vlan_push_one(skb, outer_tpid, outer_tci);
+}
+
 int airoha_xpon_vlan_apply(struct sk_buff *skb, const struct xpon_vlan_rule *rule,
 			   struct airoha_xpon_vlan_undo *undo)
 {
 	struct airoha_xpon_vlan_packet packet;
-	__be16 tpid, new_tpid;
-	u16 tci, new_tci;
+	unsigned int i, popped = 0, pushed = 0, remaining;
+	__be16 orig_outer_tpid = 0;
+	u16 orig_outer_tci = 0, orig_inner_tci = 0;
 	int ret;
 
 	ret = airoha_xpon_vlan_read(skb, &packet);
@@ -304,39 +420,104 @@ int airoha_xpon_vlan_apply(struct sk_buff *skb, const struct xpon_vlan_rule *rul
 	if (rule->drop)
 		return -EACCES;
 
-	if (!packet.tags || packet.tags != (rule->tag_mode == XPON_VLAN_DOUBLE_TAG ? 2 : 1))
+	if (packet.tags != airoha_xpon_vlan_mode_tags(rule->tag_mode))
 		return -EINVAL;
 
-	tpid = packet.tpid[0];
-	tci = packet.tci[0];
-	new_tpid = rule->new_tpid ?: tpid;
-	new_tci = (tci & ~rule->new_tci_mask) | rule->new_tci;
-	if (!skb_vlan_tag_present(skb) && skb_ensure_writable(skb, VLAN_ETH_HLEN))
-		return -ENOMEM;
+	if (packet.tags >= 1) {
+		orig_outer_tpid = packet.tpid[0];
+		orig_outer_tci = packet.tci[0];
+	}
+	if (packet.tags >= 2)
+		orig_inner_tci = packet.tci[1];
 
 	if (undo) {
-		*undo = (struct airoha_xpon_vlan_undo) {
-			.rule.tag_mode = rule->tag_mode,
-			.rule.new_tpid = tpid,
-			.rule.new_tci = tci,
-			.rule.new_tci_mask = U16_MAX,
-			.protocol = skb->protocol,
-			.csum = skb->csum,
-			.ip_summed = skb->ip_summed,
-			.accelerated = skb_vlan_tag_present(skb),
-		};
+		memset(undo, 0, sizeof(*undo));
+		undo->protocol = skb->protocol;
+		undo->csum = skb->csum;
+		undo->ip_summed = skb->ip_summed;
+		undo->accelerated = skb_vlan_tag_present(skb);
+		undo->orig_tags = packet.tags;
+		undo->orig_tpid[0] = packet.tpid[0];
+		undo->orig_tpid[1] = packet.tpid[1];
+		undo->orig_tci[0] = packet.tci[0];
+		undo->orig_tci[1] = packet.tci[1];
 	}
 
-	if (skb_vlan_tag_present(skb)) {
-		__vlan_hwaccel_put_tag(skb, new_tpid, new_tci);
-	} else {
-		struct vlan_ethhdr *vh = (struct vlan_ethhdr *)skb->data;
+	/* Legacy in-place single/outer tag rewrite when no pop/push is requested. */
+	if (!rule->pop_tags && !rule->push_outer && !rule->push_inner) {
+		__be16 new_tpid;
+		u16 new_tci;
 
-		vh->h_vlan_proto = new_tpid;
-		vh->h_vlan_TCI = htons(new_tci);
-		if (skb->protocol == tpid)
-			skb->protocol = new_tpid;
-		/* RX may have pulled Ethernet without including it in skb->csum. */
+		if (!packet.tags)
+			return 0;
+
+		new_tpid = rule->new_tpid ?: orig_outer_tpid;
+		new_tci = (orig_outer_tci & ~rule->new_tci_mask) | rule->new_tci;
+		if (!skb_vlan_tag_present(skb) &&
+		    skb_ensure_writable(skb, VLAN_ETH_HLEN))
+			return -ENOMEM;
+
+		if (skb_vlan_tag_present(skb)) {
+			__vlan_hwaccel_put_tag(skb, new_tpid, new_tci);
+		} else {
+			struct vlan_ethhdr *vh = (struct vlan_ethhdr *)skb->data;
+
+			vh->h_vlan_proto = new_tpid;
+			vh->h_vlan_TCI = htons(new_tci);
+			if (skb->protocol == orig_outer_tpid)
+				skb->protocol = new_tpid;
+			if (skb->ip_summed == CHECKSUM_COMPLETE)
+				skb->ip_summed = CHECKSUM_NONE;
+		}
+		return 0;
+	}
+
+	for (i = 0; i < rule->pop_tags && i < packet.tags; i++) {
+		ret = airoha_xpon_vlan_pop_one(skb);
+		if (ret)
+			return ret;
+		popped++;
+	}
+
+	remaining = packet.tags - popped;
+	if (rule->push_inner) {
+		__be16 tpid = rule->new_inner_tpid ?: htons(ETH_P_8021Q);
+		u16 base = packet.tags >= 2 ? orig_inner_tci : orig_outer_tci;
+		u16 tci = (base & ~rule->new_inner_tci_mask) | rule->new_inner_tci;
+
+		if (remaining && !rule->push_outer)
+			ret = airoha_xpon_vlan_push_inner(skb, tpid, tci);
+		else
+			ret = airoha_xpon_vlan_push_one(skb, tpid, tci);
+		if (ret)
+			return ret;
+		pushed++;
+	}
+
+	if (rule->push_outer) {
+		__be16 tpid = rule->new_tpid ?:
+			      (orig_outer_tpid ?: htons(ETH_P_8021Q));
+		u16 tci = (orig_outer_tci & ~rule->new_tci_mask) | rule->new_tci;
+
+		ret = airoha_xpon_vlan_push_one(skb, tpid, tci);
+		if (ret)
+			return ret;
+		pushed++;
+	}
+
+	if (undo) {
+		undo->popped = popped;
+		undo->pushed = pushed;
+	}
+
+	if (!skb_vlan_tag_present(skb)) {
+		struct ethhdr eth_buffer;
+		const struct ethhdr *eh;
+
+		eh = skb_header_pointer(skb, 0, ETH_HLEN, &eth_buffer);
+		if (!eh)
+			return -EINVAL;
+		skb->protocol = eh->h_proto;
 		if (skb->ip_summed == CHECKSUM_COMPLETE)
 			skb->ip_summed = CHECKSUM_NONE;
 	}
@@ -347,21 +528,34 @@ int airoha_xpon_vlan_apply(struct sk_buff *skb, const struct xpon_vlan_rule *rul
 int airoha_xpon_vlan_restore(struct sk_buff *skb,
 			     const struct airoha_xpon_vlan_undo *undo)
 {
+	unsigned int cur_tags, i;
 	int ret;
 
-	if (undo->accelerated && !skb_vlan_tag_present(skb)) {
-		u16 tci;
-
-		/* Remove only the materialized outer tag; keep inner in the packet. */
-		ret = __skb_vlan_pop(skb, &tci);
-		if (!ret)
-			__vlan_hwaccel_put_tag(skb, undo->rule.new_tpid,
-					       undo->rule.new_tci);
-	} else {
-		ret = airoha_xpon_vlan_apply(skb, &undo->rule, NULL);
+	cur_tags = undo->orig_tags - undo->popped + undo->pushed;
+	for (i = 0; i < cur_tags; i++) {
+		ret = airoha_xpon_vlan_pop_one(skb);
+		if (ret)
+			return ret;
 	}
-	if (ret)
-		return ret;
+
+	if (undo->orig_tags >= 2) {
+		ret = airoha_xpon_vlan_push_one(skb, undo->orig_tpid[1],
+						undo->orig_tci[1]);
+		if (ret)
+			return ret;
+	}
+
+	if (undo->orig_tags >= 1) {
+		if (undo->accelerated) {
+			__vlan_hwaccel_put_tag(skb, undo->orig_tpid[0],
+					       undo->orig_tci[0]);
+		} else {
+			ret = airoha_xpon_vlan_push_one(skb, undo->orig_tpid[0],
+							undo->orig_tci[0]);
+			if (ret)
+				return ret;
+		}
+	}
 
 	skb->protocol = undo->protocol;
 	skb->ip_summed = undo->ip_summed;

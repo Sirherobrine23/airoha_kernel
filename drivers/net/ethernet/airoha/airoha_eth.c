@@ -4380,6 +4380,25 @@ static bool airoha_xpon_receive_data(struct airoha_gdm_dev *dev,
 				     struct sk_buff *skb, u8 channel,
 				     u16 wire_id)
 {
+	struct xpon_vlan_config config;
+	int ret = 0;
+
+	if (test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags)) {
+		spin_lock_bh(&dev->xpon_service_lock);
+		if (dev->xpon_vlans.count)
+			ret = airoha_xpon_vlan_select(&dev->xpon_vlans, skb,
+						      wire_id, true, &config);
+		spin_unlock_bh(&dev->xpon_service_lock);
+		if (ret > 0) {
+			if (config.downstream.drop ||
+			    airoha_xpon_vlan_apply(skb, &config.downstream,
+						   NULL) < 0) {
+				dev_kfree_skb_any(skb);
+				return true;
+			}
+		}
+	}
+
 	if (dev->xpon_netlink)
 		return xpon_netdev_rx_data(dev->xpon_netlink, skb, wire_id,
 					   channel);
@@ -4876,21 +4895,22 @@ static void airoha_fe_vip_setup(struct airoha_eth *eth)
 static u32 airoha_fe_get_pse_queue_rsv_pages(struct airoha_eth *eth,
 					     u32 port, u32 queue)
 {
-	// if (!airoha_is(eth, 7523))
-		airoha_fe_rmw(eth, REG_FE_PSE_QUEUE_CFG_WR,
+	u32 mask = PSE_CFG_OQ_RSV_MASK_FOR(eth);
+
+	airoha_fe_rmw(eth, REG_FE_PSE_QUEUE_CFG_WR,
 		      PSE_CFG_PORT_ID_MASK | PSE_CFG_QUEUE_ID_MASK,
 		      FIELD_PREP(PSE_CFG_PORT_ID_MASK, port) |
 		      FIELD_PREP(PSE_CFG_QUEUE_ID_MASK, queue));
 
-	return airoha_fe_get(eth, REG_FE_PSE_QUEUE_CFG_VAL,
-			     PSE_CFG_OQ_RSV_MASK);
+	return airoha_fe_rr(eth, REG_FE_PSE_QUEUE_CFG_VAL) & mask;
 }
 
 static void airoha_fe_set_pse_queue_rsv_pages(struct airoha_eth *eth,
 					      u32 port, u32 queue, u32 val)
 {
-	airoha_fe_rmw(eth, REG_FE_PSE_QUEUE_CFG_VAL, PSE_CFG_OQ_RSV_MASK,
-		      FIELD_PREP(PSE_CFG_OQ_RSV_MASK, val));
+	u32 mask = PSE_CFG_OQ_RSV_MASK_FOR(eth);
+
+	airoha_fe_rmw(eth, REG_FE_PSE_QUEUE_CFG_VAL, mask, val & mask);
 	airoha_fe_rmw(eth, REG_FE_PSE_QUEUE_CFG_WR,
 		      PSE_CFG_PORT_ID_MASK | PSE_CFG_QUEUE_ID_MASK |
 		      PSE_CFG_WR_EN_MASK | PSE_CFG_OQRSV_SEL_MASK,
@@ -4904,38 +4924,59 @@ static u32 airoha_fe_get_pse_all_rsv(struct airoha_eth *eth)
 	return airoha_fe_get(eth, REG_FE_PSE_BUF_SET, PSE_ALLRSV_MASK);
 }
 
-static int airoha_fe_set_pse_oq_rsv(struct airoha_eth *eth,
-				    u32 port, u32 queue, u32 val)
+int airoha_fe_set_pse_oq_rsv(struct airoha_eth *eth,
+			     u32 port, u32 queue, u32 val)
 {
-	u32 orig_val = airoha_fe_get_pse_queue_rsv_pages(eth, port, queue);
-	u32 tmp, all_rsv, fq_limit;
+	u32 rsv_mask = PSE_CFG_OQ_RSV_MASK_FOR(eth);
+	u32 orig_val, all_rsv, fq_limit, avail, hthd, mthd, lthd;
+	unsigned long flags;
 
+	if (port > FIELD_MAX(PSE_CFG_PORT_ID_MASK) ||
+	    queue > FIELD_MAX(PSE_CFG_QUEUE_ID_MASK))
+		return -EINVAL;
+
+	val = min(val, rsv_mask);
+
+	spin_lock_irqsave(&eth->pse_lock, flags);
+
+	orig_val = airoha_fe_get_pse_queue_rsv_pages(eth, port, queue);
 	airoha_fe_set_pse_queue_rsv_pages(eth, port, queue, val);
 
 	/* modify all rsv */
 	all_rsv = airoha_fe_get_pse_all_rsv(eth);
-	all_rsv += (val - orig_val);
+	if (val >= orig_val)
+		all_rsv = min_t(u32, all_rsv + (val - orig_val),
+				PSE_ALLRSV_MASK);
+	else
+		all_rsv = all_rsv > (orig_val - val) ?
+			  all_rsv - (orig_val - val) : 0;
 	airoha_fe_rmw(eth, REG_FE_PSE_BUF_SET, PSE_ALLRSV_MASK,
 		      FIELD_PREP(PSE_ALLRSV_MASK, all_rsv));
 
-	/* modify hthd */
+	/* modify hthd/mthd/lthd per SDK fe.c:5960-5978 */
 	fq_limit = airoha_fe_get(eth, PSE_FQ_CFG(eth), PSE_FQ_LIMIT_MASK);
-	tmp = fq_limit - all_rsv - 0x20;
-	airoha_fe_rmw(eth, REG_PSE_SHARE_USED_THD,
-		      PSE_SHARE_USED_HTHD_MASK,
-		      FIELD_PREP(PSE_SHARE_USED_HTHD_MASK, tmp));
+	avail = fq_limit > all_rsv ? fq_limit - all_rsv : 0;
+	if (airoha_is(eth, 7583)) {
+		hthd = avail > 0x100 ? avail - 0x100 : 0;
+		mthd = hthd > 0x100 ? hthd - 0x100 : 0;
+	} else {
+		hthd = avail > 0x20 ? avail - 0x20 : 0;
+		mthd = avail > 0x100 ? avail - 0x100 : 0;
+	}
+	lthd = (3 * mthd) >> 2;
 
-	tmp = fq_limit - all_rsv - 0x100;
-	airoha_fe_rmw(eth, REG_PSE_SHARE_USED_THD,
-		      PSE_SHARE_USED_MTHD_MASK,
-		      FIELD_PREP(PSE_SHARE_USED_MTHD_MASK, tmp));
-	tmp = (3 * tmp) >> 2;
+	airoha_fe_wr(eth, PSE_SHARE_USED_THD(eth),
+		     FIELD_PREP(PSE_SHARE_USED_MTHD_MASK, mthd) |
+		     FIELD_PREP(PSE_SHARE_USED_HTHD_MASK, hthd));
 	airoha_fe_rmw(eth, REG_FE_PSE_BUF_SET,
 		      PSE_SHARE_USED_LTHD_MASK,
-		      FIELD_PREP(PSE_SHARE_USED_LTHD_MASK, tmp));
+		      FIELD_PREP(PSE_SHARE_USED_LTHD_MASK, lthd));
+
+	spin_unlock_irqrestore(&eth->pse_lock, flags);
 
 	return 0;
 }
+EXPORT_SYMBOL_GPL(airoha_fe_set_pse_oq_rsv);
 
 static void airoha_fe_pse_ports_init(struct airoha_eth *eth)
 {
@@ -6940,7 +6981,8 @@ netdev_tx_t airoha_eth_xmit_xpon_data(struct net_device *netdev,
 	netdev_tx_t ret;
 	int rewritten;
 
-	if (channel >= 32 || queue >= 8 || gem_port_id >= 4096 ||
+	if (channel >= 32 || queue >= 8 ||
+	    gem_port_id >= (airoha_xpon_has_10g_mac(dev->eth) ? 65535 : 4096) ||
 	    !test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) ||
 	    READ_ONCE(dev->xpon_tx_stopped)) {
 		dev_kfree_skb_any(skb);
@@ -7238,7 +7280,13 @@ static int airoha_qdma_set_chan_tx_sched(struct net_device *netdev,
 	struct airoha_qdma *qdma;
 	int i;
 
-	qdma = airoha_qdma_deref(dev);
+	if (dev->port && dev->port->id == AIROHA_GDM2_IDX &&
+	    test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags))
+		qdma = &dev->eth->qdma[1];
+	else
+		qdma = airoha_qdma_deref(dev);
+	if (!qdma || !qdma->regs)
+		return -ENODEV;
 	if (dev->port->id == AIROHA_GDM2_IDX &&
 	    test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) &&
 	    airoha_xpon_has_10g_mac(dev->eth)) {
@@ -7276,7 +7324,7 @@ static int airoha_qdma_set_chan_tx_sched(struct net_device *netdev,
 	return 0;
 }
 
-static int airoha_qdma_set_tx_prio_sched(struct net_device *dev, int channel)
+int airoha_qdma_set_tx_prio_sched(struct net_device *dev, int channel)
 {
 	static const u16 w[AIROHA_NUM_QOS_QUEUES] = {};
 
@@ -7610,12 +7658,13 @@ static int airoha_qdma_set_trtcm_token_bucket(struct airoha_qdma *qdma,
 	if (err)
 		return err;
 
-	if (airoha_is(qdma->eth, 7523) &&
+	if (airoha_is(qdma->eth, 7523, 7552, 7580, 7581, 7583) &&
 	    addr == REG_EGRESS_TRTCM_CFG &&
 	    !(config & TRTCM_PKT_MODE)) {
 		/*
-		 * EN7523 QDMA egress trTCM byte-mode hardware encodes bucket
-		 * size as (1024 << shift) bytes (CBS 32 KiB -> 5, PBS 64 KiB -> 6).
+		 * QDMA egress trTCM byte-mode hardware encodes bucket size as
+		 * (1024 << shift) bytes across EN7523/AN7552/EN7580/AN7581/AN7583
+		 * (SDK p_bucketByteUnit[EGRESS_TRTCM] = 1024).
 		 */
 		u32 blocks = DIV_ROUND_UP(max_t(u32, bucket_size, 1024U), 1024U);
 
@@ -7674,6 +7723,185 @@ int airoha_qdma_set_gpon_dba_report(struct net_device *netdev,
 
 	return 0;
 }
+
+int airoha_qdma_set_xpon_tcont_trtcm(struct net_device *netdev,
+				     const struct xpon_tcont_trtcm *trtcm)
+{
+	struct airoha_gdm_dev *dev;
+	struct airoha_qdma *qdma;
+	int channel, mode, err;
+
+	if (!netdev || !trtcm || trtcm->hw_slot >= 32)
+		return -EINVAL;
+
+	dev = netdev_priv(netdev);
+	if (!dev->eth || airoha_is_econet(dev->eth))
+		return -EOPNOTSUPP;
+
+	qdma = &dev->eth->qdma[1];
+	if (!qdma->regs)
+		return -ENODEV;
+
+	channel = trtcm->hw_slot;
+	for (mode = TRTCM_COMMIT_MODE; mode <= TRTCM_PEAK_MODE; mode++) {
+		u32 rate = mode == TRTCM_COMMIT_MODE ?
+			   trtcm->cir_kbps : trtcm->pir_kbps;
+		u32 bucket = mode == TRTCM_COMMIT_MODE ?
+			     (trtcm->cbs_bytes ?: EN7523_GPON_DBA_CBS_BYTES) :
+			     (trtcm->pbs_bytes ?: EN7523_GPON_DBA_PBS_BYTES);
+
+		err = airoha_qdma_set_trtcm_config(qdma, channel,
+						   REG_EGRESS_TRTCM_CFG, mode,
+						   false, TRTCM_PKT_MODE);
+		if (err)
+			return err;
+
+		err = airoha_qdma_set_trtcm_config(qdma, channel,
+						   REG_EGRESS_TRTCM_CFG, mode,
+						   false, TRTCM_TICK_SEL);
+		if (err)
+			return err;
+
+		err = airoha_qdma_set_trtcm_config(qdma, channel,
+						   REG_EGRESS_TRTCM_CFG, mode,
+						   !!rate, TRTCM_METER_MODE);
+		if (err)
+			return err;
+		if (!rate)
+			continue;
+
+		err = airoha_qdma_set_trtcm_token_bucket(qdma, channel,
+							 REG_EGRESS_TRTCM_CFG,
+							 mode, rate, bucket);
+		if (err)
+			return err;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(airoha_qdma_set_xpon_tcont_trtcm);
+
+int airoha_qdma_set_xpon_tcont_qos(struct net_device *netdev,
+				   const struct xpon_tcont_qos *qos)
+{
+	struct airoha_gdm_dev *dev;
+	enum tx_sched_mode sched_mode;
+	u16 w[AIROHA_NUM_QOS_QUEUES] = {};
+	int i, err;
+
+	if (!netdev || !qos || qos->hw_slot >= 32)
+		return -EINVAL;
+
+	dev = netdev_priv(netdev);
+	if (!dev->eth || airoha_is_econet(dev->eth))
+		return -EOPNOTSUPP;
+
+	switch (qos->mode) {
+	case XPON_QOS_SCHED_SP:
+		sched_mode = TC_SCH_SP;
+		break;
+	case XPON_QOS_SCHED_WRR:
+		sched_mode = TC_SCH_WRR8;
+		for (i = 0; i < AIROHA_NUM_QOS_QUEUES; i++)
+			w[i] = qos->weights[i] ?: 1;
+		break;
+	case XPON_QOS_SCHED_SP_WRR:
+		if (qos->sp_queues == 0)
+			sched_mode = TC_SCH_WRR8;
+		else if (qos->sp_queues >= AIROHA_NUM_QOS_QUEUES - 1)
+			sched_mode = TC_SCH_SP;
+		else
+			sched_mode = qos->sp_queues + 1;
+
+		for (i = 0; i < AIROHA_NUM_QOS_QUEUES; i++)
+			w[i] = qos->weights[i] ?: 1;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	err = airoha_qdma_set_chan_tx_sched(netdev, qos->hw_slot, sched_mode,
+					    w, ARRAY_SIZE(w));
+	if (err)
+		return err;
+
+	if (!qos->cir_kbps && !qos->pir_kbps &&
+	    airoha_is(dev->eth, 7523) && !airoha_shared_irq(dev->eth) &&
+	    READ_ONCE(dev->xpon_mode) == XPON_TECH_GPON) {
+		/* Preserve EN7523 1G GPON uncapped DBA report rate meter. */
+		err = airoha_qdma_set_gpon_dba_report(netdev, qos->hw_slot,
+						      true);
+	} else {
+		struct xpon_tcont_trtcm trtcm = {
+			.hw_slot = qos->hw_slot,
+			.alloc_id = qos->alloc_id,
+			.cir_kbps = qos->cir_kbps,
+			.pir_kbps = qos->pir_kbps,
+			.cbs_bytes = qos->cbs_bytes,
+			.pbs_bytes = qos->pbs_bytes,
+			.colour_mode = qos->colour_mode,
+		};
+
+		err = airoha_qdma_set_xpon_tcont_trtcm(netdev, &trtcm);
+	}
+	if (err)
+		return err;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(airoha_qdma_set_xpon_tcont_qos);
+
+int airoha_qdma_set_xpon_queue_drop(struct net_device *netdev,
+				    const struct xpon_queue_drop_cfg *cfg)
+{
+	struct airoha_gdm_dev *dev;
+	struct airoha_qdma *qdma;
+
+	if (!netdev || !cfg || cfg->hw_slot >= 32 ||
+	    cfg->queue >= AIROHA_NUM_QOS_QUEUES)
+		return -EINVAL;
+
+	dev = netdev_priv(netdev);
+	if (!dev->eth || airoha_is_econet(dev->eth))
+		return -EOPNOTSUPP;
+
+	qdma = &dev->eth->qdma[1];
+	if (!qdma->regs)
+		return -ENODEV;
+
+	/* Setting bit q disables non-blocking mode (enables congestion drop). */
+	if (cfg->enable)
+		airoha_qdma_set(qdma, REG_TXQ_CNGST_QUEUE_NONBLOCKING,
+				BIT(cfg->queue));
+	else
+		airoha_qdma_clear(qdma, REG_TXQ_CNGST_QUEUE_NONBLOCKING,
+				  BIT(cfg->queue));
+
+	if (cfg->enable && cfg->green_max_bytes) {
+		u32 max_d = clamp_t(u32, cfg->green_max_bytes / 1500, 1,
+				    U16_MAX);
+		u32 min_d = clamp_t(u32, cfg->green_min_bytes / 1500, 1,
+				    max_d);
+
+		airoha_qdma_wr(qdma, REG_TXQ_DYN_QUEUE_THR,
+			       FIELD_PREP(TXQ_THR_MAX_MASK, max_d) |
+			       FIELD_PREP(TXQ_THR_MIN_MASK, min_d));
+	}
+
+	if (cfg->enable && cfg->yellow_max_bytes) {
+		u32 max_d = clamp_t(u32, cfg->yellow_max_bytes / 1500, 1,
+				    U16_MAX);
+		u32 min_d = clamp_t(u32, cfg->yellow_min_bytes / 1500, 1,
+				    max_d);
+
+		airoha_qdma_wr(qdma, REG_TXQ_DEI_QUEUE_THR,
+			       FIELD_PREP(TXQ_THR_MAX_MASK, max_d) |
+			       FIELD_PREP(TXQ_THR_MIN_MASK, min_d));
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(airoha_qdma_set_xpon_queue_drop);
 
 static int airoha_qdma_set_tx_rate_limit(struct net_device *netdev,
 					 int channel, u32 rate,
@@ -9494,6 +9722,7 @@ static int airoha_eth_probe(struct platform_device *pdev)
 
 	eth->dev = &pdev->dev;
 	eth->soc = soc;
+	spin_lock_init(&eth->pse_lock);
 	for (i = 0; i < ARRAY_SIZE(eth->fe_irq_stats); i++)
 		atomic64_set(&eth->fe_irq_stats[i], 0);
 

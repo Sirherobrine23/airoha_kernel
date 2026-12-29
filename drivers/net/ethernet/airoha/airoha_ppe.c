@@ -827,7 +827,7 @@ static struct airoha_gdm_dev *airoha_ppe_xpon_port(struct airoha_eth *eth)
 	port = eth->ports[AIROHA_GDM2_IDX - 1];
 	dev = port ? port->devs[0] : NULL;
 	if (!dev || !test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) ||
-	    READ_ONCE(dev->xpon_mode) != XPON_TECH_GPON)
+	    !airoha_xpon_mode_is_itu(READ_ONCE(dev->xpon_mode)))
 		return NULL;
 
 	return dev;
@@ -1004,11 +1004,12 @@ static int airoha_ppe_vlan_path(struct airoha_eth *eth, struct flow_rule *rule,
 	if (!airoha_ppe_vlan_affected(path))
 		return 0;
 
-	/* GPON flows need the GEM/T-CONT tags in the FOE, see
-	 * airoha_ppe_foe_entry_prepare(). AN7581 takes the same tags as EN7523.
+	/* GPON/XGS-PON flows need the GEM/T-CONT tags in the FOE, see
+	 * airoha_ppe_foe_entry_prepare(). EN7580/AN7581/AN7583 take the same
+	 * tags as EN7523/AN7552.
 	 */
 	if (!(eth->soc->ppe_version & AIROHA_FOE_V1) &&
-	    !airoha_is(eth, 7523, 7552, 7581))
+	    !airoha_is(eth, 7523, 7552, 7580, 7581, 7583))
 		return -EOPNOTSUPP;
 
 	if (path->ingress_xpon && path->egress_xpon)
@@ -1162,9 +1163,12 @@ static int airoha_ppe_vlan_encode(struct airoha_eth *eth,
 		l2->vlan1 = tci;
 	}
 
-	*ib2 &= ~AIROHA_FOE_IB2_PCP;
+	u32 pcp = airoha_is(eth, 7580) ?
+		EN7580_AIROHA_FOE_IB2_PCP : AIROHA_FOE_IB2_PCP;
+
+	*ib2 &= ~pcp;
 	if (keep_pcp)
-		*ib2 |= AIROHA_FOE_IB2_PCP;
+		*ib2 |= pcp;
 
 	if (info) {
 		l2->etype = info->gem_port_id;
@@ -1223,6 +1227,9 @@ static int airoha_ppe_vlan_rewrite(struct airoha_gdm_dev *port,
 		if (treatment.new_tpid && treatment.new_tpid != htons(ETH_P_8021Q))
 			return -EOPNOTSUPP;
 
+		if (treatment.push_inner || treatment.pop_tags > 1)
+			return -EOPNOTSUPP;
+
 		if (!i)
 			first = candidate;
 		else if (candidate.gem_port_id != first.gem_port_id ||
@@ -1237,7 +1244,8 @@ static int airoha_ppe_vlan_rewrite(struct airoha_gdm_dev *port,
 	if (path->bridge_preserve && !preserve && !constant)
 		return -EOPNOTSUPP;
 
-	if (first.oam || first.tag || first.gem_port_id >= 4096 ||
+	if (first.oam || first.tag ||
+	    first.gem_port_id >= (airoha_xpon_has_10g_mac(port->eth) ? U16_MAX : 4096) ||
 	    first.tcont >= 32 || first.queue >= 8)
 		return -EOPNOTSUPP;
 
@@ -2014,9 +2022,9 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 			 * leaves GDM2 untagged and the OLT drops it: TCP
 			 * stalls as soon as its ACKs bind.
 			 */
-			if (airoha_is(eth, 7523, 7552, 7581) &&
+			if (airoha_is(eth, 7523, 7552, 7580, 7581, 7583) &&
 			    test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) &&
-			    dev->xpon_mode == XPON_TECH_GPON) {
+			    airoha_xpon_mode_is_itu(READ_ONCE(dev->xpon_mode))) {
 				int ret;
 
 				ret = xpon_flow ? 0 :
@@ -2049,9 +2057,16 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 			qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL, channel) |
 				 FIELD_PREP(AIROHA_FOE_QID, priority);
 
-			val |= FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT, pse_port) |
-			       FIELD_PREP(AIROHA_FOE_IB2_DSCP, dsfield) |
-			       AIROHA_FOE_IB2_PSE_QOS;
+			if (airoha_is(eth, 7580))
+				val |= FIELD_PREP(EN7580_AIROHA_FOE_IB2_PSE_PORT,
+						  pse_port) |
+				       FIELD_PREP(AIROHA_FOE_IB2_DSCP, dsfield) |
+				       EN7580_AIROHA_FOE_IB2_PSE_QOS;
+			else
+				val |= FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT,
+						  pse_port) |
+				       FIELD_PREP(AIROHA_FOE_IB2_DSCP, dsfield) |
+				       AIROHA_FOE_IB2_PSE_QOS;
 			/* For downlink traffic consume SRAM memory for hw
 			 * forwarding descriptors queue.
 			 */
@@ -2063,7 +2078,9 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
 			 */
 			if (!airoha_is(eth, 7523, 7552) &&
 			    airoha_is_lan_gdm_dev(dev))
-				val |= AIROHA_FOE_IB2_FAST_PATH;
+				val |= airoha_is(eth, 7580) ?
+					EN7580_AIROHA_FOE_IB2_FAST_PATH :
+					AIROHA_FOE_IB2_FAST_PATH;
 			if (xpon_flow)
 				val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ, xpon.tcont);
 			else if (dsa_port >= 0)
@@ -6402,6 +6419,115 @@ void airoha_ppe_xpon_vlan_update(struct airoha_eth *eth, bool begin)
 	rhashtable_walk_stop(&iter);
 	rhashtable_walk_exit(&iter);
 }
+
+static bool airoha_ppe_foe_matches_xpon_chan(struct airoha_eth *eth,
+					     struct airoha_foe_entry *entry,
+					     unsigned int channel)
+{
+	if (eth->soc->ppe_version & AIROHA_FOE_V1) {
+		u32 ib2 = *airoha_foe_v1_ib2(entry);
+		u32 qdata = *airoha_foe_v1_data(entry);
+
+		return FIELD_GET(AIROHA_FOE_V1_IB2_PSE_PORT, ib2) ==
+		       AIROHA_FOE_V1_FP_QDMA_HW &&
+		       FIELD_GET(AIROHA_FOE_V1_CHANNEL, qdata) == channel;
+	}
+
+	{
+		int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1);
+		u32 ib2, qdata, pse_port;
+
+		if (type == PPE_PKT_TYPE_BRIDGE) {
+			ib2 = entry->bridge.ib2;
+			qdata = entry->bridge.data;
+		} else if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
+			ib2 = airoha_foe_ipv6_ib2(eth, entry);
+			qdata = airoha_foe_ipv6_data(eth, entry);
+		} else {
+			ib2 = entry->ipv4.ib2;
+			qdata = entry->ipv4.data;
+		}
+
+		pse_port = airoha_is(eth, 7580) ?
+			   FIELD_GET(EN7580_AIROHA_FOE_IB2_PSE_PORT, ib2) :
+			   FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, ib2);
+		return pse_port == FE_PSE_PORT_GDM2 &&
+		       FIELD_GET(AIROHA_FOE_CHANNEL, qdata) == channel;
+	}
+}
+
+void airoha_ppe_xpon_purge_channel(struct airoha_eth *eth,
+				   unsigned int channel)
+{
+	struct airoha_ppe *ppe;
+	struct airoha_flow_table_entry *flow;
+	struct rhashtable_iter iter;
+	bool flushed = false;
+	int i;
+
+	if (!eth || !eth->ppe || channel >= 32)
+		return;
+
+	ppe = eth->ppe;
+	mutex_lock(&flow_offload_mutex);
+
+	if (eth->soc->ppe_version & AIROHA_FOE_V1) {
+		spin_lock_bh(&ppe_lock);
+		hlist_for_each_entry(flow, &ppe->v1.l2_flows, v1_list) {
+			if (airoha_ppe_foe_matches_xpon_chan(eth, &flow->data,
+							     channel)) {
+				airoha_ppe_foe_remove_l2_flow(ppe, flow, true);
+				flushed = true;
+			}
+		}
+		hlist_for_each_entry(flow, &ppe->pending_flows, v1_list) {
+			if (airoha_ppe_foe_matches_xpon_chan(eth, &flow->data,
+							     channel)) {
+				airoha_ppe_foe_remove_flow(ppe, flow);
+				flushed = true;
+			}
+		}
+		if (flushed && READ_ONCE(ppe->offload_setup_done))
+			airoha_ppe_flush_sram_entries(ppe);
+		spin_unlock_bh(&ppe_lock);
+		mutex_unlock(&flow_offload_mutex);
+		return;
+	}
+
+	for (i = 0; i < AIROHA_MAX_NUM_QDMA; i++)
+		airoha_ppe_lro_flush(eth, i);
+
+	rhashtable_walk_enter(&eth->flow_table, &iter);
+	rhashtable_walk_start(&iter);
+	while ((flow = rhashtable_walk_next(&iter))) {
+		if (IS_ERR(flow)) {
+			if (PTR_ERR(flow) == -EAGAIN)
+				continue;
+			break;
+		}
+		spin_lock_bh(&ppe_lock);
+		if (flow->type == FLOW_TYPE_L2) {
+			struct airoha_flow_table_entry *sub;
+			struct hlist_node *n;
+
+			hlist_for_each_entry_safe(sub, n, &flow->l2_flows,
+						  l2_subflow_node) {
+				if (airoha_ppe_foe_matches_xpon_chan(eth,
+								     &sub->data,
+								     channel))
+					airoha_ppe_foe_remove_flow(ppe, sub);
+			}
+		} else if (airoha_ppe_foe_matches_xpon_chan(eth, &flow->data,
+							    channel)) {
+			airoha_ppe_foe_remove_flow(ppe, flow);
+		}
+		spin_unlock_bh(&ppe_lock);
+	}
+	rhashtable_walk_stop(&iter);
+	rhashtable_walk_exit(&iter);
+	mutex_unlock(&flow_offload_mutex);
+}
+EXPORT_SYMBOL_GPL(airoha_ppe_xpon_purge_channel);
 
 int airoha_ppe_init(struct airoha_eth *eth)
 {

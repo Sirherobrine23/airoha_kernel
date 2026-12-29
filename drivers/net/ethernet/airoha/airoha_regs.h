@@ -96,6 +96,10 @@
 
 #define REG_FE_PSE_QUEUE_CFG_VAL	0x0084
 #define PSE_CFG_OQ_RSV_MASK		GENMASK(13, 0)
+#define AN7552_PSE_CFG_OQ_RSV_MASK	GENMASK(14, 0)
+#define PSE_CFG_OQ_RSV_MASK_FOR(_eth)	\
+	(airoha_is((_eth), 7552) ? AN7552_PSE_CFG_OQ_RSV_MASK : \
+				   PSE_CFG_OQ_RSV_MASK)
 #define AN7552_PSE_SHARE_USED_THD	0x00d0
 #define AN7552_QDMA2_FC_MAPPING5		0x21c4
 #define EN7523_QDMA_FC_MAPPING(_n)	(0x01b0 + ((_n) << 2))
@@ -118,6 +122,9 @@
 #define PSE_ALLRSV_MASK			GENMASK(14, 0)
 
 #define REG_PSE_SHARE_USED_THD		0x0094
+#define PSE_SHARE_USED_THD(_eth)	\
+	(airoha_is((_eth), 7523) ? REG_PSE_SHARE_USED_THD : \
+				   AN7552_PSE_SHARE_USED_THD)
 #define PSE_SHARE_USED_MTHD_MASK	GENMASK(31, 16)
 #define PSE_SHARE_USED_HTHD_MASK	GENMASK(15, 0)
 
@@ -1143,7 +1150,7 @@
 #define EN751221_PSE_BUF_TOTAL_THR_MASK	GENMASK(7, 0)
 
 #define REG_CHAN_QOS_MODE(_n)		(0x1040 + ((_n) << 2))
-#define CHAN_QOS_MODE_MASK(_n)		GENMASK(2 + ((_n) << 2), (_n) << 2)
+#define CHAN_QOS_MODE_MASK(_n)		GENMASK(2 + (((_n) & 0x7) << 2), ((_n) & 0x7) << 2)
 
 #define REG_GLB_TRTCM_CFG		0x1080
 #define GLB_TRTCM_EN_MASK		BIT(31)
