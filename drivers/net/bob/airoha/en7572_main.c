@@ -462,7 +462,6 @@ static int en7572_op_tx_rearm(struct airoha_lddla *lddla)
 {
 	struct en7572_priv *priv = container_of(lddla, struct en7572_priv, lddla);
 	bool ocp_en;
-	u8 status = 0;
 	int ret;
 
 	if (!lddla->ready)
@@ -485,6 +484,8 @@ static int en7572_op_tx_rearm(struct airoha_lddla *lddla)
 			return ret;
 		msleep(1);
 		if (en7572_bit_rd(priv, EN7572_RG_OCP_STATUS, 8, 8)) {
+			dev_warn(lddla->dev,
+				 "EN7572 TX rearm failed: OCP still asserted (0x3e4[8]=1)\n");
 			WRITE_ONCE(lddla->tx_fault_latched, true);
 			return -EIO;
 		}
@@ -495,13 +496,19 @@ static int en7572_op_tx_rearm(struct airoha_lddla *lddla)
 		return ret;
 	msleep(10);
 
-	ret = en7572_rd(priv, EN7572_DEV_A2, EN7572_A2_STATUS_CTRL, &status, 1);
-	if (ret || (status & BOB_SFF_STATUS_TX_FAULT) ||
-	    (ocp_en && en7572_bit_rd(priv, EN7572_RG_OCP_STATUS, 8, 8))) {
+	/*
+	 * EN7572 MD32 firmware does not follow standard SFF-8472 A2[0x6e]
+	 * TX_FAULT semantics (bit 2 can stay asserted while BEN is idle or
+	 * during cold start); the Airoha SDK only checks hardware OCP
+	 * (RG_OCP_CTRL 0x160[30] && RG_OCP_STATUS 0x3e4[8]).
+	 */
+	if (ocp_en && en7572_bit_rd(priv, EN7572_RG_OCP_STATUS, 8, 8)) {
+		dev_warn(lddla->dev,
+			 "EN7572 TX rearm failed: OCP tripped after release (0x3e4[8]=1)\n");
 		en7572_bit_wr(priv, EN7572_RG_TX_DIS, 9, 9, 1);
 		WRITE_ONCE(lddla->tx_fault_latched, true);
 		WRITE_ONCE(lddla->tx_enabled, false);
-		return ret ? ret : -EIO;
+		return -EIO;
 	}
 
 	WRITE_ONCE(lddla->tx_fault_latched, false);

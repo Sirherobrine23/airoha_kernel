@@ -190,7 +190,7 @@ void en7572_alarms(struct en7572_priv *priv)
 	u8 a2_warn[2] = { 0 };
 	u8 status = 0;
 	bool rx_los, tx_fault, rogue_onu;
-	bool hw_tx_dis, ocp_en, ocp_sts, sff_tx_fault;
+	bool hw_tx_dis, ocp_en, ocp_sts;
 
 	if (!en7572_rd(priv, EN7572_DEV_A2, EN7572_A2_ALARM_FLAGS,
 		       a2_alarm, sizeof(a2_alarm))) {
@@ -206,22 +206,19 @@ void en7572_alarms(struct en7572_priv *priv)
 	rx_los = !!(en7572_a2_byte(priv, EN7572_A2_LOS_STA) & BIT(0)) ||
 		 !!(status & BOB_SFF_STATUS_RX_LOS);
 	/*
-	 * SFF-8472 A2 byte 110 bit 5 is RS(1) (10G rate select), NOT Rogue ONU.
-	 * On AN7581+EN7572, only evaluate TX fault when TX is actually enabled
-	 * and neither hardware TX_DIS (0x3e0[8]) nor SFF TX_DISABLE is asserted,
-	 * and only inspect RG_OCP_STATUS (0x3e4[8]) when OCP is enabled in
-	 * RG_OCP_CTRL (0x160[30]); Rogue ONU is handled by the 10G PMA hardware.
+	 * EN7572 MD32 firmware does not follow standard SFF-8472 A2[0x6e]
+	 * TX_FAULT / Rogue ONU semantics (bit 5 is RS(1) and bit 2 can stay
+	 * asserted while BEN is idle). Match the Airoha SDK: only evaluate
+	 * hardware OCP (RG_OCP_CTRL 0x160[30] && RG_OCP_STATUS 0x3e4[8]) when
+	 * TX is enabled and hardware TX_DIS (0x3e0[8]) is not asserted.
 	 */
-	hw_tx_dis = !!en7572_bit_rd(priv, EN7572_RG_TX_DIS, 8, 8) ||
-		    !!(status & (BOB_SFF_STATUS_TX_DISABLE |
-				 BOB_SFF_STATUS_SOFT_TX_DISABLE));
+	hw_tx_dis = !!en7572_bit_rd(priv, EN7572_RG_TX_DIS, 8, 8);
 	ocp_en = !!en7572_bit_rd(priv, EN7572_RG_OCP_CTRL, 30, 30);
 	ocp_sts = ocp_en && !!en7572_bit_rd(priv, EN7572_RG_OCP_STATUS, 8, 8);
-	sff_tx_fault = !!(status & BOB_SFF_STATUS_TX_FAULT);
-	tx_fault = lddla->tx_enabled && !hw_tx_dis && (ocp_sts || sff_tx_fault);
+	tx_fault = lddla->tx_enabled && !hw_tx_dis && ocp_sts;
 	if (tx_fault && !lddla->tx_fault_latched)
 		dev_warn(lddla->dev,
-			 "EN7572 TX fault latched: ocp=%u (ctrl=%u sts=%u) sff_a2_6e=0x%02x tx_dis=%u\n",
+			 "EN7572 TX fault latched: ocp=%u (ctrl=%u sts=%u) a2_6e=0x%02x tx_dis=%u\n",
 			 ocp_sts, ocp_en, ocp_sts, status, hw_tx_dis);
 	rogue_onu = false;
 
