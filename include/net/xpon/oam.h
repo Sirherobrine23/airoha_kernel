@@ -40,6 +40,7 @@ struct xpon_oam_link_status {
 	u32 remote_vendor_info;
 	const char *ext_name;
 	bool loid_authenticated;
+	bool loopback_active;
 	u64 rx_oam;
 	u64 tx_oam;
 };
