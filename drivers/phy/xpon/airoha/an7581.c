@@ -59,6 +59,7 @@ struct an7581_xpon_phy {
 	bool configured;
 	bool calibrated;
 	bool parked;
+	bool rx_disabled;
 	bool tx_requested;
 	bool tx_calibration;
 	u32 saved_bist;
@@ -729,7 +730,9 @@ static void an7581_update_tx(struct airoha_xpon_phy *priv)
 	struct an7581_xpon_phy *an = priv->soc_priv;
 
 	airoha_xpon_phy_set_tx_gpio(priv, priv->powered &&
-				    an->tx_requested && an7581_ready(priv));
+				    an->tx_requested && an7581_ready(priv) &&
+				    !READ_ONCE(priv->rogue_onu) &&
+				    !READ_ONCE(priv->tx_fault));
 }
 
 static int an7581_get_link_state(struct airoha_xpon_phy *priv,
@@ -756,6 +759,10 @@ static int an7581_set_tx_enable(struct airoha_xpon_phy *priv, bool enable)
 	mutex_lock(&an->lock);
 	if (enable && !priv->powered) {
 		ret = -EHOSTDOWN;
+		goto out;
+	}
+	if (enable && (READ_ONCE(priv->rogue_onu) || READ_ONCE(priv->tx_fault))) {
+		ret = -EPERM;
 		goto out;
 	}
 	an->tx_requested = enable;
@@ -887,7 +894,7 @@ static void an7581_ready_work(struct work_struct *work)
 	mutex_lock(&an->lock);
 	if (!priv->powered)
 		goto out;
-	if (an7581_los(priv)) {
+	if (an7581_los(priv) || an->rx_disabled) {
 		if (!an->parked)
 			an7581_park_rx(priv);
 	} else if (an->parked || !an7581_ready(priv)) {
@@ -901,7 +908,7 @@ static void an7581_ready_work(struct work_struct *work)
 					     "GPON RX calibration failed: %d\n", ret);
 		}
 	}
-	ready = an7581_ready(priv);
+	ready = !an->rx_disabled && an7581_ready(priv);
 	if (ready != priv->ready_reported) {
 		priv->ready_reported = ready;
 		dev_info(priv->dev, "GPON PHY %s (LOS=%u)\n",
@@ -926,6 +933,7 @@ static int an7581_power_off(struct airoha_xpon_phy *priv)
 	an->tx_requested = false;
 	airoha_xpon_phy_set_tx_gpio(priv, false);
 	mutex_unlock(&an->lock);
+	airoha_xpon_phy_disable_irq(priv);
 	cancel_delayed_work_sync(&priv->ready_work);
 
 	mutex_lock(&an->lock);
@@ -939,6 +947,7 @@ static int an7581_power_off(struct airoha_xpon_phy *priv)
 	an->configured = false;
 	an->calibrated = false;
 	an->parked = true;
+	an->rx_disabled = false;
 	an->tx_calibration = false;
 	priv->ready_reported = false;
 	mutex_unlock(&an->lock);
@@ -985,6 +994,7 @@ static int an7581_set_submode(struct airoha_xpon_phy *priv,
 	int ret = 0;
 
 	if (submode != AIROHA_XPON_PHY_SUBMODE_GPON &&
+	    submode != AIROHA_XPON_PHY_SUBMODE_XGPON &&
 	    submode != AIROHA_XPON_PHY_SUBMODE_XGSPON &&
 	    submode != AIROHA_XPON_PHY_SUBMODE_EPON &&
 	    submode != AIROHA_XPON_PHY_SUBMODE_XEPON_10G_1G &&
@@ -1107,7 +1117,11 @@ static int an7581_power_on(struct airoha_xpon_phy *priv)
 			    GENMASK(25, 24) | BIT(16), BIT(24) | BIT(16));
 	airoha_xpon_phy_rmw(priv, XPON_PHYFWREADY, XPON_PHYFWREADY_READY,
 			    XPON_PHYFWREADY_READY);
+	an->rx_disabled = false;
+	WRITE_ONCE(priv->rogue_onu, false);
+	WRITE_ONCE(priv->tx_fault, false);
 	WRITE_ONCE(priv->powered, true);
+	airoha_xpon_phy_enable_irq(priv);
 	mod_delayed_work(system_wq, &priv->ready_work,
 			 msecs_to_jiffies(AN7581_POLL_MS));
 	dev_info(priv->dev, "AN7581 GPON PHY started (revision %u, LOS=%u)\n",
@@ -1162,8 +1176,70 @@ out:
 	return ret;
 }
 
+static void an7581_reset_rx(struct airoha_xpon_phy *priv)
+{
+	struct an7581_xpon_phy *an = priv->soc_priv;
+
+	if (priv->submode != AIROHA_XPON_PHY_SUBMODE_GPON) {
+		airoha_an758x_xgspon_reset_rx(priv);
+		return;
+	}
+	mutex_lock(&an->lock);
+	if (priv->powered) {
+		an->parked = true;
+		priv->ready_reported = false;
+		if (!an->rx_disabled)
+			mod_delayed_work(system_wq, &priv->ready_work, 0);
+	}
+	mutex_unlock(&an->lock);
+}
+
+static int an7581_set_rx_enable(struct airoha_xpon_phy *priv, bool enable)
+{
+	struct an7581_xpon_phy *an = priv->soc_priv;
+
+	if (priv->submode != AIROHA_XPON_PHY_SUBMODE_GPON)
+		return airoha_an758x_xgspon_set_rx_enable(priv, enable);
+
+	mutex_lock(&an->lock);
+	an->rx_disabled = !enable;
+	if (priv->powered) {
+		if (!enable) {
+			an7581_park_rx(priv);
+			priv->ready_reported = false;
+		} else {
+			mod_delayed_work(system_wq, &priv->ready_work, 0);
+		}
+	}
+	mutex_unlock(&an->lock);
+	return 0;
+}
+
+static void an7581_check_faults(struct airoha_xpon_phy *priv)
+{
+	struct an7581_xpon_phy *an = priv->soc_priv;
+
+	if (priv->submode != AIROHA_XPON_PHY_SUBMODE_GPON) {
+		airoha_an758x_xgspon_check_faults(priv);
+		return;
+	}
+	mutex_lock(&an->lock);
+	if (READ_ONCE(priv->powered) && an->configured) {
+		u32 en = airoha_xpon_phy_read(priv, XPON_INT_ENABLE);
+		u32 sta = airoha_xpon_phy_read(priv, XPON_INT_STATUS);
+		u32 faults = sta & en & XPON_INT_TRANS_TF;
+
+		if (faults) {
+			airoha_xpon_phy_write(priv, XPON_INT_STATUS_CLR, faults);
+			airoha_xpon_phy_report_fault(priv, false, true);
+		}
+	}
+	mutex_unlock(&an->lock);
+}
+
 static const struct xpon_link_mode an7581_modes[] = {
 	{ .tech = XPON_TECH_GPON, .rx_rate_mbps = 2488, .tx_rate_mbps = 1244 },
+	{ .tech = XPON_TECH_XGPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 2488 },
 	{ .tech = XPON_TECH_XGSPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 9953 },
 	{ .tech = XPON_TECH_EPON, .rx_rate_mbps = 1250, .tx_rate_mbps = 1250 },
 	{ .tech = XPON_TECH_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 1250 },
@@ -1210,6 +1286,7 @@ static const struct airoha_xpon_phy_soc_data airoha_an7581_xpon_phy_data = {
 	.gpon_bit_delay_enable = XPON_PHYSET5_BIT_DELAY_EN,
 	.manages_fw_ready = true,
 	.has_gpon_bip = true,
+	.needs_tx_calib = true,
 	.modes = an7581_modes,
 	.num_modes = ARRAY_SIZE(an7581_modes),
 	.init = an7581_init,
@@ -1222,6 +1299,9 @@ static const struct airoha_xpon_phy_soc_data airoha_an7581_xpon_phy_data = {
 	.get_link_state = an7581_get_link_state,
 	.set_tx_enable = an7581_set_tx_enable,
 	.set_tx_calibration_mode = an7581_set_tx_calibration_mode,
+	.set_rx_enable = an7581_set_rx_enable,
+	.reset_rx = an7581_reset_rx,
+	.check_faults = an7581_check_faults,
 };
 
 static const struct of_device_id an7581_xpon_phy_of_match[] = {

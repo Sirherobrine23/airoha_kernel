@@ -26,7 +26,16 @@
 #define AN758X_XEPON_RESET		0x1034
 #define AN758X_XEPON_SYNC		0x106c
 #define AN758X_XEPON_SFP_STATUS		0x1224
+#define AN758X_WAN_XGPON		0x09
 #define AN758X_WAN_XGSPON		0x0a
+#define AN758X_PMA_INT_EN0		0x280
+#define AN758X_PMA_INT_STA0		0x288
+#define AN758X_PMA_ROGUE_ONU_INT	BIT(0)
+#define AN758X_PMA_TX_DLY_CTRL		0x468
+#define AN758X_PMA_SD_BEHAVIOR1		0x484
+#define AN758X_PMA_TX_RATE_CTRL		0x580
+#define AN758X_PMA_FORCE_TX_TERM	0x77c
+#define AN758X_PMA_FORCE_TX_RATE	0x784
 #define AN758X_POLL_MS			1000
 #define AN758X_EYE_VALID		(BIT(16) | BIT(24))
 
@@ -90,7 +99,9 @@ struct airoha_an758x_xgspon {
 	bool configured;
 	bool calibrated;
 	bool parked;
+	bool rx_disabled;
 	bool tx_requested;
+	bool tx_fault_asserted;
 };
 
 static const struct airoha_xpon_phy_step an7581_xgs_init[] = {
@@ -3577,6 +3588,8 @@ static u32 an758x_wan_mode(struct airoha_xpon_phy *priv)
 		return 6;
 	case AIROHA_XPON_PHY_SUBMODE_XEPON_10G_10G:
 		return 7;
+	case AIROHA_XPON_PHY_SUBMODE_XGPON:
+		return AN758X_WAN_XGPON;
 	default:
 		return AN758X_WAN_XGSPON;
 	}
@@ -3647,7 +3660,9 @@ static void an758x_update_tx(struct airoha_xpon_phy *priv)
 	struct airoha_an758x_xgspon *xgs = priv->xgspon;
 
 	airoha_xpon_phy_set_tx_gpio(priv, priv->powered &&
-				    xgs->tx_requested && an758x_ready(priv));
+				    xgs->tx_requested && an758x_ready(priv) &&
+				    !READ_ONCE(priv->rogue_onu) &&
+				    !READ_ONCE(priv->tx_fault));
 }
 
 int airoha_an758x_xgspon_get_link_state(struct airoha_xpon_phy *priv,
@@ -3671,6 +3686,10 @@ int airoha_an758x_xgspon_set_tx_enable(struct airoha_xpon_phy *priv, bool enable
 	mutex_lock(&xgs->lock);
 	if (enable && !priv->powered) {
 		ret = -EHOSTDOWN;
+		goto out;
+	}
+	if (enable && (READ_ONCE(priv->rogue_onu) || READ_ONCE(priv->tx_fault))) {
+		ret = -EPERM;
 		goto out;
 	}
 	/* Preserve the MAC request across LOS; synchronization still gates TX. */
@@ -3878,6 +3897,116 @@ static int an758x_connect(struct airoha_xpon_phy *priv)
 	return 0;
 }
 
+static void an758x_check_faults_locked(struct airoha_xpon_phy *priv)
+{
+	struct airoha_an758x_xgspon *xgs = priv->xgspon;
+	bool rogue = false, tx_fault = false;
+	u32 pma_en, pma_sta;
+
+	if (!READ_ONCE(priv->powered))
+		return;
+
+	pma_en = an758x_pma_read(priv, AN758X_PMA_INT_EN0);
+	pma_sta = an758x_pma_read(priv, AN758X_PMA_INT_STA0);
+	if (xgs->variant == AIROHA_AN7583) {
+		if (pma_en & pma_sta & AN7583_TX_BEN_ALARM_INT_ASIC) {
+			airoha_xpon_phy_write(priv,
+					      priv->soc->pma_offset + AN758X_PMA_INT_STA0,
+					      pma_sta & AN7583_TX_BEN_ALARM_INT_ASIC);
+			an758x_pma_rmw(priv, AN7583_PMA_TRANS_BURST_FORCE,
+				       AN7583_BEN_FORCE_MODE |
+				       AN7583_BEN_ALARM_CLR |
+				       AN7583_BEN_ALARM_EN,
+				       AN7583_BEN_ALARM_CLR |
+				       AN7583_BEN_ALARM_EN);
+			an758x_pma_rmw(priv, AN7583_PMA_TRANS_BURST_FORCE,
+				       AN7583_BEN_FORCE_MODE |
+				       AN7583_BEN_ALARM_CLR |
+				       AN7583_BEN_ALARM_EN,
+				       AN7583_BEN_ALARM_EN);
+			rogue = true;
+		}
+	} else if (pma_en & pma_sta & AN758X_PMA_ROGUE_ONU_INT) {
+		airoha_xpon_phy_write(priv,
+				      priv->soc->pma_offset + AN758X_PMA_INT_STA0,
+				      pma_sta & AN758X_PMA_ROGUE_ONU_INT);
+		an758x_pma_rmw(priv, AN758X_PMA_SD_BEHAVIOR1, BIT(8), BIT(8));
+		an758x_pma_rmw(priv, AN758X_PMA_SD_BEHAVIOR1, BIT(8), 0);
+		rogue = true;
+	}
+
+	if (xgs->data->lowrate) {
+		u32 en = airoha_xpon_phy_read(priv, XPON_INT_ENABLE);
+		u32 sta = airoha_xpon_phy_read(priv, XPON_INT_STATUS);
+		u32 faults = sta & en & XPON_INT_TRANS_TF;
+
+		if (faults) {
+			airoha_xpon_phy_write(priv, XPON_INT_STATUS_CLR, faults);
+			tx_fault = true;
+		}
+	} else {
+		bool level_tf;
+
+		if (an758x_is_xepon(priv))
+			level_tf = !!(airoha_xpon_phy_read(priv, AN758X_XEPON_SFP_STATUS) &
+				      BIT(30));
+		else
+			level_tf = !!(airoha_xpon_phy_read(priv, AN758X_SFP_STATUS) &
+				      BIT(2));
+
+		if (level_tf && !xgs->tx_fault_asserted)
+			tx_fault = true;
+		xgs->tx_fault_asserted = level_tf;
+	}
+
+	if (rogue || tx_fault)
+		airoha_xpon_phy_report_fault(priv, rogue, tx_fault);
+}
+
+void airoha_an758x_xgspon_check_faults(struct airoha_xpon_phy *priv)
+{
+	struct airoha_an758x_xgspon *xgs = priv->xgspon;
+
+	mutex_lock(&xgs->lock);
+	an758x_check_faults_locked(priv);
+	mutex_unlock(&xgs->lock);
+}
+EXPORT_SYMBOL_GPL(airoha_an758x_xgspon_check_faults);
+
+void airoha_an758x_xgspon_reset_rx(struct airoha_xpon_phy *priv)
+{
+	struct airoha_an758x_xgspon *xgs = priv->xgspon;
+
+	mutex_lock(&xgs->lock);
+	if (priv->powered) {
+		an758x_park_rx(priv);
+		priv->ready_reported = false;
+		if (!xgs->rx_disabled)
+			mod_delayed_work(system_wq, &xgs->ready_work, 0);
+	}
+	mutex_unlock(&xgs->lock);
+}
+EXPORT_SYMBOL_GPL(airoha_an758x_xgspon_reset_rx);
+
+int airoha_an758x_xgspon_set_rx_enable(struct airoha_xpon_phy *priv, bool enable)
+{
+	struct airoha_an758x_xgspon *xgs = priv->xgspon;
+
+	mutex_lock(&xgs->lock);
+	xgs->rx_disabled = !enable;
+	if (priv->powered) {
+		if (!enable) {
+			an758x_park_rx(priv);
+			priv->ready_reported = false;
+		} else {
+			mod_delayed_work(system_wq, &xgs->ready_work, 0);
+		}
+	}
+	mutex_unlock(&xgs->lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(airoha_an758x_xgspon_set_rx_enable);
+
 static void an758x_ready_work(struct work_struct *work)
 {
 	struct airoha_an758x_xgspon *xgs = container_of(to_delayed_work(work),
@@ -3889,7 +4018,8 @@ static void an758x_ready_work(struct work_struct *work)
 	mutex_lock(&xgs->lock);
 	if (!priv->powered)
 		goto out;
-	if (an758x_los(priv)) {
+	an758x_check_faults_locked(priv);
+	if (an758x_los(priv) || xgs->rx_disabled) {
 		if (!xgs->parked)
 			an758x_park_rx(priv);
 	} else if (xgs->parked || !an758x_ready(priv)) {
@@ -3903,7 +4033,7 @@ static void an758x_ready_work(struct work_struct *work)
 					     "PON RX calibration failed: %d\n", ret);
 		}
 	}
-	ready = an758x_ready(priv);
+	ready = !xgs->rx_disabled && an758x_ready(priv);
 	if (ready != priv->ready_reported) {
 		priv->ready_reported = ready;
 		dev_info(priv->dev, "PON PHY %s (LOS=%u)\n",
@@ -3926,6 +4056,7 @@ int airoha_an758x_xgspon_power_off(struct airoha_xpon_phy *priv)
 	xgs->tx_requested = false;
 	airoha_xpon_phy_set_tx_gpio(priv, false);
 	mutex_unlock(&xgs->lock);
+	airoha_xpon_phy_disable_irq(priv);
 	cancel_delayed_work_sync(&xgs->ready_work);
 
 	mutex_lock(&xgs->lock);
@@ -3940,6 +4071,8 @@ int airoha_an758x_xgspon_power_off(struct airoha_xpon_phy *priv)
 	xgs->configured = false;
 	xgs->calibrated = false;
 	xgs->parked = true;
+	xgs->rx_disabled = false;
+	xgs->tx_fault_asserted = false;
 	priv->ready_reported = false;
 	mutex_unlock(&xgs->lock);
 	return ret;
@@ -3996,6 +4129,18 @@ int airoha_an758x_xgspon_power_on(struct airoha_xpon_phy *priv)
 
 	/* Run PMA/PCS init before accessing digital CSR/PCS registers. */
 	an758x_run(priv, xgs->data->init);
+	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGPON) {
+		/* XG-PON 2.48832G upstream TX clock divisor and 8-bit bus width. */
+		an758x_pma_rmw(priv, AN758X_PMA_FORCE_TX_TERM,
+			       BIT(24) | GENMASK(19, 16),
+			       BIT(24) | FIELD_PREP(GENMASK(19, 16), 0x3));
+		an758x_pma_rmw(priv, AN758X_PMA_FORCE_TX_RATE,
+			       BIT(8) | GENMASK(1, 0), BIT(8));
+		an758x_pma_rmw(priv, AN758X_PMA_TX_RATE_CTRL,
+			       GENMASK(1, 0), 0);
+		an758x_pma_rmw(priv, AN758X_PMA_TX_DLY_CTRL,
+			       GENMASK(6, 0), 0x8);
+	}
 	an758x_mask_interrupts(priv);
 	an758x_pcs_reset(priv, false);
 	ret = read_poll_timeout(an758x_pma_read, value, value & BIT(16),
@@ -4038,10 +4183,42 @@ int airoha_an758x_xgspon_power_on(struct airoha_xpon_phy *priv)
 	an758x_pma_rmw(priv, AN758X_SETTING, BIT(8) | BIT(24),
 		       !!(priv->trans_invert & XPON_SETTING_BURST_EN_INV) * BIT(8) |
 		       !!(priv->trans_invert & XPON_SETTING_TX_FAULT_INV) * BIT(24));
-	/* XGS-PON RX FEC is forced on by default in the SDK. */
-	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON)
+	/*
+	 * XGS-PON / XG-PON RX FEC is forced on by default in the SDK.
+	 * Note: en7581_reg.h:554-557 names BIT(6) FORCE_ON and BIT(4) FORCE_OFF,
+	 * but all SDK runtime code (en7581.c:3385,3744-3764,4012-4036 and
+	 * en7583.c:3483,3821-3838,4061-4085) sets BIT(4) for RX FEC enable.
+	 */
+	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON ||
+	    priv->submode == AIROHA_XPON_PHY_SUBMODE_XGPON)
 		airoha_xpon_phy_rmw(priv, AN758X_PCS_DEBUG,
-				    BIT(6) | BIT(5) | BIT(4) | BIT(1), BIT(6));
+				    BIT(6) | BIT(5) | BIT(4) | BIT(1), BIT(4));
+
+	/* Clear latched Rogue ONU state before enabling PMA interrupt detection. */
+	if (xgs->variant == AIROHA_AN7583) {
+		value = an758x_pma_read(priv, AN758X_PMA_INT_STA0);
+		airoha_xpon_phy_write(priv,
+				      priv->soc->pma_offset + AN758X_PMA_INT_STA0,
+				      value);
+		an758x_pma_rmw(priv, AN7583_PMA_TRANS_BURST_FORCE,
+			       AN7583_BEN_ALARM_CLR, AN7583_BEN_ALARM_CLR);
+		an758x_pma_rmw(priv, AN7583_PMA_TRANS_BURST_FORCE,
+			       AN7583_BEN_ALARM_CLR, 0);
+		an758x_pma_rmw(priv, AN7583_PMA_TRANS_BURST_FORCE,
+			       AN7583_BEN_ALARM_EN, AN7583_BEN_ALARM_EN);
+		an758x_pma_rmw(priv, AN758X_PMA_INT_EN0,
+			       AN7583_TX_BEN_ALARM_INT_ASIC,
+			       AN7583_TX_BEN_ALARM_INT_ASIC);
+	} else {
+		an758x_pma_rmw(priv, AN758X_PMA_SD_BEHAVIOR1, BIT(8), BIT(8));
+		an758x_pma_rmw(priv, AN758X_PMA_SD_BEHAVIOR1, BIT(8), 0);
+		value = an758x_pma_read(priv, AN758X_PMA_INT_STA0);
+		airoha_xpon_phy_write(priv,
+				      priv->soc->pma_offset + AN758X_PMA_INT_STA0,
+				      value);
+		an758x_pma_rmw(priv, AN758X_PMA_INT_EN0,
+			       AN758X_PMA_ROGUE_ONU_INT, AN758X_PMA_ROGUE_ONU_INT);
+	}
 
 	/* Only AN7581 invokes xpon_pma_param_opt(); AN7583 omits it. */
 	if (xgs->variant == AIROHA_AN7581) {
@@ -4066,9 +4243,14 @@ int airoha_an758x_xgspon_power_on(struct airoha_xpon_phy *priv)
 			       BIT(24) | BIT(16));
 	}
 	xgs->calibrated = false;
+	xgs->rx_disabled = false;
+	xgs->tx_fault_asserted = false;
+	WRITE_ONCE(priv->rogue_onu, false);
+	WRITE_ONCE(priv->tx_fault, false);
 	an758x_park_rx(priv);
 	priv->ready_reported = false;
 	WRITE_ONCE(priv->powered, true);
+	airoha_xpon_phy_enable_irq(priv);
 	mod_delayed_work(system_wq, &xgs->ready_work, 0);
 	dev_info(priv->dev, "%s PON PHY started (mode=%u, LOS=%u)\n",
 		 priv->soc->name, priv->submode, an758x_los(priv));

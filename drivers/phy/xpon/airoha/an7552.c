@@ -92,7 +92,8 @@ static const struct an7552_phy_step an7552_phy_rx_seq[] = {
 static void an7552_xpon_phy_apply(struct airoha_xpon_phy *priv,
 				  const struct an7552_phy_step *seq, size_t n)
 {
-	bool gpon = priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON;
+	bool gpon = priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON ||
+		    priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON_SYM;
 	size_t i;
 
 	for (i = 0; i < n; i++) {
@@ -116,11 +117,13 @@ static int airoha_an7552_xpon_phy_configure(struct airoha_xpon_phy *priv)
 	u32 val, mode;
 	int ret;
 
+	bool gpon = priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON ||
+		    priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON_SYM;
+
 	airoha_xpon_phy_rmw(priv, XPON_PHYFWREADY, XPON_PHYFWREADY_READY, 0);
 	soc->ever_ready = false;
 	soc->recovery_attempts = 0;
-	mode = priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON ?
-		EN7523_SCU_WAN_MODE_GPON : EN7523_SCU_WAN_MODE_EPON;
+	mode = gpon ? EN7523_SCU_WAN_MODE_GPON : EN7523_SCU_WAN_MODE_EPON;
 	ret = regmap_update_bits(priv->scu, EN7523_SCU_WAN_CONF,
 				 EN7523_SCU_WAN_MODE_MASK, mode);
 	if (ret)
@@ -131,8 +134,15 @@ static int airoha_an7552_xpon_phy_configure(struct airoha_xpon_phy *priv)
 	/* Native Mode_Config_7552(), not the EN7523 PMA sequence. */
 	an7552_xpon_phy_apply(priv, an7552_phy_pll_seq,
 			      ARRAY_SIZE(an7552_phy_pll_seq));
-	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON)
+	if (gpon)
 		airoha_xpon_phy_rmw(priv, 0x4618, BIT(23), BIT(23));
+	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON_SYM) {
+		/* GPON 2.5G/2.5G symmetric upstream rate select. */
+		airoha_xpon_phy_rmw(priv, 0x4320, GENMASK(1, 0), 0x1);
+		airoha_xpon_phy_rmw(priv, AN7583_GEPON_PON_CTRL_1_WREN,
+				    AN7583_GEPON_GPON_SYM_MODE,
+				    AN7583_GEPON_GPON_SYM_MODE);
+	}
 	an7552_xpon_phy_apply(priv, an7552_phy_rx_seq,
 			      ARRAY_SIZE(an7552_phy_rx_seq));
 	airoha_xpon_phy_rmw(priv, AN7552_LCPLL_PW_CTRL0, BIT(29),
@@ -226,7 +236,8 @@ static void an7552_xpon_phy_kband(struct airoha_xpon_phy *priv)
 	u32 ncpo, target;
 	int i;
 
-	target = priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON ?
+	target = (priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON ||
+		  priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON_SYM) ?
 		0x63886595 : 0x64000000;
 	for (i = 0; i < 9; i++) {
 		usleep_range(1000, 1100);
@@ -287,6 +298,24 @@ static void an7552_xpon_phy_reset_rx(struct airoha_xpon_phy *priv)
 	}
 }
 
+static int an7552_xpon_phy_set_rx_enable(struct airoha_xpon_phy *priv,
+					 bool enable)
+{
+	mutex_lock(&priv->state_lock);
+	priv->rx_disabled = !enable;
+	/* Gate the AN7552 PLL reset via 0x417c[16] around PHYSET3[31]. */
+	airoha_xpon_phy_rmw(priv, AN7552_PLL_RESET_GATE,
+			    AN7552_PLL_RESET_GATE_EN, 0);
+	airoha_xpon_phy_rmw(priv, XPON_PHYSET3, XPON_PHYSET3_PLL_RST,
+			    enable ? 0 : XPON_PHYSET3_PLL_RST);
+	if (enable)
+		airoha_xpon_phy_rmw(priv, AN7552_PLL_RESET_GATE,
+				    AN7552_PLL_RESET_GATE_EN,
+				    AN7552_PLL_RESET_GATE_EN);
+	mutex_unlock(&priv->state_lock);
+	return 0;
+}
+
 static int an7552_xpon_phy_pre_init(struct airoha_xpon_phy *priv)
 {
 	/* Select optical PON before releasing reset on the shared SerDes. */
@@ -318,6 +347,12 @@ static int an7552_xpon_phy_probe(struct airoha_xpon_phy *priv,
 	return 0;
 }
 
+static const struct xpon_link_mode an7552_modes[] = {
+	{ .tech = XPON_TECH_GPON, .rx_rate_mbps = 2488, .tx_rate_mbps = 1244 },
+	{ .tech = XPON_TECH_GPON, .rx_rate_mbps = 2488, .tx_rate_mbps = 2488 },
+	{ .tech = XPON_TECH_EPON, .rx_rate_mbps = 1250, .tx_rate_mbps = 1250 },
+};
+
 static const struct airoha_xpon_phy_soc_data airoha_an7552_xpon_phy_data = {
 	.name = "AN7552",
 	.min_size = AN7552_XPON_PHY_MIN_SIZE,
@@ -328,9 +363,13 @@ static const struct airoha_xpon_phy_soc_data airoha_an7552_xpon_phy_data = {
 	.probe = an7552_xpon_phy_probe,
 	.manages_fw_ready = true,
 	.has_gpon_bip = true,
+	.needs_tx_calib = true,
+	.modes = an7552_modes,
+	.num_modes = ARRAY_SIZE(an7552_modes),
 	.configure = airoha_an7552_xpon_phy_configure,
 	.complete_ready = an7552_xpon_phy_complete_ready,
 	.reset_rx = an7552_xpon_phy_reset_rx,
+	.set_rx_enable = an7552_xpon_phy_set_rx_enable,
 };
 
 static const struct of_device_id an7552_xpon_phy_of_match[] = {

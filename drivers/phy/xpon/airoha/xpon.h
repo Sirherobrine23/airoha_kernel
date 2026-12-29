@@ -53,11 +53,13 @@ struct reset_control;
 #define XPON_RX_FRAME_COUNT_LOW			0x0250
 #define XPON_RX_FRAME_COUNT_HIGH		0x0254
 #define XPON_RX_LOF_COUNTER			0x0258
+#define XPON_FECDEC_CTL				0x0268
 #define XPON_RX_COUNTER_CTRL2			0x0298
 #define XPON_GPON_PREAMBLE			0x0400
 #define XPON_GPON_DELIMITER_GUARD		0x0404
 #define XPON_GPON_EXT_PREAMBLE			0x0408
 #define XPON_TX_FEC_STATUS			0x040c
+#define XPON_EPON_TX_CTL			0x0410
 #define XPON_GPON_TX_COUNTER_CTRL		0x0424
 #define XPON_GPON_TX_FRAME_COUNTER		0x0434
 #define XPON_GPON_TX_BURST_COUNTER		0x0438
@@ -67,7 +69,11 @@ struct reset_control;
 #define XPON_INT_ENABLE				0x05f0
 #define XPON_INT_STATUS_CLR			0x05f4
 #define XPON_INT_STATUS				0x05f8
+#define XPON_INT_TRANS_TF			BIT(2)
+#define XPON_INT_TRANS_SD_FAIL			BIT(4)
 #define EN7528_XPON_REG_580			0x0580
+#define AN7583_GEPON_PON_CTRL_1_WREN		0x0914
+#define AN7583_GEPON_GPON_SYM_MODE		BIT(4)
 
 #define XPON_XGS_PREAMBLE_UPPER			0x0a18
 #define XPON_XGS_PREAMBLE_LOWER			0x0a1c
@@ -75,6 +81,24 @@ struct reset_control;
 #define XPON_XGS_DELIMITER_LOWER		0x0a3c
 #define XPON_XGS_TX_FEC_ENABLE			0x0a58
 #define XPON_XGS_PSBU_INFO			0x0a5c
+#define XPON_XGS_CONTINUE_CTRL			0x0a78
+#define XPON_XGS_CONTINUE_EN			BIT(0)
+#define XPON_XGS_CONTINUE_PATTERN_MASK		GENMASK(9, 8)
+#define XPON_XGS_CONTINUE_MODE_MASK		BIT(16)
+#define XPON_XGS_PCS_DEBUG			0x0a84
+#define XPON_XEPON_RX_CTRL			0x101c
+#define XPON_XEPON_RX_FEC_DEC_EN		BIT(31)
+#define XPON_XEPON_CONTINUE_CTRL		0x1028
+#define XPON_XEPON_CONTINUE_EN			BIT(0)
+#define XPON_XEPON_CONTINUE_DATA_PRBS7		BIT(1)
+#define XPON_XEPON_CONTINUE_MODE_NORMAL		BIT(7)
+
+/* AN7583 PMA BEN / Rogue ONU control (offset relative to pma_offset) */
+#define AN7583_PMA_TRANS_BURST_FORCE		0x960
+#define AN7583_BEN_FORCE_MODE			BIT(0)
+#define AN7583_BEN_ALARM_EN			BIT(4)
+#define AN7583_BEN_ALARM_CLR			BIT(5)
+#define AN7583_TX_BEN_ALARM_INT_ASIC		BIT(28)
 
 #define XPON_RX_CTRL0				0x3028
 #define XPON_PMA_CTRL0				0x4100
@@ -99,6 +123,7 @@ struct reset_control;
 #define XPON_PHYFWREADY_READY			BIT(0)
 #define XPON_PHYSET3_PLL_RST			BIT(31)
 #define XPON_PHYSET3_COUNTER_RST		BIT(27)
+#define XPON_PHYSET3_TX_CONT_MASK		(BIT(7) | BIT(5))
 #define XPON_PHYSET10_GPON			BIT(31)
 #define XPON_PHYSTA1_STATE_MASK			GENMASK(20, 18)
 #define XPON_PHYSTA1_SYNCING			2
@@ -157,6 +182,8 @@ enum airoha_xpon_phy_submode {
 	AIROHA_XPON_PHY_SUBMODE_XGSPON = 2,
 	AIROHA_XPON_PHY_SUBMODE_XEPON_10G_10G = 3,
 	AIROHA_XPON_PHY_SUBMODE_XEPON_10G_1G = 4,
+	AIROHA_XPON_PHY_SUBMODE_XGPON = 5,
+	AIROHA_XPON_PHY_SUBMODE_GPON_SYM = 6,
 };
 
 struct airoha_xpon_phy;
@@ -175,6 +202,8 @@ struct airoha_xpon_phy_soc_data {
 	bool has_gpon_bip;
 	bool has_xgspon_profiles;
 	bool needs_tx_calib;
+	bool has_legacy_xgpon_rx_fec;
+	bool has_an7583_ben_ctrl;
 	enum airoha_xpon_phy_submode default_submode;
 	const struct xpon_link_mode *modes;
 	size_t num_modes;
@@ -194,9 +223,11 @@ struct airoha_xpon_phy_soc_data {
 	int (*get_link_state)(struct airoha_xpon_phy *priv, bool *ready, bool *los);
 	int (*set_tx_enable)(struct airoha_xpon_phy *priv, bool enable);
 	int (*set_tx_calibration_mode)(struct airoha_xpon_phy *priv, bool enable);
+	int (*set_rx_enable)(struct airoha_xpon_phy *priv, bool enable);
 	int (*configure)(struct airoha_xpon_phy *priv);
 	void (*complete_ready)(struct airoha_xpon_phy *priv);
 	void (*reset_rx)(struct airoha_xpon_phy *priv);
+	void (*check_faults)(struct airoha_xpon_phy *priv);
 };
 
 struct airoha_xpon_phy {
@@ -220,6 +251,13 @@ struct airoha_xpon_phy {
 	bool powered;
 	bool ready_reported;
 	bool tx_enabled;
+	bool rx_disabled;
+	bool rogue_onu;
+	bool tx_fault;
+	bool irq_disabled;
+	int irq;
+	struct mutex irq_lock;
+	struct mutex state_lock;
 	spinlock_t counter_lock;
 	/* BIP errors not yet sent to the OLT in REI, and since probe */
 	u32 bip_unreported;
@@ -242,6 +280,10 @@ void airoha_xpon_phy_run(struct airoha_xpon_phy *priv,
 			 const struct airoha_xpon_phy_step *seq, size_t count);
 void airoha_xpon_phy_set_tx_gpio(struct airoha_xpon_phy *priv, bool enable);
 void airoha_xpon_phy_set_vcc_enabled(struct airoha_xpon_phy *priv, bool enable);
+void airoha_xpon_phy_report_fault(struct airoha_xpon_phy *priv,
+				  bool rogue_onu, bool tx_fault);
+void airoha_xpon_phy_enable_irq(struct airoha_xpon_phy *priv);
+void airoha_xpon_phy_disable_irq(struct airoha_xpon_phy *priv);
 
 int airoha_xpon_phy_probe(struct platform_device *pdev);
 void airoha_xpon_phy_shutdown(struct platform_device *pdev);

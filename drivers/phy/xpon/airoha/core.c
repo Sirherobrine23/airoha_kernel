@@ -4,6 +4,7 @@
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -79,12 +80,42 @@ EXPORT_SYMBOL_GPL(airoha_xpon_phy_run);
 
 void airoha_xpon_phy_set_tx_gpio(struct airoha_xpon_phy *priv, bool enable)
 {
+	if (enable && (READ_ONCE(priv->rogue_onu) || READ_ONCE(priv->tx_fault)))
+		enable = false;
 	priv->tx_enabled = enable;
 	if (!priv->tx_disable_gpio)
 		return;
 	gpiod_set_value_cansleep(priv->tx_disable_gpio, !enable);
 }
 EXPORT_SYMBOL_GPL(airoha_xpon_phy_set_tx_gpio);
+
+void airoha_xpon_phy_enable_irq(struct airoha_xpon_phy *priv)
+{
+	if (!priv || priv->irq <= 0)
+		return;
+
+	mutex_lock(&priv->irq_lock);
+	if (priv->irq_disabled) {
+		enable_irq(priv->irq);
+		priv->irq_disabled = false;
+	}
+	mutex_unlock(&priv->irq_lock);
+}
+EXPORT_SYMBOL_GPL(airoha_xpon_phy_enable_irq);
+
+void airoha_xpon_phy_disable_irq(struct airoha_xpon_phy *priv)
+{
+	if (!priv || priv->irq <= 0)
+		return;
+
+	mutex_lock(&priv->irq_lock);
+	if (!priv->irq_disabled) {
+		disable_irq(priv->irq);
+		priv->irq_disabled = true;
+	}
+	mutex_unlock(&priv->irq_lock);
+}
+EXPORT_SYMBOL_GPL(airoha_xpon_phy_disable_irq);
 
 void airoha_xpon_phy_set_vcc_enabled(struct airoha_xpon_phy *priv, bool enable)
 {
@@ -93,6 +124,81 @@ void airoha_xpon_phy_set_vcc_enabled(struct airoha_xpon_phy *priv, bool enable)
 	gpiod_set_value_cansleep(priv->vcc_disable_gpio, !enable);
 }
 EXPORT_SYMBOL_GPL(airoha_xpon_phy_set_vcc_enabled);
+
+void airoha_xpon_phy_report_fault(struct airoha_xpon_phy *priv,
+				  bool rogue_onu, bool tx_fault)
+{
+	u32 events = 0;
+
+	if (!priv)
+		return;
+
+	if (rogue_onu) {
+		WRITE_ONCE(priv->rogue_onu, true);
+		airoha_xpon_phy_set_tx_gpio(priv, false);
+		events |= XPON_PHY_EVENT_ROGUE_ONU | XPON_PHY_EVENT_FAULT;
+		dev_crit_ratelimited(priv->dev,
+				     "Rogue ONU detected by PHY; TX disabled\n");
+	}
+	if (tx_fault) {
+		WRITE_ONCE(priv->tx_fault, true);
+		airoha_xpon_phy_set_tx_gpio(priv, false);
+		events |= XPON_PHY_EVENT_FAULT;
+		dev_err_ratelimited(priv->dev, "Optical TX fault detected by PHY\n");
+	}
+	if (events && priv->xphy)
+		xpon_phy_notify_event(priv->xphy, events);
+}
+EXPORT_SYMBOL_GPL(airoha_xpon_phy_report_fault);
+
+static void airoha_xpon_phy_check_1g_faults(struct airoha_xpon_phy *priv)
+{
+	u32 status, enabled, faults;
+
+	mutex_lock(&priv->state_lock);
+	if (!READ_ONCE(priv->powered)) {
+		mutex_unlock(&priv->state_lock);
+		return;
+	}
+
+	enabled = airoha_xpon_phy_read(priv, XPON_INT_ENABLE);
+	if (!(enabled & XPON_INT_TRANS_TF)) {
+		mutex_unlock(&priv->state_lock);
+		return;
+	}
+
+	status = airoha_xpon_phy_read(priv, XPON_INT_STATUS);
+	/*
+	 * XPON_INT_TRANS_SD_FAIL is RX Signal Detect loss, NOT Rogue ONU.
+	 * Only XPON_INT_TRANS_TF (when explicitly enabled in XPON_INT_ENABLE)
+	 * indicates an optical TX fault on 1G PHYs; on BoB boards (e.g.
+	 * EN7523+EN7571) TX fault and Rogue ONU are reported by the BoB driver.
+	 */
+	faults = status & enabled & XPON_INT_TRANS_TF;
+	if (!faults) {
+		mutex_unlock(&priv->state_lock);
+		return;
+	}
+
+	airoha_xpon_phy_write(priv, XPON_INT_STATUS_CLR, faults);
+	airoha_xpon_phy_report_fault(priv, false, true);
+	mutex_unlock(&priv->state_lock);
+}
+
+static irqreturn_t airoha_xpon_phy_irq_thread(int irq, void *data)
+{
+	struct airoha_xpon_phy *priv = data;
+
+	if (!READ_ONCE(priv->powered))
+		return IRQ_NONE;
+
+	if (priv->soc->check_faults)
+		priv->soc->check_faults(priv);
+	else
+		airoha_xpon_phy_check_1g_faults(priv);
+
+	return IRQ_HANDLED;
+}
 
 static u32 airoha_xpon_phy_state(struct airoha_xpon_phy *priv)
 {
@@ -151,10 +257,16 @@ static int airoha_xpon_phy_mode_to_submode(const struct xpon_link_mode *mode,
 {
 	switch (mode->tech) {
 	case XPON_TECH_GPON:
-		*out = AIROHA_XPON_PHY_SUBMODE_GPON;
+		if (mode->tx_rate_mbps >= 2000)
+			*out = AIROHA_XPON_PHY_SUBMODE_GPON_SYM;
+		else
+			*out = AIROHA_XPON_PHY_SUBMODE_GPON;
 		return 0;
 	case XPON_TECH_EPON:
 		*out = AIROHA_XPON_PHY_SUBMODE_EPON;
+		return 0;
+	case XPON_TECH_XGPON:
+		*out = AIROHA_XPON_PHY_SUBMODE_XGPON;
 		return 0;
 	case XPON_TECH_XGSPON:
 		*out = AIROHA_XPON_PHY_SUBMODE_XGSPON;
@@ -172,7 +284,8 @@ static int airoha_xpon_phy_mode_to_submode(const struct xpon_link_mode *mode,
 
 static bool airoha_xpon_phy_gpon_active(struct airoha_xpon_phy *priv)
 {
-	return priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON &&
+	return (priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON ||
+		priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON_SYM) &&
 	       priv->initialized && READ_ONCE(priv->powered);
 }
 
@@ -192,8 +305,11 @@ static void airoha_xpon_phy_ready_work(struct work_struct *work)
 			     struct airoha_xpon_phy, ready_work);
 	u32 state, val;
 
-	if (!READ_ONCE(priv->powered))
+	mutex_lock(&priv->state_lock);
+	if (!READ_ONCE(priv->powered)) {
+		mutex_unlock(&priv->state_lock);
 		return;
+	}
 
 	state = airoha_xpon_phy_state(priv);
 	if (state == XPON_PHYSTA1_READY) {
@@ -207,7 +323,8 @@ static void airoha_xpon_phy_ready_work(struct work_struct *work)
 						      XPON_PHY_EVENT_LINK |
 						      XPON_PHY_EVENT_LOS);
 		}
-		if (state == XPON_PHYSTA1_SYNCING && !airoha_xpon_phy_los(priv)) {
+		if (!priv->rx_disabled && state == XPON_PHYSTA1_SYNCING &&
+		    !airoha_xpon_phy_los(priv)) {
 			if (priv->soc->reset_rx) {
 				priv->soc->reset_rx(priv);
 			} else {
@@ -224,6 +341,7 @@ static void airoha_xpon_phy_ready_work(struct work_struct *work)
 	if (READ_ONCE(priv->powered))
 		mod_delayed_work(system_wq, &priv->ready_work,
 				 msecs_to_jiffies(XPON_READY_RECOVERY_MS));
+	mutex_unlock(&priv->state_lock);
 }
 
 static int airoha_xpon_phy_op_init(struct xpon_phy *xphy)
@@ -261,6 +379,7 @@ static void airoha_xpon_phy_op_shutdown(struct xpon_phy *xphy)
 	}
 
 	WRITE_ONCE(priv->powered, false);
+	airoha_xpon_phy_disable_irq(priv);
 	cancel_delayed_work_sync(&priv->ready_work);
 	priv->ready_reported = false;
 	priv->initialized = false;
@@ -282,6 +401,7 @@ static int airoha_xpon_phy_op_set_mode(struct xpon_phy *xphy,
 		return priv->soc->set_submode(priv, submode);
 
 	if (submode != AIROHA_XPON_PHY_SUBMODE_GPON &&
+	    submode != AIROHA_XPON_PHY_SUBMODE_GPON_SYM &&
 	    submode != AIROHA_XPON_PHY_SUBMODE_EPON)
 		return -EOPNOTSUPP;
 
@@ -310,9 +430,13 @@ static int airoha_xpon_phy_op_power_on(struct xpon_phy *xphy)
 		return ret;
 	}
 
+	WRITE_ONCE(priv->rogue_onu, false);
+	WRITE_ONCE(priv->tx_fault, false);
+	priv->rx_disabled = false;
 	airoha_xpon_phy_set_tx_gpio(priv, true);
 	WRITE_ONCE(priv->powered, true);
 	priv->ready_reported = false;
+	airoha_xpon_phy_enable_irq(priv);
 
 	if (airoha_xpon_phy_state(priv) == XPON_PHYSTA1_READY)
 		airoha_xpon_phy_complete_ready(priv);
@@ -333,8 +457,11 @@ static int airoha_xpon_phy_op_power_off(struct xpon_phy *xphy)
 		return 0;
 
 	WRITE_ONCE(priv->powered, false);
+	airoha_xpon_phy_disable_irq(priv);
 	cancel_delayed_work_sync(&priv->ready_work);
+	mutex_lock(&priv->state_lock);
 	priv->ready_reported = false;
+	priv->rx_disabled = false;
 
 	airoha_xpon_phy_set_tx_gpio(priv, false);
 	if (priv->soc->manages_fw_ready)
@@ -344,6 +471,7 @@ static int airoha_xpon_phy_op_power_off(struct xpon_phy *xphy)
 	if (priv->soc->has_integrated_pma)
 		airoha_xpon_phy_write(priv, XPON_PMA_INT_ENABLE, 0);
 	airoha_xpon_phy_set_vcc_enabled(priv, false);
+	mutex_unlock(&priv->state_lock);
 	return 0;
 }
 
@@ -364,11 +492,54 @@ static int airoha_xpon_phy_op_set_tx_enable(struct xpon_phy *xphy, bool enable)
 {
 	struct airoha_xpon_phy *priv = xpon_phy_get_drvdata(xphy);
 
+	if (enable && (READ_ONCE(priv->rogue_onu) || READ_ONCE(priv->tx_fault)))
+		return -EPERM;
+
 	if (priv->soc->set_tx_enable)
 		return priv->soc->set_tx_enable(priv, enable);
 
 	airoha_xpon_phy_set_tx_gpio(priv, enable);
 	return 0;
+}
+
+static void airoha_xpon_phy_set_tx_continuous(struct airoha_xpon_phy *priv,
+					      bool enable)
+{
+	switch (priv->submode) {
+	case AIROHA_XPON_PHY_SUBMODE_XGSPON:
+	case AIROHA_XPON_PHY_SUBMODE_XGPON:
+		airoha_xpon_phy_rmw(priv, XPON_XGS_CONTINUE_CTRL,
+				    XPON_XGS_CONTINUE_EN |
+				    XPON_XGS_CONTINUE_PATTERN_MASK |
+				    XPON_XGS_CONTINUE_MODE_MASK,
+				    enable ? XPON_XGS_CONTINUE_EN : 0);
+		if (priv->soc->has_an7583_ben_ctrl)
+			airoha_xpon_phy_rmw(priv,
+					    priv->soc->pma_offset +
+					    AN7583_PMA_TRANS_BURST_FORCE,
+					    AN7583_BEN_FORCE_MODE,
+					    enable ? AN7583_BEN_FORCE_MODE : 0);
+		break;
+	case AIROHA_XPON_PHY_SUBMODE_XEPON_10G_1G:
+	case AIROHA_XPON_PHY_SUBMODE_XEPON_10G_10G:
+		airoha_xpon_phy_write(priv, XPON_XEPON_CONTINUE_CTRL,
+				      XPON_XEPON_CONTINUE_MODE_NORMAL |
+				      XPON_XEPON_CONTINUE_DATA_PRBS7 |
+				      (enable ? XPON_XEPON_CONTINUE_EN : 0));
+		break;
+	default:
+		if (priv->soc->has_an7583_ben_ctrl)
+			airoha_xpon_phy_rmw(priv,
+					    priv->soc->pma_offset +
+					    AN7583_PMA_TRANS_BURST_FORCE,
+					    AN7583_BEN_FORCE_MODE,
+					    enable ? AN7583_BEN_FORCE_MODE : 0);
+		else
+			airoha_xpon_phy_rmw(priv, XPON_PHYSET3,
+					    XPON_PHYSET3_TX_CONT_MASK,
+					    enable ? XPON_PHYSET3_TX_CONT_MASK : 0);
+		break;
+	}
 }
 
 static int airoha_xpon_phy_op_set_tx_mode(struct xpon_phy *xphy,
@@ -379,11 +550,22 @@ static int airoha_xpon_phy_op_set_tx_mode(struct xpon_phy *xphy,
 
 	if (mode == XPON_PHY_TX_OFF)
 		return airoha_xpon_phy_op_set_tx_enable(xphy, false);
-	if (mode != XPON_PHY_TX_BURST && mode != XPON_PHY_TX_CALIB_PRBS)
+	if (mode != XPON_PHY_TX_BURST && mode != XPON_PHY_TX_CONTINUOUS &&
+	    mode != XPON_PHY_TX_CALIB_PRBS)
 		return -EOPNOTSUPP;
 
 	if (!priv->initialized || !READ_ONCE(priv->powered))
 		return -EHOSTDOWN;
+	if (READ_ONCE(priv->rogue_onu) || READ_ONCE(priv->tx_fault))
+		return -EPERM;
+
+	if (mode == XPON_PHY_TX_CONTINUOUS) {
+		airoha_xpon_phy_set_tx_continuous(priv, true);
+		return airoha_xpon_phy_op_set_tx_enable(xphy, true);
+	}
+
+	/* Ensure continuous TX mode is cleared before burst or PRBS. */
+	airoha_xpon_phy_set_tx_continuous(priv, false);
 
 	enable = (mode == XPON_PHY_TX_CALIB_PRBS);
 	if (priv->soc->set_tx_calibration_mode)
@@ -402,6 +584,93 @@ static int airoha_xpon_phy_op_set_tx_mode(struct xpon_phy *xphy,
 		airoha_xpon_phy_rmw(priv, XPON_PHYSET1,
 				    XPON_PHYSET1_TX_LOCK_REF, 0);
 	}
+	return 0;
+}
+
+static int airoha_xpon_phy_op_set_rx_fec(struct xpon_phy *xphy, bool enable)
+{
+	struct airoha_xpon_phy *priv = xpon_phy_get_drvdata(xphy);
+
+	if (!priv->initialized || !READ_ONCE(priv->powered))
+		return -EHOSTDOWN;
+
+	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGSPON ||
+	    priv->submode == AIROHA_XPON_PHY_SUBMODE_XGPON) {
+		if (priv->soc->has_legacy_xgpon_rx_fec) {
+			/* EN7580 0x0a84: BIT(0) = DBG_RX_FEC_DISABLE (inverted). */
+			airoha_xpon_phy_rmw(priv, XPON_XGS_PCS_DEBUG,
+					    BIT(1) | BIT(0),
+					    enable ? 0 : BIT(0));
+		} else {
+			/*
+			 * AN7581/AN7583 0x0a84: SDK header en7581_reg.h:554-557
+			 * names BIT(6) FORCE_ON and BIT(4) FORCE_OFF, but all
+			 * SDK runtime code (en7581.c:3385,3744-3764,4012-4036
+			 * and en7583.c:3483,3821-3838,4061-4085) sets BIT(4)
+			 * for RX FEC enable and clears BIT(6|5|4|1) for disable.
+			 */
+			airoha_xpon_phy_rmw(priv, XPON_XGS_PCS_DEBUG,
+					    BIT(6) | BIT(5) | BIT(4) | BIT(1),
+					    enable ? BIT(4) : 0);
+		}
+		return 0;
+	}
+
+	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XEPON_10G_1G ||
+	    priv->submode == AIROHA_XPON_PHY_SUBMODE_XEPON_10G_10G) {
+		airoha_xpon_phy_rmw(priv, XPON_XEPON_RX_CTRL,
+				    XPON_XEPON_RX_FEC_DEC_EN,
+				    enable ? XPON_XEPON_RX_FEC_DEC_EN : 0);
+		return 0;
+	}
+
+	airoha_xpon_phy_write(priv, XPON_FECDEC_CTL, enable ? 1 : 0);
+	return 0;
+}
+
+static int airoha_xpon_phy_op_set_rx_enable(struct xpon_phy *xphy, bool enable)
+{
+	struct airoha_xpon_phy *priv = xpon_phy_get_drvdata(xphy);
+
+	if (!priv->initialized || !READ_ONCE(priv->powered))
+		return -EHOSTDOWN;
+
+	if (priv->soc->set_rx_enable)
+		return priv->soc->set_rx_enable(priv, enable);
+
+	mutex_lock(&priv->state_lock);
+	priv->rx_disabled = !enable;
+	airoha_xpon_phy_rmw(priv, XPON_PHYSET3, XPON_PHYSET3_PLL_RST,
+			    enable ? 0 : XPON_PHYSET3_PLL_RST);
+	mutex_unlock(&priv->state_lock);
+	return 0;
+}
+
+static int airoha_xpon_phy_op_set_power_save(struct xpon_phy *xphy, bool enable)
+{
+	struct airoha_xpon_phy *priv = xpon_phy_get_drvdata(xphy);
+
+	if (!priv->initialized || !READ_ONCE(priv->powered))
+		return -EHOSTDOWN;
+
+	return airoha_xpon_phy_op_set_tx_enable(xphy, !enable);
+}
+
+static int
+airoha_xpon_phy_op_set_epon_timing(struct xpon_phy *xphy,
+				   const struct xpon_phy_epon_timing *timing)
+{
+	struct airoha_xpon_phy *priv = xpon_phy_get_drvdata(xphy);
+	u32 val;
+
+	if (!priv->initialized || !READ_ONCE(priv->powered))
+		return -EHOSTDOWN;
+	if (priv->submode != AIROHA_XPON_PHY_SUBMODE_EPON)
+		return -EOPNOTSUPP;
+
+	val = FIELD_PREP(GENMASK(15, 0), timing->laser_on_tq) |
+	      FIELD_PREP(GENMASK(31, 16), timing->laser_off_tq);
+	airoha_xpon_phy_write(priv, XPON_EPON_TX_CTL, val);
 	return 0;
 }
 
@@ -519,7 +788,8 @@ airoha_xpon_phy_op_set_burst_profile(struct xpon_phy *xphy,
 	    profile->preamble_len > 8 || profile->delimiter_len > 8)
 		return -EINVAL;
 	if (!priv->soc->has_xgspon_profiles ||
-	    priv->submode != AIROHA_XPON_PHY_SUBMODE_XGSPON)
+	    (priv->submode != AIROHA_XPON_PHY_SUBMODE_XGSPON &&
+	     priv->submode != AIROHA_XPON_PHY_SUBMODE_XGPON))
 		return -EOPNOTSUPP;
 	if (!READ_ONCE(priv->powered))
 		return -ENOLINK;
@@ -564,9 +834,10 @@ static int airoha_xpon_phy_op_get_status(struct xpon_phy *xphy,
 	st->los = los;
 	st->signal_detect = !los;
 	st->tx_enabled = priv->tx_enabled;
+	st->rogue_onu = priv->rogue_onu;
 	st->valid = XPON_PHY_STATUS_F_READY | XPON_PHY_STATUS_F_RX_LOCK |
 		    XPON_PHY_STATUS_F_LOS | XPON_PHY_STATUS_F_SD |
-		    XPON_PHY_STATUS_F_TX_ENABLED;
+		    XPON_PHY_STATUS_F_TX_ENABLED | XPON_PHY_STATUS_F_ROGUE_ONU;
 
 	if (airoha_xpon_phy_gpon_active(priv)) {
 		st->fec_ds = !!(airoha_xpon_phy_read(priv, XPON_RX_FEC_STATUS) &
@@ -631,15 +902,16 @@ static int airoha_xpon_phy_op_get_stats(struct xpon_phy *xphy,
 	struct airoha_xpon_phy *priv = xpon_phy_get_drvdata(xphy);
 	unsigned long flags;
 
-	if (!airoha_xpon_phy_gpon_active(priv))
+	if (!priv->initialized || !READ_ONCE(priv->powered))
 		return -EHOSTDOWN;
 
-	if (mask & XPON_PHY_STAT_F_BIP) {
+	if ((mask & XPON_PHY_STAT_F_BIP) && airoha_xpon_phy_gpon_active(priv)) {
 		if (!airoha_xpon_phy_bip(priv, &stats->bip_errors, false))
 			stats->valid |= XPON_PHY_STAT_F_BIP;
 	}
 
-	if (mask & (XPON_PHY_STAT_F_FEC_RX | XPON_PHY_STAT_F_RX_FRAMES)) {
+	if ((mask & (XPON_PHY_STAT_F_FEC_RX | XPON_PHY_STAT_F_RX_FRAMES)) &&
+	    airoha_xpon_phy_gpon_active(priv)) {
 		u32 high;
 
 		spin_lock_irqsave(&priv->counter_lock, flags);
@@ -670,7 +942,7 @@ static int airoha_xpon_phy_op_get_stats(struct xpon_phy *xphy,
 		spin_unlock_irqrestore(&priv->counter_lock, flags);
 	}
 
-	if (mask & XPON_PHY_STAT_F_TX_FRAMES) {
+	if ((mask & XPON_PHY_STAT_F_TX_FRAMES) && airoha_xpon_phy_gpon_active(priv)) {
 		u32 ctrl = airoha_xpon_phy_read(priv, XPON_GPON_TX_COUNTER_CTRL);
 
 		airoha_xpon_phy_write(priv, XPON_GPON_TX_COUNTER_CTRL,
@@ -692,11 +964,15 @@ static const struct xpon_phy_ops airoha_xpon_phy_v2_ops = {
 	.reset_rx = airoha_xpon_phy_op_reset_rx,
 	.set_tx_enable = airoha_xpon_phy_op_set_tx_enable,
 	.set_tx_mode = airoha_xpon_phy_op_set_tx_mode,
+	.set_rx_fec = airoha_xpon_phy_op_set_rx_fec,
+	.set_rx_enable = airoha_xpon_phy_op_set_rx_enable,
+	.set_power_save = airoha_xpon_phy_op_set_power_save,
 	.set_gpon_overhead = airoha_xpon_phy_op_set_gpon_overhead,
 	.set_gpon_ext_preamble = airoha_xpon_phy_op_set_gpon_ext_preamble,
 	.set_gpon_state = airoha_xpon_phy_op_set_gpon_state,
 	.set_gpon_bit_delay = airoha_xpon_phy_op_set_gpon_bit_delay,
 	.set_burst_profile = airoha_xpon_phy_op_set_burst_profile,
+	.set_epon_timing = airoha_xpon_phy_op_set_epon_timing,
 	.get_status = airoha_xpon_phy_op_get_status,
 	.get_stats = airoha_xpon_phy_op_get_stats,
 	.take_bip = airoha_xpon_phy_op_take_bip,
@@ -731,6 +1007,7 @@ static void airoha_xpon_phy_cleanup(void *data)
 	struct airoha_xpon_phy *priv = data;
 
 	WRITE_ONCE(priv->powered, false);
+	airoha_xpon_phy_disable_irq(priv);
 	cancel_delayed_work_sync(&priv->ready_work);
 	airoha_xpon_phy_set_tx_gpio(priv, false);
 	airoha_xpon_phy_set_vcc_enabled(priv, false);
@@ -757,6 +1034,8 @@ int airoha_xpon_phy_probe(struct platform_device *pdev)
 	priv->soc = soc;
 	priv->submode = soc->default_submode;
 	priv->trans_invert = airoha_xpon_phy_trans_invert(dev);
+	mutex_init(&priv->irq_lock);
+	mutex_init(&priv->state_lock);
 	spin_lock_init(&priv->counter_lock);
 	INIT_DELAYED_WORK(&priv->ready_work, airoha_xpon_phy_ready_work);
 
@@ -841,7 +1120,10 @@ int airoha_xpon_phy_probe(struct platform_device *pdev)
 	priv->xphy_desc.poll_interval_ms = 250;
 	priv->xphy_desc.capabilities = XPON_PHY_CAP_GPON_OVERHEAD |
 				       XPON_PHY_CAP_FEC_COUNTERS |
-				       XPON_PHY_CAP_TX_COUNTERS;
+				       XPON_PHY_CAP_TX_COUNTERS |
+				       XPON_PHY_CAP_ROGUE_ONU |
+				       XPON_PHY_CAP_RX_FEC_CTRL |
+				       XPON_PHY_CAP_POWER_SAVE;
 	if (soc->needs_tx_calib)
 		priv->xphy_desc.capabilities |= XPON_PHY_CAP_TX_CALIB_MODE;
 	if (soc->gpon_bit_delay_reg)
@@ -850,6 +1132,22 @@ int airoha_xpon_phy_probe(struct platform_device *pdev)
 		priv->xphy_desc.capabilities |= XPON_PHY_CAP_BIP_COUNTER;
 	if (soc->has_xgspon_profiles)
 		priv->xphy_desc.capabilities |= XPON_PHY_CAP_XGSPON_PROFILES;
+
+	priv->irq = platform_get_irq_optional(pdev, 0);
+	if (priv->irq > 0) {
+		priv->irq_disabled = true;
+		ret = devm_request_threaded_irq(dev, priv->irq, NULL,
+						airoha_xpon_phy_irq_thread,
+						IRQF_ONESHOT | IRQF_NO_AUTOEN,
+						soc->name, priv);
+		if (ret) {
+			dev_warn(dev, "failed to request xPON PHY IRQ %d: %d\n",
+				 priv->irq, ret);
+			priv->irq = -EINVAL;
+		} else {
+			priv->xphy_desc.capabilities |= XPON_PHY_CAP_IRQ_EVENTS;
+		}
+	}
 
 	platform_set_drvdata(pdev, priv);
 	priv->xphy = devm_xpon_phy_register(dev, &priv->xphy_desc,

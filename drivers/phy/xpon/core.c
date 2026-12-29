@@ -732,6 +732,60 @@ int xpon_phy_set_tx_mode(struct xpon_phy *phy, enum xpon_phy_tx_mode mode)
 }
 EXPORT_SYMBOL_GPL(xpon_phy_set_tx_mode);
 
+int xpon_phy_set_rx_fec(struct xpon_phy *phy, bool enable)
+{
+	int ret = -EOPNOTSUPP;
+
+	if (!phy)
+		return -EINVAL;
+
+	mutex_lock(&phy->op_lock);
+	if (!phy->registered)
+		ret = -ENODEV;
+	else if (phy->ops->set_rx_fec)
+		ret = phy->ops->set_rx_fec(phy, enable);
+	mutex_unlock(&phy->op_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(xpon_phy_set_rx_fec);
+
+int xpon_phy_set_rx_enable(struct xpon_phy *phy, bool enable)
+{
+	int ret = -EOPNOTSUPP;
+
+	if (!phy)
+		return -EINVAL;
+
+	mutex_lock(&phy->op_lock);
+	if (!phy->registered)
+		ret = -ENODEV;
+	else if (phy->ops->set_rx_enable)
+		ret = phy->ops->set_rx_enable(phy, enable);
+	mutex_unlock(&phy->op_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(xpon_phy_set_rx_enable);
+
+int xpon_phy_set_power_save(struct xpon_phy *phy, bool enable)
+{
+	int ret = -EOPNOTSUPP;
+
+	if (!phy)
+		return -EINVAL;
+
+	mutex_lock(&phy->op_lock);
+	if (!phy->registered)
+		ret = -ENODEV;
+	else if (phy->ops->set_power_save)
+		ret = phy->ops->set_power_save(phy, enable);
+	mutex_unlock(&phy->op_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(xpon_phy_set_power_save);
+
 int xpon_phy_set_gpon_overhead(struct xpon_phy *phy,
 			       const struct xpon_phy_gpon_overhead *ovh)
 {

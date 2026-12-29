@@ -102,12 +102,16 @@ static inline bool xpon_tech_is_ieee(enum xpon_tech tech)
 #define XPON_PHY_CAP_BIP_COUNTER	BIT(5)
 #define XPON_PHY_CAP_FEC_COUNTERS	BIT(6)
 #define XPON_PHY_CAP_TX_COUNTERS	BIT(7)
+#define XPON_PHY_CAP_ROGUE_ONU		BIT(8)
+#define XPON_PHY_CAP_RX_FEC_CTRL	BIT(9)
+#define XPON_PHY_CAP_POWER_SAVE		BIT(10)
 
 /* Asynchronous events notified by the PHY or core fallback poller */
 #define XPON_PHY_EVENT_LINK		BIT(0)
 #define XPON_PHY_EVENT_LOS		BIT(1)
 #define XPON_PHY_EVENT_FEC		BIT(2)
 #define XPON_PHY_EVENT_FAULT		BIT(3)
+#define XPON_PHY_EVENT_ROGUE_ONU	BIT(4)
 
 enum xpon_phy_tx_mode {
 	XPON_PHY_TX_OFF = 0,
@@ -157,6 +161,7 @@ struct xpon_phy_epon_timing {
 #define XPON_PHY_STATUS_F_TX_ENABLED	BIT(4)
 #define XPON_PHY_STATUS_F_FEC_DS	BIT(5)
 #define XPON_PHY_STATUS_F_FEC_US	BIT(6)
+#define XPON_PHY_STATUS_F_ROGUE_ONU	BIT(7)
 
 struct xpon_phy_status {
 	u32 valid;
@@ -167,6 +172,7 @@ struct xpon_phy_status {
 	bool tx_enabled;
 	bool fec_ds;
 	bool fec_us;
+	bool rogue_onu;
 };
 
 #define XPON_PHY_STAT_F_BIP		BIT(0)
@@ -206,6 +212,9 @@ struct xpon_phy_ops {
 
 	int (*set_tx_enable)(struct xpon_phy *phy, bool enable);
 	int (*set_tx_mode)(struct xpon_phy *phy, enum xpon_phy_tx_mode mode);
+	int (*set_rx_fec)(struct xpon_phy *phy, bool enable);
+	int (*set_rx_enable)(struct xpon_phy *phy, bool enable);
+	int (*set_power_save)(struct xpon_phy *phy, bool enable);
 
 	int (*set_gpon_overhead)(struct xpon_phy *phy,
 				 const struct xpon_phy_gpon_overhead *ovh);
@@ -270,6 +279,9 @@ int xpon_phy_reset_rx(struct xpon_phy *phy);
 
 int xpon_phy_set_tx_enable(struct xpon_phy *phy, bool enable);
 int xpon_phy_set_tx_mode(struct xpon_phy *phy, enum xpon_phy_tx_mode mode);
+int xpon_phy_set_rx_fec(struct xpon_phy *phy, bool enable);
+int xpon_phy_set_rx_enable(struct xpon_phy *phy, bool enable);
+int xpon_phy_set_power_save(struct xpon_phy *phy, bool enable);
 
 int xpon_phy_set_gpon_overhead(struct xpon_phy *phy,
 			       const struct xpon_phy_gpon_overhead *ovh);
@@ -389,6 +401,21 @@ static inline int xpon_phy_set_tx_enable(struct xpon_phy *phy, bool enable)
 
 static inline int xpon_phy_set_tx_mode(struct xpon_phy *phy,
 				       enum xpon_phy_tx_mode mode)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int xpon_phy_set_rx_fec(struct xpon_phy *phy, bool enable)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int xpon_phy_set_rx_enable(struct xpon_phy *phy, bool enable)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int xpon_phy_set_power_save(struct xpon_phy *phy, bool enable)
 {
 	return -EOPNOTSUPP;
 }

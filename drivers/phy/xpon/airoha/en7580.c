@@ -32,6 +32,7 @@
 #define EN7580_PHY_PHYA_READY			0x0b54
 #define EN7580_PHY_RX_IMPEDANCE			0x312c
 #define EN7580_PHY_TX_FIR			0x3148
+#define EN7580_PHY_TX_RESERVED0			0x3150
 #define EN7580_PHY_EYE_INDEX2			0x3308
 #define EN7580_PHY_EYE_COUNT0			0x3330
 #define EN7580_PHY_EYE_COUNT1			0x3334
@@ -46,6 +47,8 @@
 #define EN7580_PHY_PMA_SETTING0			0x3600
 #define EN7580_PHY_PMA_INT_ENABLE0		0x3610
 #define EN7580_PHY_PMA_INT_ENABLE1		0x3614
+#define EN7580_PHY_PMA_INT_STATUS0		0x3620
+#define EN7580_PMA_ROGUE_ONU_INT		BIT(0)
 #define EN7580_PHY_RX_FORCE0			0x3630
 #define EN7580_PHY_RX_DISB0			0x363c
 #define EN7580_PHY_RX_DISB2			0x3644
@@ -58,7 +61,9 @@
 #define EN7580_PHY_TX_PLL_STATUS		0x3760
 #define EN7580_PHY_PMA_RESET			0x37b0
 #define EN7580_PHY_TX_DELAY			0x37b8
+#define EN7580_PHY_PMA_SD_BEHAVIOR1		0x37d4
 #define EN7580_PHY_RX_FREQ_STATUS		0x3820
+#define EN7580_PHY_TX_RATE_CTRL			0x3874
 #define EN7580_PHY_MEM_CLK			0x38a0
 #define EN7580_PHY_DELAY			0xffff
 #define EN7580_PHY_EYE_VALID			(BIT(16) | BIT(24))
@@ -73,6 +78,8 @@ struct en7580_xpon_phy {
 	bool xgspon_calibrated;
 	bool xgspon_rx_parked;
 	bool xgspon_tx_requested;
+	bool rx_disabled;
+	bool tx_fault_asserted;
 	u8 rx_impedance;
 	u8 txp_impedance;
 	u8 txn_impedance;
@@ -1607,10 +1614,15 @@ static int en7580_phy_set_tx_enable(struct airoha_xpon_phy *priv, bool enable)
 		mutex_unlock(&soc->xgspon_lock);
 		return -EAGAIN;
 	}
+	if (enable && (READ_ONCE(priv->rogue_onu) || READ_ONCE(priv->tx_fault))) {
+		mutex_unlock(&soc->xgspon_lock);
+		return -EPERM;
+	}
 	/* A request survives LOS, but only a synchronized RX permits TX. */
 	soc->xgspon_tx_requested = enable;
 	enable = enable && priv->powered && !en7580_phy_los(priv) &&
-		en7580_phy_ready(priv);
+		en7580_phy_ready(priv) && !READ_ONCE(priv->rogue_onu) &&
+		!READ_ONCE(priv->tx_fault);
 	airoha_xpon_phy_set_tx_gpio(priv, enable);
 	mutex_unlock(&soc->xgspon_lock);
 	return 0;
@@ -1843,6 +1855,101 @@ static int en7580_phy_connect(struct airoha_xpon_phy *priv)
 	return 0;
 }
 
+static void en7580_phy_check_faults_locked(struct airoha_xpon_phy *priv)
+{
+	struct en7580_xpon_phy *soc = priv->soc_priv;
+	bool rogue = false, tx_fault = false;
+	u32 pma_en, pma_sta;
+
+	if (!READ_ONCE(priv->powered))
+		return;
+
+	pma_en = airoha_xpon_phy_read(priv, EN7580_PHY_PMA_INT_ENABLE0);
+	pma_sta = airoha_xpon_phy_read(priv, EN7580_PHY_PMA_INT_STATUS0);
+	if (pma_en & pma_sta & EN7580_PMA_ROGUE_ONU_INT) {
+		airoha_xpon_phy_write(priv, EN7580_PHY_PMA_INT_STATUS0,
+				      pma_sta & EN7580_PMA_ROGUE_ONU_INT);
+		airoha_xpon_phy_rmw(priv, EN7580_PHY_PMA_SD_BEHAVIOR1,
+				    BIT(8), BIT(8));
+		airoha_xpon_phy_rmw(priv, EN7580_PHY_PMA_SD_BEHAVIOR1,
+				    BIT(8), 0);
+		rogue = true;
+	}
+
+	if (en7580_phy_is_gepon(priv)) {
+		u32 en = airoha_xpon_phy_read(priv, XPON_INT_ENABLE);
+		u32 sta = airoha_xpon_phy_read(priv, XPON_INT_STATUS);
+		u32 faults = sta & en & XPON_INT_TRANS_TF;
+
+		if (faults) {
+			airoha_xpon_phy_write(priv, XPON_INT_STATUS_CLR, faults);
+			tx_fault = true;
+		}
+	} else {
+		bool level_tf;
+
+		if (en7580_phy_is_xepon(priv))
+			level_tf = !!(airoha_xpon_phy_read(priv, EN7580_XEPON_SFP_STATUS) &
+				      BIT(30));
+		else
+			level_tf = !!(airoha_xpon_phy_read(priv, EN7580_PHY_SFP_STATUS) &
+				      BIT(2));
+
+		if (level_tf && !soc->tx_fault_asserted)
+			tx_fault = true;
+		soc->tx_fault_asserted = level_tf;
+	}
+
+	if (rogue || tx_fault)
+		airoha_xpon_phy_report_fault(priv, rogue, tx_fault);
+}
+
+static void en7580_phy_check_faults(struct airoha_xpon_phy *priv)
+{
+	struct en7580_xpon_phy *soc = priv->soc_priv;
+
+	mutex_lock(&soc->xgspon_lock);
+	en7580_phy_check_faults_locked(priv);
+	mutex_unlock(&soc->xgspon_lock);
+}
+
+static void en7580_phy_reset_rx(struct airoha_xpon_phy *priv)
+{
+	struct en7580_xpon_phy *soc = priv->soc_priv;
+
+	mutex_lock(&soc->xgspon_lock);
+	if (priv->powered) {
+		en7580_phy_run(priv, rx_disconnect);
+		en7580_phy_rx_enable(priv, false);
+		soc->xgspon_rx_parked = true;
+		priv->ready_reported = false;
+		if (!soc->rx_disabled)
+			mod_delayed_work(system_wq, &priv->ready_work, 0);
+	}
+	mutex_unlock(&soc->xgspon_lock);
+}
+
+static int en7580_phy_set_rx_enable_op(struct airoha_xpon_phy *priv, bool enable)
+{
+	struct en7580_xpon_phy *soc = priv->soc_priv;
+
+	mutex_lock(&soc->xgspon_lock);
+	soc->rx_disabled = !enable;
+	if (priv->powered) {
+		if (!enable) {
+			airoha_xpon_phy_set_tx_gpio(priv, false);
+			en7580_phy_run(priv, rx_disconnect);
+			en7580_phy_rx_enable(priv, false);
+			soc->xgspon_rx_parked = true;
+			priv->ready_reported = false;
+		} else {
+			mod_delayed_work(system_wq, &priv->ready_work, 0);
+		}
+	}
+	mutex_unlock(&soc->xgspon_lock);
+	return 0;
+}
+
 static void en7580_phy_ready_work(struct work_struct *work)
 {
 	struct airoha_xpon_phy *priv =
@@ -1854,9 +1961,10 @@ static void en7580_phy_ready_work(struct work_struct *work)
 	mutex_lock(&soc->xgspon_lock);
 	if (!priv->powered)
 		goto out;
+	en7580_phy_check_faults_locked(priv);
 	los = en7580_phy_los(priv);
 	ready = !los && en7580_phy_ready(priv);
-	if (los) {
+	if (los || soc->rx_disabled) {
 		airoha_xpon_phy_set_tx_gpio(priv, false);
 		if (!soc->xgspon_rx_parked) {
 			en7580_phy_run(priv, rx_disconnect);
@@ -1876,12 +1984,14 @@ static void en7580_phy_ready_work(struct work_struct *work)
 			soc->xgspon_rx_parked = false;
 		}
 	}
-	ready = !en7580_phy_los(priv) && en7580_phy_ready(priv);
+	ready = !soc->rx_disabled && !en7580_phy_los(priv) && en7580_phy_ready(priv);
 	if (ready != priv->ready_reported) {
 		priv->ready_reported = ready;
 		dev_info(priv->dev, "PON receiver %s\n", ready ? "ready" : "not ready");
 	}
-	airoha_xpon_phy_set_tx_gpio(priv, ready && soc->xgspon_tx_requested);
+	airoha_xpon_phy_set_tx_gpio(priv, ready && soc->xgspon_tx_requested &&
+				    !READ_ONCE(priv->rogue_onu) &&
+				    !READ_ONCE(priv->tx_fault));
 	mod_delayed_work(system_wq, &priv->ready_work, msecs_to_jiffies(1000));
 out:
 	mutex_unlock(&soc->xgspon_lock);
@@ -1897,6 +2007,7 @@ static int en7580_phy_power_off_priv(struct airoha_xpon_phy *priv)
 	soc->xgspon_tx_requested = false;
 	airoha_xpon_phy_set_tx_gpio(priv, false);
 	mutex_unlock(&soc->xgspon_lock);
+	airoha_xpon_phy_disable_irq(priv);
 	cancel_delayed_work_sync(&priv->ready_work);
 	mutex_lock(&soc->xgspon_lock);
 	if (soc->xgspon_configured)
@@ -1904,6 +2015,8 @@ static int en7580_phy_power_off_priv(struct airoha_xpon_phy *priv)
 	ret = reset_control_assert(priv->reset);
 	soc->xgspon_configured = false;
 	soc->xgspon_calibrated = false;
+	soc->rx_disabled = false;
+	soc->tx_fault_asserted = false;
 	priv->ready_reported = false;
 	airoha_xpon_phy_set_vcc_enabled(priv, false);
 	mutex_unlock(&soc->xgspon_lock);
@@ -1944,6 +2057,7 @@ static int en7580_phy_set_submode(struct airoha_xpon_phy *priv,
 				  enum airoha_xpon_phy_submode submode)
 {
 	if (submode != AIROHA_XPON_PHY_SUBMODE_EPON &&
+	    submode != AIROHA_XPON_PHY_SUBMODE_XGPON &&
 	    submode != AIROHA_XPON_PHY_SUBMODE_XGSPON &&
 	    submode != AIROHA_XPON_PHY_SUBMODE_XEPON_10G_10G &&
 	    submode != AIROHA_XPON_PHY_SUBMODE_XEPON_10G_1G)
@@ -2023,10 +2137,25 @@ static int en7580_phy_power_on(struct airoha_xpon_phy *priv)
 			"PON TX PLL did not lock (status %#08x)\n", value);
 		goto err_power;
 	}
-	if (!en7580_phy_is_ieee(priv))
+	if (!en7580_phy_is_ieee(priv)) {
 		airoha_xpon_phy_rmw(priv, EN7580_PHY_PCS_DEBUG, BIT(0) | BIT(1), 0);
+		if (priv->submode == AIROHA_XPON_PHY_SUBMODE_XGPON) {
+			/* XG-PON 2.48832G upstream TX divider and 8-bit bus width. */
+			airoha_xpon_phy_rmw(priv, EN7580_PHY_TX_RESERVED0,
+					    GENMASK(12, 10) | GENMASK(5, 4),
+					    FIELD_PREP(GENMASK(12, 10), 0x3));
+			airoha_xpon_phy_rmw(priv, EN7580_PHY_TX_RATE_CTRL,
+					    GENMASK(1, 0), 0);
+			airoha_xpon_phy_rmw(priv, EN7580_PHY_PMA_MODE,
+					    BIT(16) | BIT(8), 0);
+			/* EN7580 0x0a84: BIT(0) = DBG_RX_FEC_DISABLE (0 = ON). */
+			airoha_xpon_phy_rmw(priv, EN7580_PHY_PCS_DEBUG,
+					    BIT(1) | BIT(0), 0);
+		}
+	}
 	airoha_xpon_phy_write(priv, EN7580_PHY_TX_FIR,
 			      priv->submode == AIROHA_XPON_PHY_SUBMODE_EPON ||
+			      priv->submode == AIROHA_XPON_PHY_SUBMODE_XGPON ||
 			      priv->submode == AIROHA_XPON_PHY_SUBMODE_XEPON_10G_1G ?
 			      0xc0000420 : 0xc11a5c20);
 	airoha_xpon_phy_rmw(priv, EN7580_PHY_MEM_CLK, GENMASK(1, 0), 3);
@@ -2060,8 +2189,21 @@ static int en7580_phy_power_on(struct airoha_xpon_phy *priv)
 		!!(priv->trans_invert & XPON_SETTING_TX_FAULT_INV) * BIT(24);
 	airoha_xpon_phy_rmw(priv, EN7580_PHY_PMA_SETTING0, BIT(8) | BIT(24), value);
 
+	/* Clear latched Rogue ONU counter and INT_STA0 before enabling IRQ. */
+	airoha_xpon_phy_rmw(priv, EN7580_PHY_PMA_SD_BEHAVIOR1, BIT(8), BIT(8));
+	airoha_xpon_phy_rmw(priv, EN7580_PHY_PMA_SD_BEHAVIOR1, BIT(8), 0);
+	value = airoha_xpon_phy_read(priv, EN7580_PHY_PMA_INT_STATUS0);
+	airoha_xpon_phy_write(priv, EN7580_PHY_PMA_INT_STATUS0, value);
+	airoha_xpon_phy_rmw(priv, EN7580_PHY_PMA_INT_ENABLE0,
+			    EN7580_PMA_ROGUE_ONU_INT,
+			    EN7580_PMA_ROGUE_ONU_INT);
+
 	soc->xgspon_calibrated = false;
 	soc->xgspon_rx_parked = true;
+	soc->rx_disabled = false;
+	soc->tx_fault_asserted = false;
+	WRITE_ONCE(priv->rogue_onu, false);
+	WRITE_ONCE(priv->tx_fault, false);
 	en7580_phy_run(priv, rx_disconnect);
 	/*
 	 * RX calibration depends on the optical signal, not PHY power validity.
@@ -2069,6 +2211,7 @@ static int en7580_phy_power_on(struct airoha_xpon_phy *priv)
 	 */
 	WRITE_ONCE(priv->powered, true);
 	priv->ready_reported = false;
+	airoha_xpon_phy_enable_irq(priv);
 	mod_delayed_work(system_wq, &priv->ready_work, msecs_to_jiffies(1000));
 	mutex_unlock(&soc->xgspon_lock);
 	dev_info(priv->dev, "EN7580 %s PHY powered; optical TX remains disabled\n",
@@ -2175,6 +2318,7 @@ static void en7580_phy_debugfs_init(struct airoha_xpon_phy *priv)
 
 static const struct xpon_link_mode en7580_modes[] = {
 	{ .tech = XPON_TECH_GPON, .rx_rate_mbps = 2488, .tx_rate_mbps = 1244 },
+	{ .tech = XPON_TECH_XGPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 2488 },
 	{ .tech = XPON_TECH_XGSPON, .rx_rate_mbps = 9953, .tx_rate_mbps = 9953 },
 	{ .tech = XPON_TECH_EPON, .rx_rate_mbps = 1250, .tx_rate_mbps = 1250 },
 	{ .tech = XPON_TECH_XEPON, .rx_rate_mbps = 10312, .tx_rate_mbps = 10312 },
@@ -2247,7 +2391,9 @@ static int en7580_xpon_phy_probe(struct airoha_xpon_phy *priv,
 
 static const struct airoha_xpon_phy_soc_data airoha_en7580_xpon_phy_data = {
 	.name = "EN7580",
+	.has_gpon_bip = true,
 	.has_xgspon_profiles = true,
+	.has_legacy_xgpon_rx_fec = true,
 	.pma_offset = EN7580_XPON_PHY_PMA_OFFSET,
 	.min_size = EN7580_XPON_PHY_PCS_MIN_SIZE,
 	.default_submode = AIROHA_XPON_PHY_SUBMODE_XGSPON,
@@ -2262,6 +2408,9 @@ static const struct airoha_xpon_phy_soc_data airoha_en7580_xpon_phy_data = {
 	.power_off = en7580_phy_power_off,
 	.get_link_state = en7580_phy_get_link_state,
 	.set_tx_enable = en7580_phy_set_tx_enable,
+	.set_rx_enable = en7580_phy_set_rx_enable_op,
+	.reset_rx = en7580_phy_reset_rx,
+	.check_faults = en7580_phy_check_faults,
 };
 
 static const struct of_device_id en7580_xpon_phy_of_match[] = {
