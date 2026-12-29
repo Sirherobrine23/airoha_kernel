@@ -195,7 +195,7 @@ int xgspon_ploam_up_build(void *buf, size_t len, const struct xgspon_ploam_up *m
 		       XGSPON_PLOAM_SN_LEN);
 		put_unaligned_be32(msg->sn.random_delay,
 				   &content[XGSPON_PLOAM_SN_OFF_DELAY]);
-		content[XGSPON_PLOAM_SN_OFF_CAPABILITY] = XGSPON_PLOAM_SN_CAPABILITY;
+		content[XGSPON_PLOAM_SN_OFF_CAPABILITY] = msg->sn.rate_cap & 0x03;
 		break;
 
 	case XGSPON_PLOAM_UP_REGISTRATION:
