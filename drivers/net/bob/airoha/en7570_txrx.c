@@ -571,17 +571,18 @@ void en7570_apd_update(struct en7570_priv *priv)
 	en7570_apd_write(priv, code);
 }
 
-void en7570_rogue_clear(struct en7570_priv *priv)
+int en7570_rogue_clear(struct en7570_priv *priv)
 {
-	lddla_update8(&priv->lddla, EN7570_ROGUE_ONU_DET_CTRL + 1, EN7570_ROGUE_ONU_MASK,
-		       EN7570_ROGUE_ONU_CLEAR);
+	return lddla_update8(&priv->lddla, EN7570_ROGUE_ONU_DET_CTRL + 1,
+			     EN7570_ROGUE_ONU_MASK, EN7570_ROGUE_ONU_CLEAR);
 }
 
 /* Clear the safe-circuit latch and the APD OVP latch. */
-void en7570_safe_reset(struct en7570_priv *priv)
+int en7570_safe_reset(struct en7570_priv *priv)
 {
-	lddla_update8(&priv->lddla, EN7570_SAFE_PROTECT + 1, EN7570_SAFE_CIRCUIT_MASK,
-		       EN7570_SAFE_CIRCUIT_RESET);
+	return lddla_update8(&priv->lddla, EN7570_SAFE_PROTECT + 1,
+			     EN7570_SAFE_CIRCUIT_MASK,
+			     EN7570_SAFE_CIRCUIT_RESET);
 }
 
 /* Compare cached Tx-power / bias DDMI words against alarm thresholds. */

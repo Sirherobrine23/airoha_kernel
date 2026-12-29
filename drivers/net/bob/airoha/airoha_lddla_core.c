@@ -541,7 +541,9 @@ static int airoha_lddla_bob_set_mode(struct bob_device *bob,
 	 * T0/T1 burst delay and TGEN reconfiguration).  A0/A2 MD32 chips
 	 * (EN7572/EN7573) support their declared mode table directly.
 	 */
-	if (lddla->ops->set_mode)
+	if (lddla->ops->set_bob_mode)
+		ret = lddla->ops->set_bob_mode(lddla, mode);
+	else if (lddla->ops->set_mode)
 		ret = lddla->ops->set_mode(lddla, pon_mode);
 	else if (lddla->ops->bob_format == AIROHA_LDDLA_BOB_FORMAT_WORDS &&
 		 lddla->pon_mode != AIROHA_PON_UNKNOWN)
@@ -599,36 +601,113 @@ static int airoha_lddla_bob_get_telemetry(struct bob_device *bob,
 	}
 	telem->alarms = lddla->alarm;
 	telem->valid |= BOB_TELEM_F_ALARMS;
+	if (lddla->warnings_valid) {
+		telem->warnings = lddla->warnings;
+		telem->valid |= BOB_TELEM_F_WARNINGS;
+	}
 
 	mutex_unlock(&lddla->lock);
 	return telem->valid ? 0 : -ENODATA;
+}
+
+static int airoha_lddla_bob_get_thresholds(struct bob_device *bob,
+					   struct bob_thresholds *thresh)
+{
+	struct airoha_lddla *lddla = bob_get_drvdata(bob);
+	int ret;
+
+	if (!lddla || !thresh)
+		return -EINVAL;
+
+	if (!lddla->ops->get_thresholds) {
+		if (!lddla->ops->thresholds)
+			return -EOPNOTSUPP;
+		*thresh = *lddla->ops->thresholds;
+		return 0;
+	}
+
+	ret = lddla_lock(lddla);
+	if (ret)
+		return ret;
+
+	ret = lddla->ops->get_thresholds(lddla, thresh);
+	mutex_unlock(&lddla->lock);
+	return ret;
 }
 
 static int airoha_lddla_bob_get_state(struct bob_device *bob,
 				      struct bob_state *state)
 {
 	struct airoha_lddla *lddla = bob_get_drvdata(bob);
+	bool bob_valid, ready, tx_enabled, tx_fault, rx_los, rogue_onu;
 
 	if (!lddla || !state)
 		return -EINVAL;
 
+	bob_valid = READ_ONCE(lddla->bob_valid);
+	ready = READ_ONCE(lddla->ready);
+	tx_enabled = READ_ONCE(lddla->tx_enabled);
+	tx_fault = READ_ONCE(lddla->tx_fault_latched);
+	rx_los = READ_ONCE(lddla->rx_los);
+	rogue_onu = READ_ONCE(lddla->rogue_onu);
+
 	memset(state, 0, sizeof(*state));
 	state->present = true;
-	state->calibrated = lddla->bob_valid;
+	state->calibrated = bob_valid;
+	state->rx_los = rx_los;
+	state->rx_sd = !rx_los;
+	state->rogue_onu = rogue_onu;
 	state->valid = BOB_STATE_F_PRESENT | BOB_STATE_F_READY |
-		       BOB_STATE_F_CALIBRATED;
+		       BOB_STATE_F_CALIBRATED | BOB_STATE_F_RX_LOS |
+		       BOB_STATE_F_RX_SD | BOB_STATE_F_ROGUE_ONU;
 
 	if (lddla->ops->tx_enable) {
-		state->ready = lddla->ready && lddla->bob_valid &&
-			       !lddla->tx_fault_latched;
-		state->tx_enabled = lddla->tx_enabled;
-		state->tx_fault = lddla->tx_fault_latched;
+		state->ready = ready && bob_valid && !tx_fault && !rogue_onu;
+		state->tx_enabled = tx_enabled;
+		state->tx_fault = tx_fault;
 		state->valid |= BOB_STATE_F_TX_ENABLED | BOB_STATE_F_TX_FAULT;
 	} else {
-		state->ready = true;
+		state->ready = !tx_fault && !rogue_onu;
+		state->tx_fault = tx_fault;
+		state->valid |= BOB_STATE_F_TX_FAULT;
 	}
 
 	return 0;
+}
+
+void lddla_update_state(struct airoha_lddla *lddla, bool rx_los,
+			bool tx_fault, bool rogue_onu)
+{
+	u32 events = 0;
+
+	if (!lddla)
+		return;
+
+	if (lddla->state_initialized) {
+		if (rx_los != lddla->rx_los)
+			events |= BOB_EVENT_LOS;
+		if (tx_fault && !lddla->tx_fault_latched)
+			events |= BOB_EVENT_TX_FAULT;
+		if (rogue_onu && !lddla->rogue_onu)
+			events |= BOB_EVENT_ROGUE_ONU;
+		if (lddla->alarm != lddla->last_alarm)
+			events |= BOB_EVENT_ALARM;
+	} else {
+		if (tx_fault)
+			events |= BOB_EVENT_TX_FAULT;
+		if (rogue_onu)
+			events |= BOB_EVENT_ROGUE_ONU;
+		lddla->state_initialized = true;
+	}
+
+	WRITE_ONCE(lddla->rx_los, rx_los);
+	if (tx_fault)
+		WRITE_ONCE(lddla->tx_fault_latched, true);
+	WRITE_ONCE(lddla->rogue_onu, rogue_onu);
+	lddla->last_alarm = lddla->alarm;
+
+	if (events && lddla->bob_dev)
+		bob_notify_event(lddla->bob_dev, events);
 }
 
 static int airoha_lddla_bob_tx_enable(struct bob_device *bob, bool enable)
@@ -699,6 +778,7 @@ static int airoha_lddla_bob_set_link_state(struct bob_device *bob, bool up)
 static const struct bob_ops airoha_lddla_bob_ops = {
 	.set_mode = airoha_lddla_bob_set_mode,
 	.get_telemetry = airoha_lddla_bob_get_telemetry,
+	.get_thresholds = airoha_lddla_bob_get_thresholds,
 	.get_state = airoha_lddla_bob_get_state,
 	.tx_enable = airoha_lddla_bob_tx_enable,
 	.tx_rearm = airoha_lddla_bob_tx_rearm,
@@ -888,7 +968,11 @@ int lddla_frontend_register(struct airoha_lddla *lddla)
 		desc->capabilities |= BOB_CAP_TX_POWER;
 	if (ops->rx_power_refresh)
 		desc->capabilities |= BOB_CAP_RX_POWER;
-	desc->capabilities |= BOB_CAP_ALARMS;
+	desc->capabilities |= BOB_CAP_ALARMS | BOB_CAP_TX_FAULT |
+			      BOB_CAP_RX_LOS | BOB_CAP_RX_SD |
+			      BOB_CAP_ROGUE_ONU;
+	if (ops->tx_enable)
+		desc->capabilities |= BOB_CAP_TX_DISABLE;
 	if (ops->tx_rearm)
 		desc->capabilities |= BOB_CAP_TX_REARM;
 	if (ops->tx_timing_calibrate)

@@ -13,6 +13,7 @@
  * the whole operation.  Probe-time firmware loading runs single-threaded
  * before the worker is scheduled and does not take the lock.
  */
+#include <linux/bob_sff8472.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/i2c.h>
@@ -351,6 +352,19 @@ static bool en7572_thld_unset(struct en7572_priv *priv)
 	return b[0] == 0xff && b[1] == 0xff && b[2] == 0xff && b[3] == 0xff;
 }
 
+static void en7572_copy_tx_ddmi(struct en7572_priv *priv)
+{
+	struct airoha_lddla *lddla = &priv->lddla;
+	u8 *eye1 = &lddla->bob[EN7572_BOB_A0(EN7572_BOB_TSSI_CAL_1)];
+	const u8 *eye0 = &lddla->bob[EN7572_BOB_A2(EN7572_BOB_TSSI_CAL_1)];
+
+	if (!lddla->bob_valid)
+		return;
+
+	if (!memchr_inv(eye1, 0xff, 4))
+		memcpy(eye1, eye0, 4);
+}
+
 /**
  * en7572_init() - reset the device, load firmware and release the MD32.
  * @priv: device
@@ -394,17 +408,141 @@ int en7572_init(struct en7572_priv *priv)
 	en7572_word_wr(priv, EN7572_DEV_A2, EN7572_A2_ALARM_FLAGS, 0);
 	en7572_word_wr(priv, EN7572_DEV_A2, EN7572_A2_WARN_FLAGS, 0);
 
+	/* Populate missing 2nd-eye TX DDMI cal from eye 0 (SDK CopyTxDDMI). */
+	en7572_copy_tx_ddmi(priv);
+
 	ret = en7572_bit_wr(priv, EN7572_MD32_EN_CFG, 0, 0, 1); /* release MCU */
 	if (ret)
 		return ret;
 	priv->mcu_ready = true;
+	priv->lddla.ready = true;
+	/*
+	 * Keep tx_enabled false until the xPON stack explicitly enables TX via
+	 * en7572_op_tx_enable(). Reading RG_TX_DIS[8] right after releasing
+	 * the MD32 MCU can return 0 even while an external board TX_DISABLE
+	 * GPIO holds the laser off, which would allow en7572_alarms() to
+	 * falsely latch tx_fault and force ready=0 before pon0 ever starts.
+	 */
+	priv->lddla.tx_enabled = false;
 
 	/* Arm the control loops: first pass after BEN comes up. */
 	priv->ri_first_boot = true;
 	priv->ri_wait_s = 5;
 	priv->ap_wait_s = 1;
+	priv->sc_first_boot = true;
+	priv->sc_wait_s = 5;
 
 	dev_info(priv->lddla.dev, "MD32 firmware running\n");
+	return 0;
+}
+
+static int en7572_op_tx_enable(struct airoha_lddla *lddla, bool enable)
+{
+	struct en7572_priv *priv = container_of(lddla, struct en7572_priv, lddla);
+	int ret;
+
+	if (enable && (!lddla->ready || lddla->tx_fault_latched ||
+		       lddla->rogue_onu)) {
+		dev_warn_ratelimited(lddla->dev,
+				     "EN7572 refusing TX enable: ready=%u fault=%u rogue=%u\n",
+				     lddla->ready, lddla->tx_fault_latched,
+				     lddla->rogue_onu);
+		return -EIO;
+	}
+
+	ret = en7572_bit_wr(priv, EN7572_RG_TX_DIS, 9, 9, enable ? 0 : 1);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(lddla->tx_enabled, enable);
+	return 0;
+}
+
+static int en7572_op_tx_rearm(struct airoha_lddla *lddla)
+{
+	struct en7572_priv *priv = container_of(lddla, struct en7572_priv, lddla);
+	bool ocp_en;
+	u8 status = 0;
+	int ret;
+
+	if (!lddla->ready)
+		return -EIO;
+
+	ret = en7572_bit_wr(priv, EN7572_RG_TX_DIS, 9, 9, 1);
+	if (ret)
+		return ret;
+	WRITE_ONCE(lddla->tx_enabled, false);
+	msleep(10);
+
+	ocp_en = !!en7572_bit_rd(priv, EN7572_RG_OCP_CTRL, 30, 30);
+	if (ocp_en && en7572_bit_rd(priv, EN7572_RG_OCP_STATUS, 8, 8)) {
+		ret = en7572_bit_wr(priv, EN7572_RG_OCP_CTRL, 30, 30, 0);
+		if (ret)
+			return ret;
+		msleep(1);
+		ret = en7572_bit_wr(priv, EN7572_RG_OCP_CTRL, 30, 30, 1);
+		if (ret)
+			return ret;
+		msleep(1);
+		if (en7572_bit_rd(priv, EN7572_RG_OCP_STATUS, 8, 8)) {
+			WRITE_ONCE(lddla->tx_fault_latched, true);
+			return -EIO;
+		}
+	}
+
+	ret = en7572_bit_wr(priv, EN7572_RG_TX_DIS, 9, 9, 0);
+	if (ret)
+		return ret;
+	msleep(10);
+
+	ret = en7572_rd(priv, EN7572_DEV_A2, EN7572_A2_STATUS_CTRL, &status, 1);
+	if (ret || (status & BOB_SFF_STATUS_TX_FAULT) ||
+	    (ocp_en && en7572_bit_rd(priv, EN7572_RG_OCP_STATUS, 8, 8))) {
+		en7572_bit_wr(priv, EN7572_RG_TX_DIS, 9, 9, 1);
+		WRITE_ONCE(lddla->tx_fault_latched, true);
+		WRITE_ONCE(lddla->tx_enabled, false);
+		return ret ? ret : -EIO;
+	}
+
+	WRITE_ONCE(lddla->tx_fault_latched, false);
+	WRITE_ONCE(lddla->rogue_onu, false);
+	WRITE_ONCE(lddla->tx_enabled, true);
+	return 0;
+}
+
+static int en7572_op_set_bob_mode(struct airoha_lddla *lddla,
+				  const struct bob_mode *mode)
+{
+	struct en7572_priv *priv = container_of(lddla, struct en7572_priv, lddla);
+	int eye = 0;
+
+	/* SDK phy_init.c:954-966: eye 0 for XG/XGS/ITU-T, eye 1 for XEPON/EPON. */
+	switch (mode->protocol) {
+	case BOB_PROTO_EPON:
+	case BOB_PROTO_XEPON:
+		lddla->pon_mode = AIROHA_PON_EPON;
+		eye = 1;
+		break;
+	case BOB_PROTO_GPON:
+	case BOB_PROTO_XGPON:
+	case BOB_PROTO_XGSPON:
+	case BOB_PROTO_NGPON2:
+		lddla->pon_mode = AIROHA_PON_GPON;
+		eye = 0;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	if (lddla->bob_valid) {
+		const u8 *eye1 = &lddla->bob[EN7572_BOB_A0(0x80)];
+
+		if (eye == 1 && (!memchr_inv(eye1, 0xff, 0x80) ||
+				 !memchr_inv(eye1, 0, 0x80)))
+			eye = 0;
+		en7572_adaptive_pon(priv, eye);
+	}
+
 	return 0;
 }
 
@@ -432,8 +570,25 @@ void en7572_tick(struct en7572_priv *priv)
 	en7572_rx_power_refresh(lddla);
 	en7572_alarms(priv);
 
-	en7572_reduce_imod(priv);
-	en7572_adaptive_pav(priv);
+	{
+		u8 custom = en7572_a2_byte(priv, EN7572_A2_CUSTOM_FUNC);
+
+		/* SDK en7572_init.c:548-551: mutually exclusive custom loops. */
+		if (custom != 0xff) {
+			if (!(custom & BIT(1))) {
+				const u8 *eye1 = &lddla->bob[EN7572_BOB_A0(0x80)];
+
+				if (lddla->bob_valid &&
+				    memchr_inv(eye1, 0xff, 0x80) &&
+				    memchr_inv(eye1, 0, 0x80))
+					en7572_second_cal_switch(priv);
+				else
+					en7572_adaptive_pav(priv);
+			} else if (!(custom & BIT(0))) {
+				en7572_reduce_imod(priv);
+			}
+		}
+	}
 
 	priv->cnt++;
 }
@@ -507,6 +662,10 @@ static const struct airoha_lddla_ops en7572_ops = {
 	.tx_power_refresh = en7572_tx_power_refresh,
 	.rx_power_refresh = en7572_rx_power_refresh,
 	.diag_show	= en7572_diag_show,
+	.tx_enable	= en7572_op_tx_enable,
+	.tx_rearm	= en7572_op_tx_rearm,
+	.set_bob_mode	= en7572_op_set_bob_mode,
+	.get_thresholds	= en7572_get_thresholds,
 };
 
 static const struct airoha_lddla_ops en7573_ops = {
@@ -526,6 +685,10 @@ static const struct airoha_lddla_ops en7573_ops = {
 	.tx_power_refresh = en7572_tx_power_refresh,
 	.rx_power_refresh = en7572_rx_power_refresh,
 	.diag_show	= en7572_diag_show,
+	.tx_enable	= en7572_op_tx_enable,
+	.tx_rearm	= en7572_op_tx_rearm,
+	.set_bob_mode	= en7572_op_set_bob_mode,
+	.get_thresholds	= en7572_get_thresholds,
 };
 
 /* ------------------------------------------------------------------ */

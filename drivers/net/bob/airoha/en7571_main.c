@@ -307,6 +307,28 @@ void en7571_tick(struct en7571_priv *priv)
 		}
 	}
 
+	/* Poll RX LOS (0x0130[24]) and TX fault / Rogue ONU state (O2..O5). */
+	{
+		u32 los = 0, safe = 0, rogue = 0;
+		bool rx_los = priv->lddla.rx_los;
+		bool tx_fault = false;
+		bool rogue_onu = priv->lddla.rogue_onu;
+
+		if (!lddla_rd32(&priv->lddla, EN7571_LOS_DBG_RG, &los))
+			rx_los = !!(los & EN7571_LOS_STATUS_MASK);
+
+		if (priv->lddla.tx_enabled || priv->lddla.rogue_onu ||
+		    priv->lddla.tx_fault_latched) {
+			if (!lddla_rd32(&priv->lddla, EN7571_SAFE_PROTECT,
+					&safe))
+				tx_fault = !!(safe & EN7571_TX_FAULT_STATUS_MASK);
+			if (!lddla_rd32(&priv->lddla, EN7571_ROGUE_ONU_DET_CTRL,
+					&rogue))
+				rogue_onu = !!(rogue & EN7571_ROGUE_ONU_STATUS_MASK);
+		}
+		lddla_update_state(&priv->lddla, rx_los, tx_fault, rogue_onu);
+	}
+
 	priv->cnt++;
 }
 
@@ -397,8 +419,13 @@ static void en7571_op_set_link_state(struct airoha_lddla *lddla, bool up)
 		container_of(lddla, struct en7571_priv, lddla);
 
 	WRITE_ONCE(priv->traffic_up, up);
-	if (!up)
+	if (up) {
+		if (!READ_ONCE(lddla->rogue_onu) &&
+		    !READ_ONCE(lddla->tx_fault_latched))
+			WRITE_ONCE(priv->rogue_rearm_count, 0);
+	} else {
 		atomic_set(&priv->traffic_dropped, 1);
+	}
 }
 
 #define EN7571_MAX_ROGUE_REARMS		3
@@ -411,11 +438,12 @@ static int en7571_op_tx_enable(struct airoha_lddla *lddla, bool enable)
 	if (!enable)
 		return en7571_quiesce(priv, "tx-disable");
 
-	if (!lddla->bob_valid || !lddla->ready || lddla->tx_fault_latched) {
+	if (!lddla->bob_valid || !lddla->ready ||
+	    lddla->tx_fault_latched || lddla->rogue_onu) {
 		dev_warn_ratelimited(lddla->dev,
-				     "EN7571 refusing TX enable: cal=%u ready=%u fault=%u\n",
+				     "EN7571 refusing TX enable: cal=%u ready=%u fault=%u rogue=%u\n",
 				     lddla->bob_valid, lddla->ready,
-				     lddla->tx_fault_latched);
+				     lddla->tx_fault_latched, lddla->rogue_onu);
 		return -EIO;
 	}
 
@@ -424,18 +452,18 @@ static int en7571_op_tx_enable(struct airoha_lddla *lddla, bool enable)
 		return ret;
 	ret = en7571_dcl_start(priv);
 	if (ret) {
-		lddla->tx_fault_latched = true;
+		WRITE_ONCE(lddla->tx_fault_latched, true);
 		return ret;
 	}
 
-	lddla->tx_enabled = true;
+	WRITE_ONCE(lddla->tx_enabled, true);
 	return 0;
 }
 
 static int en7571_op_tx_rearm(struct airoha_lddla *lddla)
 {
 	struct en7571_priv *priv = container_of(lddla, struct en7571_priv, lddla);
-	u32 rogue_sts = 0;
+	u32 rogue_sts = 0, safe_sts = 0;
 	int ret;
 
 	if (!lddla->bob_valid || !lddla->ready)
@@ -443,49 +471,64 @@ static int en7571_op_tx_rearm(struct airoha_lddla *lddla)
 
 	ret = lddla_rd32(lddla, EN7571_ROGUE_ONU_DET_CTRL, &rogue_sts);
 	if (ret) {
-		lddla->tx_fault_latched = true;
+		en7571_quiesce(priv, "rogue-read-fail");
+		WRITE_ONCE(lddla->tx_fault_latched, true);
 		dev_warn(lddla->dev, "EN7571 rogue status read failed: %d\n",
 			 ret);
 		return ret;
 	}
 
 	if (rogue_sts & EN7571_ROGUE_ONU_STATUS_MASK) {
-		if (priv->rogue_rearm_count >= EN7571_MAX_ROGUE_REARMS) {
-			lddla->tx_fault_latched = true;
+		if (READ_ONCE(priv->rogue_rearm_count) >= EN7571_MAX_ROGUE_REARMS) {
+			en7571_quiesce(priv, "rogue-rearm-limit");
+			WRITE_ONCE(lddla->tx_fault_latched, true);
+			WRITE_ONCE(lddla->rogue_onu, true);
 			dev_crit(lddla->dev,
 				 "EN7571 rogue-ONU rearm limit (%u) reached; TX locked off\n",
 				 EN7571_MAX_ROGUE_REARMS);
 			return -EIO;
 		}
-		priv->rogue_rearm_count++;
+		WRITE_ONCE(priv->rogue_rearm_count,
+			   READ_ONCE(priv->rogue_rearm_count) + 1);
 		ret = en7571_rogue_clear(priv);
-		if (ret) {
-			lddla->tx_fault_latched = true;
+		if (ret ||
+		    lddla_rd32(lddla, EN7571_ROGUE_ONU_DET_CTRL, &rogue_sts) ||
+		    (rogue_sts & EN7571_ROGUE_ONU_STATUS_MASK)) {
+			en7571_quiesce(priv, "rogue-clear-fail");
+			WRITE_ONCE(lddla->tx_fault_latched, true);
+			WRITE_ONCE(lddla->rogue_onu, true);
 			dev_warn(lddla->dev,
-				 "EN7571 rogue clear failed: %d\n", ret);
-			return ret;
+				 "EN7571 rogue latch did not clear (ret=%d sts=0x%08x)\n",
+				 ret, rogue_sts);
+			return ret ? ret : -EIO;
 		}
+	}
+
+	ret = en7571_safe_reset(priv);
+	if (ret ||
+	    lddla_rd32(lddla, EN7571_SAFE_PROTECT, &safe_sts) ||
+	    (safe_sts & EN7571_TX_FAULT_STATUS_MASK)) {
+		en7571_quiesce(priv, "safe-reset-fail");
+		WRITE_ONCE(lddla->tx_fault_latched, true);
+		dev_warn(lddla->dev,
+			 "EN7571 TX fault latch did not clear (ret=%d safe=0x%08x)\n",
+			 ret, safe_sts);
+		return ret ? ret : -EIO;
 	}
 
 	ret = en7571_dcl_start(priv);
 	if (ret) {
-		lddla->tx_fault_latched = true;
+		en7571_quiesce(priv, "rearm-dcl-fail");
+		WRITE_ONCE(lddla->tx_fault_latched, true);
 		dev_warn(lddla->dev, "EN7571 TX rearm DCL failed: %d\n", ret);
-		return ret;
-	}
-
-	ret = en7571_safe_reset(priv);
-	if (ret) {
-		lddla->tx_fault_latched = true;
-		dev_warn(lddla->dev, "EN7571 TX rearm safe reset failed: %d\n",
-			 ret);
 		return ret;
 	}
 
 	priv->tx_high_power_streak = 0;
 	priv->tx_high_bias_streak = 0;
-	lddla->tx_fault_latched = false;
-	lddla->tx_enabled = true;
+	WRITE_ONCE(lddla->tx_fault_latched, false);
+	WRITE_ONCE(lddla->rogue_onu, false);
+	WRITE_ONCE(lddla->tx_enabled, true);
 	return 0;
 }
 

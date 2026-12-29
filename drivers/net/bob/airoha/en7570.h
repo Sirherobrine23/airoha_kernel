@@ -98,6 +98,7 @@ struct en7570_priv {
 
 	/* Free-running 1 Hz tick counter and helpers. */
 	u32 cnt7570;
+	u32 rogue_rearm_count;
 	s32 mpd_cal_cnt;
 	int tec_cnt;
 	/* Cached bias is not a fresh measurement after an I2C failure. */
@@ -152,8 +153,8 @@ void en7570_pattern_stop(struct en7570_priv *priv);
 void en7570_apd_init(struct en7570_priv *priv);
 void en7570_apd_update(struct en7570_priv *priv);
 void en7570_apd_write(struct en7570_priv *priv, u8 code);
-void en7570_rogue_clear(struct en7570_priv *priv);
-void en7570_safe_reset(struct en7570_priv *priv);
+int en7570_rogue_clear(struct en7570_priv *priv);
+int en7570_safe_reset(struct en7570_priv *priv);
 void en7570_tx_alarms(struct en7570_priv *priv);
 
 /* --- Rx path (en7570_txrx.c) --- */

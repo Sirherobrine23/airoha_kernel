@@ -164,15 +164,15 @@ void en7572_reduce_imod(struct en7572_priv *priv)
 	}
 
 	if (priv->ri_assert) {
-		u16 tune = priv->ri_imod_max_new -
-			   en7572_a2_byte(priv, EN7572_A2_SLOPE_TIME) *
-			   (temperature - priv->ri_temp_org);
+		s32 tune = (s32)priv->ri_imod_max_new -
+			   (s32)en7572_a2_byte(priv, EN7572_A2_SLOPE_TIME) *
+			   (s32)(temperature - priv->ri_temp_org);
 
-		if (tune > priv->ri_imod_max_new)
+		if (tune > (s32)priv->ri_imod_max_new)
 			tune = priv->ri_imod_max_new;
-		else if (tune < priv->ri_imod_max_new / 2)
+		else if (tune < (s32)(priv->ri_imod_max_new / 2))
 			tune = priv->ri_imod_max_new / 2;
-		en7572_bit_wr(priv, EN7572_RG_IMOD_MAX, 0, 11, tune);
+		en7572_bit_wr(priv, EN7572_RG_IMOD_MAX, 0, 11, (u32)tune);
 	}
 
 	if (temperature < priv->ri_temp_org && priv->ri_assert) {
@@ -267,4 +267,130 @@ void en7572_adaptive_pav(struct en7572_priv *priv)
 	}
 
 	priv->ap_wait_s = en7572_a2_byte(priv, EN7572_A2_SLOPE_TIME);
+}
+
+static bool en7572_eye1_valid(struct en7572_priv *priv)
+{
+	const u8 *eye1 = &priv->lddla.bob[EN7572_BOB_A0(0x80)];
+
+	return priv->lddla.bob_valid && memchr_inv(eye1, 0xff, 0x80) &&
+	       memchr_inv(eye1, 0, 0x80);
+}
+
+static bool en7572_apply_cal_switch(struct en7572_priv *priv, int eye)
+{
+	if (eye == 1 && !en7572_eye1_valid(priv))
+		return false;
+
+	en7572_bit_wr(priv, EN7572_RG_LOOP_EN, 4, 6, 4); /* debug mode */
+	en7572_byte_wr(priv, EN7572_DEV_A2, EN7572_A2_MCU_IDLE, 0x01);
+
+	en7572_adaptive_pon(priv, eye);
+
+	en7572_bit_wr(priv, EN7572_RG_APC_CNT, 16, 31, 16384);
+	en7572_bit_wr(priv, EN7572_RG_ERC_CNT, 0, 3, 15);
+	priv->sc_in_switch = true;
+
+	en7572_bit_wr(priv, EN7572_RG_LOOP_EN, 4, 6, 2); /* DCL mode */
+	return true;
+}
+
+/**
+ * en7572_second_cal_switch() - switch to 2nd calibration eye at high temp/sat.
+ * @priv: device
+ *
+ * Ports SDK second_cal_switch_task_wait() to the 1 Hz worker: when Iav/Imod
+ * saturates, switches to eye 1 (A0 half) with fast APC/ERC convergence and
+ * switches back to eye 0 (A2 half) once temperature drops by the hysteresis
+ * delta in A2 0xE9.  Gated by custom-function bit 1 (0 = enabled, 1 = disabled).
+ */
+void en7572_second_cal_switch(struct en7572_priv *priv)
+{
+	u16 iav_code, imod_code, iav_max, imod_max;
+	s16 temperature;
+	u32 delay_s = 5;
+
+	if (priv->sc_wait_s) {
+		priv->sc_wait_s--;
+		return;
+	}
+	if (!en7572_eye1_valid(priv) ||
+	    en7572_bit_rd(priv, EN7572_A2_CUSTOM_FUNC, 1, 1) == 1) {
+		priv->sc_wait_s = 5;
+		return;
+	}
+
+	if (priv->sc_in_switch) {
+		priv->sc_in_switch = false;
+		en7572_bit_wr(priv, EN7572_RG_APC_CNT, 16, 31, 256);
+		en7572_bit_wr(priv, EN7572_RG_ERC_CNT, 0, 3, 5);
+		en7572_byte_wr(priv, EN7572_DEV_A2, EN7572_A2_MCU_IDLE, 0xff);
+		priv->sc_wait_s = 30;
+		return;
+	}
+
+	iav_code = en7572_bit_rd(priv, EN7572_CSR_IAV, 0, 12);
+	imod_code = en7572_bit_rd(priv, EN7572_CSR_IBIAS_IMOD, 16, 27);
+	iav_max = (en7572_a2_byte(priv, EN7572_A2_IAV_MAX) << 5) | 0x1e;
+	imod_max = (en7572_a2_byte(priv, EN7572_A2_IMOD_MAX) << 4) | 0xf;
+	temperature = en7572_bosa_temp(priv);
+
+	if (priv->sc_first_boot) {
+		u8 ht_th;
+
+		if (en7572_bit_rd(priv, EN7572_RG_BEN_STATUS, 0, 0) == 0) {
+			priv->sc_wait_s = 5;
+			return;
+		}
+		priv->sc_first_boot = false;
+		ht_th = en7572_a2_byte(priv, EN7572_A2_APC_RED_LMT);
+		if (ht_th == 0xff)
+			priv->sc_temp_org = 80;
+		else
+			priv->sc_temp_org = (s8)ht_th -
+				en7572_a2_byte(priv, EN7572_A2_BOSA_TEMP_OFFSET);
+
+		if (iav_code == iav_max || imod_code == imod_max) {
+			priv->sc_assert = true;
+			priv->sc_cnt1 = 0;
+			priv->sc_cnt2 = 0;
+			en7572_apply_cal_switch(priv, 1);
+			priv->sc_wait_s = 5;
+			return;
+		}
+	}
+
+	delay_s = ((iav_max - iav_code < 5) || (imod_max - imod_code < 5)) ? 5 : 30;
+
+	if ((iav_code == iav_max || imod_code == imod_max) && !priv->sc_assert) {
+		priv->sc_cnt1++;
+		priv->sc_cnt2 = 0;
+		delay_s = 2;
+	} else if ((priv->sc_temp_org - temperature) >
+		   en7572_a2_byte(priv, EN7572_A2_SECOND_CAL_DELTA) &&
+		   priv->sc_assert) {
+		priv->sc_cnt2++;
+		priv->sc_cnt1 = 0;
+		delay_s = 5;
+	}
+
+	if (priv->sc_cnt1 >= 5) {
+		priv->sc_assert = true;
+		priv->sc_cnt1 = 0;
+		priv->sc_cnt2 = 0;
+		priv->sc_temp_org = temperature;
+		en7572_apply_cal_switch(priv, 1);
+		priv->sc_wait_s = 10;
+		return;
+	}
+	if (priv->sc_cnt2 >= 4) {
+		priv->sc_assert = false;
+		priv->sc_cnt1 = 0;
+		priv->sc_cnt2 = 0;
+		en7572_apply_cal_switch(priv, 0);
+		priv->sc_wait_s = 30;
+		return;
+	}
+
+	priv->sc_wait_s = delay_s;
 }

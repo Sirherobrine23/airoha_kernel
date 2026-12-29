@@ -134,13 +134,18 @@
 #define EN7570_T1_T0_SETTING1		0x66	/* initial sweep value */
 #define EN7570_TIMER_RESET_VALUE	0x7f
 
-/* SAFE_PROTECT: safe-circuit reset (byte 1 bit 6). */
+/* SAFE_PROTECT: safe-circuit reset (byte 1 bit 6) and TX fault status (bit 15). */
 #define EN7570_SAFE_CIRCUIT_MASK	0xbf
 #define EN7570_SAFE_CIRCUIT_RESET	0x40
+#define EN7570_TX_FAULT_STATUS_MASK	BIT(15)
 
-/* ROGUE_ONU_DET_CTRL: clear bit (byte 1 bit 0). */
+/* ROGUE_ONU_DET_CTRL: clear bit (byte 1 bit 0) and status bit (bit 10). */
 #define EN7570_ROGUE_ONU_MASK		0xfe
 #define EN7570_ROGUE_ONU_CLEAR		0x01
+#define EN7570_ROGUE_ONU_STATUS_MASK	BIT(10)
+
+/* LOS_DBG_RG (0x0130): RX LOS status lives in byte 3 bit 0 (BIT(24)). */
+#define EN7570_LOS_STATUS_MASK		BIT(24)
 
 /* APD_DAC_CODE control bits. */
 #define EN7570_APD_CONTROL_ENABLE	0x01	/* byte 1 bit 0 */

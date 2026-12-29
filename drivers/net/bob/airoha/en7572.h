@@ -56,6 +56,15 @@ struct en7572_priv {
 	u8 ap_inc_cnt;
 	u32 ap_wait_s;
 
+	/* second-cal-switch loop state (en7572_loop.c). */
+	bool sc_assert;
+	bool sc_in_switch;
+	bool sc_first_boot;
+	s16 sc_temp_org;
+	u8 sc_cnt1;
+	u8 sc_cnt2;
+	u32 sc_wait_s;
+
 	u32 cnt;			/* free-running 1 Hz tick counter */
 };
 
@@ -94,11 +103,14 @@ u16 en7572_bias_refresh(struct airoha_lddla *lddla);
 u16 en7572_tx_power_refresh(struct airoha_lddla *lddla);
 u16 en7572_rx_power_refresh(struct airoha_lddla *lddla);
 void en7572_alarms(struct en7572_priv *priv);
+int en7572_get_thresholds(struct airoha_lddla *lddla,
+			  struct bob_thresholds *thresh);
 void en7572_diag_show(struct airoha_lddla *lddla, struct seq_file *s);
 
 /* --- Runtime control loops (en7572_loop.c) --- */
 bool en7572_adaptive_pon(struct en7572_priv *priv, int mode);
 void en7572_reduce_imod(struct en7572_priv *priv);
 void en7572_adaptive_pav(struct en7572_priv *priv);
+void en7572_second_cal_switch(struct en7572_priv *priv);
 
 #endif /* _EN7572_H */

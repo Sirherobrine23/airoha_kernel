@@ -187,6 +187,10 @@ struct airoha_lddla_ops {
 	int (*tx_timing_calibrate)(struct airoha_lddla *lddla);
 	void (*set_link_state)(struct airoha_lddla *lddla, bool up);
 	int (*set_mode)(struct airoha_lddla *lddla, int pon_mode);
+	int (*set_bob_mode)(struct airoha_lddla *lddla,
+			    const struct bob_mode *mode);
+	int (*get_thresholds)(struct airoha_lddla *lddla,
+			      struct bob_thresholds *thresh);
 };
 
 /**
@@ -234,6 +238,10 @@ struct airoha_lddla {
 	bool ready;
 	bool tx_enabled;
 	bool tx_fault_latched;
+	bool rx_los;
+	bool rogue_onu;
+	bool state_initialized;
+	bool warnings_valid;
 	enum airoha_lddla_bob_source bob_source;
 	enum airoha_lddla_bob_endian bob_source_endian;
 	u32 bob_magic;
@@ -242,6 +250,8 @@ struct airoha_lddla {
 
 	int pon_mode;
 	u32 alarm;
+	u32 last_alarm;
+	u32 warnings;
 
 	u16 ddmi_temperature;
 	u16 ddmi_voltage;
@@ -267,6 +277,8 @@ void lddla_flash_defaults(struct airoha_lddla *lddla);
 
 /* --- generic optical frontend bridge + Airoha debugfs --- */
 int lddla_frontend_register(struct airoha_lddla *lddla);
+void lddla_update_state(struct airoha_lddla *lddla, bool rx_los,
+			bool tx_fault, bool rogue_onu);
 void lddla_debugfs_init(struct airoha_lddla *lddla);
 void lddla_debugfs_remove(struct airoha_lddla *lddla);
 

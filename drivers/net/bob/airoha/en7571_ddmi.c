@@ -93,8 +93,12 @@ u16 en7571_tx_power_ddmi(struct en7571_priv *priv)
 	else
 		dev_dbg(priv->lddla.dev, "invalid Tx power point\n");
 
-	/* mW x100 -> SFF-8472 0.1 uW; the word never reports zero. */
-	priv->lddla.ddmi_tx_power = (tx_now == 0) ? 1 : (u16)(100 * tx_now);
+	/* mW x100 -> SFF-8472 0.1 uW; clamp negative dark noise and saturate. */
+	if (tx_now <= 0)
+		priv->lddla.ddmi_tx_power = 1;
+	else
+		priv->lddla.ddmi_tx_power =
+			(u16)min_t(s64, (s64)tx_now * 100, 0xffff);
 	return priv->lddla.ddmi_tx_power;
 }
 

@@ -11,8 +11,10 @@
  * Locking: callers hold lddla->lock.
  */
 #include <linux/bitops.h>
+#include <linux/bob_sff8472.h>
 #include <linux/kernel.h>
 #include <linux/seq_file.h>
+#include <linux/unaligned.h>
 
 #include "en7572.h"
 
@@ -152,34 +154,132 @@ u16 en7572_rx_power_refresh(struct airoha_lddla *lddla)
 	return lddla->ddmi_rx_power;
 }
 
-/* Re-evaluate the host-visible alarm bitmap from the cached DDMI words. */
+static u32 en7572_decode_sff_flags(const u8 raw[2])
+{
+	u32 flags = 0;
+
+	if (raw[0] & BOB_SFF_ALARM1_TEMP_HIGH)
+		flags |= BOB_ALARM_TEMP_HIGH;
+	if (raw[0] & BOB_SFF_ALARM1_TEMP_LOW)
+		flags |= BOB_ALARM_TEMP_LOW;
+	if (raw[0] & BOB_SFF_ALARM1_VCC_HIGH)
+		flags |= BOB_ALARM_VOLTAGE_HIGH;
+	if (raw[0] & BOB_SFF_ALARM1_VCC_LOW)
+		flags |= BOB_ALARM_VOLTAGE_LOW;
+	if (raw[0] & BOB_SFF_ALARM1_TX_BIAS_HIGH)
+		flags |= BOB_ALARM_TX_BIAS_HIGH;
+	if (raw[0] & BOB_SFF_ALARM1_TX_BIAS_LOW)
+		flags |= BOB_ALARM_TX_BIAS_LOW;
+	if (raw[0] & BOB_SFF_ALARM1_TX_POWER_HIGH)
+		flags |= BOB_ALARM_TX_POWER_HIGH;
+	if (raw[0] & BOB_SFF_ALARM1_TX_POWER_LOW)
+		flags |= BOB_ALARM_TX_POWER_LOW;
+	if (raw[1] & BOB_SFF_ALARM2_RX_POWER_HIGH)
+		flags |= BOB_ALARM_RX_POWER_HIGH;
+	if (raw[1] & BOB_SFF_ALARM2_RX_POWER_LOW)
+		flags |= BOB_ALARM_RX_POWER_LOW;
+
+	return flags;
+}
+
+/* Read real SFF-8472 A2 alarm/warning flags and status/fault/LOS/rogue state. */
 void en7572_alarms(struct en7572_priv *priv)
 {
 	struct airoha_lddla *lddla = &priv->lddla;
-	u32 a = 0;
+	u8 a2_alarm[2] = { 0 };
+	u8 a2_warn[2] = { 0 };
+	u8 status = 0;
+	bool rx_los, tx_fault, rogue_onu;
+	bool hw_tx_dis, ocp_en, ocp_sts, sff_tx_fault;
 
-	if (lddla->ddmi_tx_power < AIROHA_TX_PWR_LOW_THLD)
-		a |= AIROHA_ALARM_TX_LOW_POWER;
-	if (lddla->ddmi_tx_power > AIROHA_TX_PWR_HIGH_THLD)
-		a |= AIROHA_ALARM_TX_HIGH_POWER;
-	if (lddla->ddmi_current < AIROHA_TX_BIAS_LOW_THLD)
-		a |= AIROHA_ALARM_TX_LOW_BIAS;
-	if (lddla->ddmi_current > AIROHA_TX_BIAS_HIGH_THLD)
-		a |= AIROHA_ALARM_TX_HIGH_BIAS;
-	if (lddla->ddmi_rx_power < AIROHA_RX_PWR_LOW_THLD)
-		a |= AIROHA_ALARM_RX_LOW_POWER;
-	if (lddla->ddmi_rx_power > AIROHA_RX_PWR_HIGH_THLD)
-		a |= AIROHA_ALARM_RX_HIGH_POWER;
-	if (lddla->ddmi_voltage < AIROHA_VOLT_LOW_THLD)
-		a |= AIROHA_ALARM_LOW_VOLT;
-	if (lddla->ddmi_voltage > AIROHA_VOLT_HIGH_THLD)
-		a |= AIROHA_ALARM_HIGH_VOLT;
-	if ((s16)lddla->ddmi_temperature < (s16)AIROHA_TEMP_LOW_THLD)
-		a |= AIROHA_ALARM_LOW_TEMP;
-	if ((s16)lddla->ddmi_temperature > (s16)AIROHA_TEMP_HIGH_THLD)
-		a |= AIROHA_ALARM_HIGH_TEMP;
+	if (!en7572_rd(priv, EN7572_DEV_A2, EN7572_A2_ALARM_FLAGS,
+		       a2_alarm, sizeof(a2_alarm))) {
+		lddla->alarm = en7572_decode_sff_flags(a2_alarm);
+	}
+	if (!en7572_rd(priv, EN7572_DEV_A2, EN7572_A2_WARN_FLAGS,
+		       a2_warn, sizeof(a2_warn))) {
+		lddla->warnings = en7572_decode_sff_flags(a2_warn);
+		lddla->warnings_valid = true;
+	}
 
-	lddla->alarm = a;
+	en7572_rd(priv, EN7572_DEV_A2, EN7572_A2_STATUS_CTRL, &status, 1);
+	rx_los = !!(en7572_a2_byte(priv, EN7572_A2_LOS_STA) & BIT(0)) ||
+		 !!(status & BOB_SFF_STATUS_RX_LOS);
+	/*
+	 * SFF-8472 A2 byte 110 bit 5 is RS(1) (10G rate select), NOT Rogue ONU.
+	 * On AN7581+EN7572, only evaluate TX fault when TX is actually enabled
+	 * and neither hardware TX_DIS (0x3e0[8]) nor SFF TX_DISABLE is asserted,
+	 * and only inspect RG_OCP_STATUS (0x3e4[8]) when OCP is enabled in
+	 * RG_OCP_CTRL (0x160[30]); Rogue ONU is handled by the 10G PMA hardware.
+	 */
+	hw_tx_dis = !!en7572_bit_rd(priv, EN7572_RG_TX_DIS, 8, 8) ||
+		    !!(status & (BOB_SFF_STATUS_TX_DISABLE |
+				 BOB_SFF_STATUS_SOFT_TX_DISABLE));
+	ocp_en = !!en7572_bit_rd(priv, EN7572_RG_OCP_CTRL, 30, 30);
+	ocp_sts = ocp_en && !!en7572_bit_rd(priv, EN7572_RG_OCP_STATUS, 8, 8);
+	sff_tx_fault = !!(status & BOB_SFF_STATUS_TX_FAULT);
+	tx_fault = lddla->tx_enabled && !hw_tx_dis && (ocp_sts || sff_tx_fault);
+	if (tx_fault && !lddla->tx_fault_latched)
+		dev_warn(lddla->dev,
+			 "EN7572 TX fault latched: ocp=%u (ctrl=%u sts=%u) sff_a2_6e=0x%02x tx_dis=%u\n",
+			 ocp_sts, ocp_en, ocp_sts, status, hw_tx_dis);
+	rogue_onu = false;
+
+	lddla_update_state(lddla, rx_los, tx_fault, rogue_onu);
+}
+
+int en7572_get_thresholds(struct airoha_lddla *lddla,
+			  struct bob_thresholds *thresh)
+{
+	struct en7572_priv *priv = container_of(lddla, struct en7572_priv, lddla);
+	u8 raw[40];
+	int ret;
+
+	ret = en7572_rd(priv, EN7572_DEV_A2, EN7572_A2_THRESHOLDS,
+			raw, sizeof(raw));
+	if (ret)
+		return ret;
+
+	if (!memchr_inv(raw, 0xff, sizeof(raw))) {
+		if (lddla->ops->thresholds) {
+			*thresh = *lddla->ops->thresholds;
+			return 0;
+		}
+		return -ENODATA;
+	}
+
+	memset(thresh, 0, sizeof(*thresh));
+	thresh->temp_high_mc = ((s32)(s16)get_unaligned_be16(&raw[0]) * 1000) / 256;
+	thresh->temp_low_mc = ((s32)(s16)get_unaligned_be16(&raw[2]) * 1000) / 256;
+	thresh->temp_warn_high_mc = ((s32)(s16)get_unaligned_be16(&raw[4]) * 1000) / 256;
+	thresh->temp_warn_low_mc = ((s32)(s16)get_unaligned_be16(&raw[6]) * 1000) / 256;
+
+	thresh->voltage_high_uv = (u32)get_unaligned_be16(&raw[8]) * 100;
+	thresh->voltage_low_uv = (u32)get_unaligned_be16(&raw[10]) * 100;
+	thresh->voltage_warn_high_uv = (u32)get_unaligned_be16(&raw[12]) * 100;
+	thresh->voltage_warn_low_uv = (u32)get_unaligned_be16(&raw[14]) * 100;
+
+	thresh->bias_high_ua = (u32)get_unaligned_be16(&raw[16]) * 2;
+	thresh->bias_low_ua = (u32)get_unaligned_be16(&raw[18]) * 2;
+	thresh->bias_warn_high_ua = (u32)get_unaligned_be16(&raw[20]) * 2;
+	thresh->bias_warn_low_ua = (u32)get_unaligned_be16(&raw[22]) * 2;
+
+	thresh->tx_power_high_nw = (u32)get_unaligned_be16(&raw[24]) * 100;
+	thresh->tx_power_low_nw = (u32)get_unaligned_be16(&raw[26]) * 100;
+	thresh->tx_power_warn_high_nw = (u32)get_unaligned_be16(&raw[28]) * 100;
+	thresh->tx_power_warn_low_nw = (u32)get_unaligned_be16(&raw[30]) * 100;
+
+	thresh->rx_power_high_nw = (u32)get_unaligned_be16(&raw[32]) * 100;
+	thresh->rx_power_low_nw = (u32)get_unaligned_be16(&raw[34]) * 100;
+	thresh->rx_power_warn_high_nw = (u32)get_unaligned_be16(&raw[36]) * 100;
+	thresh->rx_power_warn_low_nw = (u32)get_unaligned_be16(&raw[38]) * 100;
+
+	thresh->valid = BOB_TELEM_F_TEMP | BOB_TELEM_F_VOLTAGE |
+			BOB_TELEM_F_BIAS | BOB_TELEM_F_TX_POWER |
+			BOB_TELEM_F_RX_POWER;
+	thresh->warn_valid = thresh->valid;
+
+	return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -195,6 +295,14 @@ void en7572_diag_show(struct airoha_lddla *lddla, struct seq_file *s)
 	seq_printf(s, "fw ver:      %u\n", en7572_a2_byte(priv, EN7572_A2_FW_VER));
 	seq_printf(s, "mcu ready:   %d\n", priv->mcu_ready);
 	seq_printf(s, "los:         %u\n", en7572_a2_byte(priv, EN7572_A2_LOS_STA));
+	seq_printf(s, "tx dis:      sts=%u sw=%u\n",
+		   en7572_bit_rd(priv, EN7572_RG_TX_DIS, 8, 8),
+		   en7572_bit_rd(priv, EN7572_RG_TX_DIS, 9, 9));
+	seq_printf(s, "ocp:         ctrl=%u sts=%u\n",
+		   en7572_bit_rd(priv, EN7572_RG_OCP_CTRL, 30, 30),
+		   en7572_bit_rd(priv, EN7572_RG_OCP_STATUS, 8, 8));
+	seq_printf(s, "a2 status:   0x%02x\n",
+		   en7572_a2_byte(priv, EN7572_A2_STATUS_CTRL));
 	seq_printf(s, "ben:         %u\n", en7572_bit_rd(priv, EN7572_RG_BEN_STATUS, 0, 0));
 	seq_printf(s, "bosa temp:   %d degC\n",
 		   (s8)en7572_a2_byte(priv, EN7572_A2_BOSA_TEMP));

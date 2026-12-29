@@ -51,10 +51,12 @@
 #define EN7572_RG_APD_DAC_CODE		0x0000015c	/* APD enable (bit 8) */
 #define EN7572_RG_OCP_CTRL		0x00000160	/* OCP enable (bit 30) */
 #define EN7572_RG_SYS_RESET		0x00000200	/* core reset (bits 30-31) */
-#define EN7572_RG_LOOP_EN		0x00000208	/* rg_loop_en (bit 0) */
+#define EN7572_RG_LOOP_EN		0x00000208	/* rg_loop_en (bit 0), mode (bits 4-6) */
 #define EN7572_DCL_CTRL_2		0x00000210	/* forced Iav/Imod */
+#define EN7572_RG_ERC_CNT		0x0000023c	/* ERC count (bits 0-3) */
 #define EN7572_RG_IMOD_MAX		0x00000248	/* Imod max tune (bits 0-11) */
 #define EN7572_RG_IAV_LIMIT		0x00000214	/* Iav limit (bits 16-28) */
+#define EN7572_RG_APC_CNT		0x00000304	/* APC count (bits 16-31) */
 #define EN7572_CSR_IAV			0x000003c4	/* live Iav code (bits 0-12) */
 #define EN7572_CSR_IBIAS_IMOD		0x000003c8	/* live Imod code (bits 16-27) */
 #define EN7572_RG_TX_DIS		0x000003e0	/* TX_DIS / status */
@@ -82,17 +84,20 @@
 #define EN7572_A2_IMOD_MAX		0xe5
 #define EN7572_A2_SLOPE_TIME		0xe6	/* loop cadence (s) */
 #define EN7572_A2_APC_RED_LMT		0xe7	/* high-temp / APC reduction limit */
-#define EN7572_A2_CUSTOM_FUNC		0xe8	/* bit0 reduce-Imod, bit1 adaptive-Pav */
+#define EN7572_A2_CUSTOM_FUNC		0xe8	/* bit0 reduce-Imod, bit1 adaptive-Pav, bit2 2nd-cal */
+#define EN7572_A2_SECOND_CAL_DELTA	0xe9	/* hysteresis temp delta for 2nd-cal */
 #define EN7572_A2_RSSI_CURRENT		0xf6	/* 1/32 uA */
 #define EN7572_A2_LOS_STA		0xfa
 
 /* SFF-8472 diagnostics block on the A2 page (big-endian words). */
+#define EN7572_A2_THRESHOLDS		0x00	/* 0x00-0x27: 40B alarm/warn thresholds */
 #define EN7572_A2_DDMI_TEMP		96	/* 0x60: 1/256 degC */
 #define EN7572_A2_DDMI_VCC		98	/* 0x62: 100 uV */
 #define EN7572_A2_DDMI_BIAS		100	/* 0x64: 2 uA */
 #define EN7572_A2_DDMI_TX_POWER		102	/* 0x66: 0.1 uW */
 #define EN7572_A2_DDMI_RX_POWER		104	/* 0x68: 0.1 uW */
 #define EN7572_A2_DDMI_IMOD		106	/* 0x6a: 2 uA */
+#define EN7572_A2_STATUS_CTRL		110	/* 0x6e: SFF-8472 status/control */
 
 #define EN7572_A2_ALARM_FLAGS		112	/* 0x70: SFF-8472 alarm flags */
 #define EN7572_A2_WARN_FLAGS		116	/* 0x74: SFF-8472 warning flags */

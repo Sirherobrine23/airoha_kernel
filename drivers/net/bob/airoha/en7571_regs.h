@@ -250,8 +250,9 @@
 /*
  * Status bits verified against the vendor en7571_BoB_info() and
  * en7571_RogueONU_status() helpers. Both live in byte 1 of their 32-bit
- * register words.
+ * register words; RX LOS lives in LOS_DBG_RG (0x0130) byte 3 bit 0 (BIT(24)).
  */
+#define EN7571_LOS_STATUS_MASK		BIT(24)
 #define EN7571_ROGUE_ONU_STATUS_MASK	0x00000400
 #define EN7571_TX_SD_STATUS_MASK	0x00000800
 #define EN7571_TX_FAULT_STATUS_MASK	0x00008000

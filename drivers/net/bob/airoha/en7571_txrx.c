@@ -756,11 +756,12 @@ void en7571_tx_alarms(struct en7571_priv *priv)
 	en7571_alarm_set(priv, AIROHA_ALARM_TX_LOW_BIAS, b < EN7571_TX_BIAS_LOW_THLD);
 	en7571_alarm_set(priv, AIROHA_ALARM_TX_HIGH_BIAS, high_bias);
 
-	/*
-	 * Accrue over-power / over-bias streaks unconditionally so the
-	 * front-end fault latch stays synchronized with consumer telemetry
-	 * kill paths even if tx_enabled drifted out of sync.
-	 */
+	if (!priv->lddla.tx_enabled) {
+		priv->tx_high_power_streak = 0;
+		priv->tx_high_bias_streak = 0;
+		return;
+	}
+
 	priv->tx_high_power_streak = high_pwr ?
 		min_t(u32, priv->tx_high_power_streak + 1, 2) : 0;
 	priv->tx_high_bias_streak = high_bias ?
@@ -773,8 +774,11 @@ void en7571_tx_alarms(struct en7571_priv *priv)
 			 "EN7571 latching TX off: high_pwr_streak=%u high_bias_streak=%u\n",
 			 priv->tx_high_power_streak,
 			 priv->tx_high_bias_streak);
-		priv->lddla.tx_fault_latched = true;
+		WRITE_ONCE(priv->lddla.tx_fault_latched, true);
 		en7571_quiesce(priv, "optical-alarm");
+		if (priv->lddla.bob_dev)
+			bob_notify_event(priv->lddla.bob_dev,
+					 BOB_EVENT_TX_FAULT);
 	}
 }
 

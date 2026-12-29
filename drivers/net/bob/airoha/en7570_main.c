@@ -208,6 +208,9 @@ int en7570_init(struct en7570_priv *priv)
 	if (priv->etc_mode == EN7570_ETC_BIAS_TRACK)
 		en7570_lut_recover(priv);
 
+	priv->lddla.tx_enabled = false;
+	priv->lddla.ready = true;
+
 	dev_info(priv->lddla.dev, "EN7570 initialised: %s, %s-loop, ETC%d, DDMI%d\n",
 		 priv->lddla.pon_mode == EN7570_PON_GPON ? "GPON" : "EPON",
 		 priv->scl ? "single-closed" : priv->dol ? "dual-open" : "dual-closed",
@@ -293,6 +296,28 @@ void en7570_tick(struct en7570_priv *priv)
 	if (c % 120 == 119 && priv->lddla.pon_mode != EN7570_PON_UNKNOWN)
 		en7570_adc_calibrate(priv);
 
+	/* Poll RX LOS (0x0130[24]) and TX fault / Rogue ONU state. */
+	{
+		u32 los = 0, safe = 0, rogue = 0;
+		bool rx_los = priv->lddla.rx_los;
+		bool tx_fault = false;
+		bool rogue_onu = priv->lddla.rogue_onu;
+
+		if (!lddla_rd32(&priv->lddla, EN7570_LOS_DBG_RG, &los))
+			rx_los = !!(los & EN7570_LOS_STATUS_MASK);
+
+		if (priv->lddla.tx_enabled || priv->lddla.rogue_onu ||
+		    priv->lddla.tx_fault_latched) {
+			if (!lddla_rd32(&priv->lddla, EN7570_SAFE_PROTECT,
+					&safe))
+				tx_fault = !!(safe & EN7570_TX_FAULT_STATUS_MASK);
+			if (!lddla_rd32(&priv->lddla, EN7570_ROGUE_ONU_DET_CTRL,
+					&rogue))
+				rogue_onu = !!(rogue & EN7570_ROGUE_ONU_STATUS_MASK);
+		}
+		lddla_update_state(&priv->lddla, rx_los, tx_fault, rogue_onu);
+	}
+
 	priv->cnt7570++;
 }
 
@@ -362,24 +387,113 @@ static int en7570_op_tx_timing_calibrate(struct airoha_lddla *lddla)
 	return en7570_tgen(priv, lddla->pon_mode);
 }
 
+#define EN7570_MAX_ROGUE_REARMS		3
+
+static int en7570_quiesce(struct en7570_priv *priv)
+{
+	int ret, ret2;
+
+	ret = lddla_update8(&priv->lddla, EN7570_P0_PWR_CTRL_CS3,
+			    EN7570_ERC_START_MASK, 0);
+	ret2 = lddla_update8(&priv->lddla, EN7570_P1_PWR_CTRL_CS3,
+			     EN7570_ERC_START_MASK, 0);
+	if (ret || ret2) {
+		priv->lddla.tx_fault_latched = true;
+		return ret ? ret : ret2;
+	}
+	priv->lddla.tx_enabled = false;
+	return 0;
+}
+
+static void en7570_engage_loop(struct en7570_priv *priv)
+{
+	if (priv->scl)
+		en7570_mode_single_cl(priv);
+	else if (priv->dol)
+		en7570_mode_open(priv);
+	else
+		en7570_mode_dual_cl(priv);
+}
+
+static int en7570_op_tx_enable(struct airoha_lddla *lddla, bool enable)
+{
+	struct en7570_priv *priv =
+		container_of(lddla, struct en7570_priv, lddla);
+
+	if (!enable)
+		return en7570_quiesce(priv);
+
+	if (!lddla->bob_valid || !lddla->ready ||
+	    lddla->tx_fault_latched || lddla->rogue_onu) {
+		dev_warn_ratelimited(lddla->dev,
+				     "EN7570 refusing TX enable: cal=%u ready=%u fault=%u rogue=%u\n",
+				     lddla->bob_valid, lddla->ready,
+				     lddla->tx_fault_latched, lddla->rogue_onu);
+		return -EIO;
+	}
+
+	en7570_engage_loop(priv);
+	lddla->tx_enabled = true;
+	return 0;
+}
+
 static int en7570_op_tx_rearm(struct airoha_lddla *lddla)
 {
-	u32 safe_before = 0, safe_after = 0, rogue = 0;
+	struct en7570_priv *priv =
+		container_of(lddla, struct en7570_priv, lddla);
+	u32 safe_after = 0, rogue = 0;
 	int ret;
 
 	if (lddla->pon_mode != AIROHA_PON_GPON &&
 	    lddla->pon_mode != AIROHA_PON_EPON)
 		return -ENODATA;
 
-	lddla_rd32(lddla, EN7570_SAFE_PROTECT, &safe_before);
-	lddla_rd32(lddla, EN7570_ROGUE_ONU_DET_CTRL, &rogue);
+	if (!lddla->bob_valid || !lddla->ready)
+		return -EIO;
 
-	ret = lddla_update8(lddla, EN7570_SAFE_PROTECT + 1,
-			    EN7570_SAFE_CIRCUIT_MASK,
-			    EN7570_SAFE_CIRCUIT_RESET);
-	lddla_rd32(lddla, EN7570_SAFE_PROTECT, &safe_after);
+	ret = lddla_rd32(lddla, EN7570_ROGUE_ONU_DET_CTRL, &rogue);
+	if (ret) {
+		en7570_quiesce(priv);
+		lddla->tx_fault_latched = true;
+		return ret;
+	}
 
-	return ret;
+	if (rogue & EN7570_ROGUE_ONU_STATUS_MASK) {
+		if (priv->rogue_rearm_count >= EN7570_MAX_ROGUE_REARMS) {
+			en7570_quiesce(priv);
+			lddla->tx_fault_latched = true;
+			lddla->rogue_onu = true;
+			dev_crit(lddla->dev,
+				 "EN7570 rogue-ONU rearm limit (%u) reached; TX locked off\n",
+				 EN7570_MAX_ROGUE_REARMS);
+			return -EIO;
+		}
+		priv->rogue_rearm_count++;
+		ret = en7570_rogue_clear(priv);
+		if (ret ||
+		    lddla_rd32(lddla, EN7570_ROGUE_ONU_DET_CTRL, &rogue) ||
+		    (rogue & EN7570_ROGUE_ONU_STATUS_MASK)) {
+			en7570_quiesce(priv);
+			lddla->tx_fault_latched = true;
+			lddla->rogue_onu = true;
+			return ret ? ret : -EIO;
+		}
+	}
+
+	ret = en7570_safe_reset(priv);
+	if (ret ||
+	    lddla_rd32(lddla, EN7570_SAFE_PROTECT, &safe_after) ||
+	    (safe_after & EN7570_TX_FAULT_STATUS_MASK)) {
+		en7570_quiesce(priv);
+		lddla->tx_fault_latched = true;
+		return ret ? ret : -EIO;
+	}
+
+	en7570_engage_loop(priv);
+	lddla->tx_fault_latched = false;
+	lddla->rogue_onu = false;
+	lddla->tx_enabled = true;
+	return 0;
 }
 
 static void en7570_op_set_link_state(struct airoha_lddla *lddla, bool up)
@@ -389,6 +503,9 @@ static void en7570_op_set_link_state(struct airoha_lddla *lddla, bool up)
 
 	WRITE_ONCE(priv->tec_switch, up ? 1 : 0);
 	WRITE_ONCE(priv->bias_track_sw, up);
+	if (up && !READ_ONCE(lddla->rogue_onu) &&
+	    !READ_ONCE(lddla->tx_fault_latched))
+		WRITE_ONCE(priv->rogue_rearm_count, 0);
 }
 
 static int en7570_op_set_mode(struct airoha_lddla *lddla, int pon_mode)
@@ -459,6 +576,7 @@ static const struct airoha_lddla_ops en7570_ops = {
 	.tx_power_refresh = en7570_op_tx_power,
 	.rx_power_refresh = en7570_op_rx_power,
 	.diag_show = en7570_op_diag,
+	.tx_enable = en7570_op_tx_enable,
 	.tx_rearm = en7570_op_tx_rearm,
 	.tx_timing_calibrate = en7570_op_tx_timing_calibrate,
 	.set_link_state = en7570_op_set_link_state,
