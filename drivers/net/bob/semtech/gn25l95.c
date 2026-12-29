@@ -1894,10 +1894,10 @@ static int gn25l95_bob_tx_enable(struct bob_device *bob, bool enable)
 
 	mutex_lock(&priv->lock);
 
-	if (priv->data->variant == GN25L9X_VARIANT_98)
+	if (priv->data->variant == GN25L9X_VARIANT_98) {
 		ret = gn25l98_tx_enable_locked(priv, enable);
-	else if (priv->data->variant == GN28L9X_VARIANT_96) {
-		if (enable)
+	} else {
+		if (priv->data->variant == GN28L9X_VARIANT_96 && enable)
 			ret = gn28l96_wait_ready(priv);
 		if (!ret) {
 			ret = regmap_update_bits(priv->regmap, GN25L95_STATUS_CTRL,

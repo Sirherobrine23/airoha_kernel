@@ -74,25 +74,33 @@ static bool bob_hwmon_is_label(enum hwmon_sensor_types type, u32 attr)
 static bool bob_hwmon_is_threshold(enum hwmon_sensor_types type, u32 attr)
 {
 	return (type == hwmon_temp &&
-		(attr == hwmon_temp_min || attr == hwmon_temp_max)) ||
+		(attr == hwmon_temp_min || attr == hwmon_temp_max ||
+		 attr == hwmon_temp_lcrit || attr == hwmon_temp_crit)) ||
 	       (type == hwmon_in &&
-		(attr == hwmon_in_min || attr == hwmon_in_max)) ||
+		(attr == hwmon_in_min || attr == hwmon_in_max ||
+		 attr == hwmon_in_lcrit || attr == hwmon_in_crit)) ||
 	       (type == hwmon_curr &&
-		(attr == hwmon_curr_min || attr == hwmon_curr_max)) ||
+		(attr == hwmon_curr_min || attr == hwmon_curr_max ||
+		 attr == hwmon_curr_lcrit || attr == hwmon_curr_crit)) ||
 	       (type == hwmon_power &&
-		(attr == hwmon_power_min || attr == hwmon_power_max));
+		(attr == hwmon_power_min || attr == hwmon_power_max ||
+		 attr == hwmon_power_lcrit || attr == hwmon_power_crit));
 }
 
 static bool bob_hwmon_is_alarm(enum hwmon_sensor_types type, u32 attr)
 {
 	return (type == hwmon_temp &&
-		(attr == hwmon_temp_min_alarm || attr == hwmon_temp_max_alarm)) ||
+		(attr == hwmon_temp_min_alarm || attr == hwmon_temp_max_alarm ||
+		 attr == hwmon_temp_lcrit_alarm || attr == hwmon_temp_crit_alarm)) ||
 	       (type == hwmon_in &&
-		(attr == hwmon_in_min_alarm || attr == hwmon_in_max_alarm)) ||
+		(attr == hwmon_in_min_alarm || attr == hwmon_in_max_alarm ||
+		 attr == hwmon_in_lcrit_alarm || attr == hwmon_in_crit_alarm)) ||
 	       (type == hwmon_curr &&
-		(attr == hwmon_curr_min_alarm || attr == hwmon_curr_max_alarm)) ||
+		(attr == hwmon_curr_min_alarm || attr == hwmon_curr_max_alarm ||
+		 attr == hwmon_curr_lcrit_alarm || attr == hwmon_curr_crit_alarm)) ||
 	       (type == hwmon_power &&
-		(attr == hwmon_power_min_alarm || attr == hwmon_power_max_alarm));
+		(attr == hwmon_power_min_alarm || attr == hwmon_power_max_alarm ||
+		 attr == hwmon_power_lcrit_alarm || attr == hwmon_power_crit_alarm));
 }
 
 static umode_t bob_hwmon_is_visible(const void *data,
@@ -147,44 +155,104 @@ static int bob_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 			  u32 attr, int channel, long *val)
 {
 	struct bob_device *bob = dev_get_drvdata(dev);
-	const struct bob_desc *desc = bob_get_desc(bob);
-	const struct bob_thresholds *t = desc->thresholds;
+	struct bob_thresholds t;
 	struct bob_telemetry telem;
 	int ret;
 
 	if (bob_hwmon_is_threshold(type, attr)) {
-		if (!t)
-			return -EOPNOTSUPP;
+		bool is_warn = false;
+
+		ret = bob_get_thresholds(bob, &t);
+		if (ret)
+			return ret;
+
 		switch (type) {
 		case hwmon_temp:
-			*val = (attr == hwmon_temp_min) ? t->temp_low_mc :
-							  t->temp_high_mc;
+			is_warn = (attr == hwmon_temp_min ||
+				   attr == hwmon_temp_max) &&
+				  (t.warn_valid & BOB_TELEM_F_TEMP);
+			if (is_warn)
+				*val = (attr == hwmon_temp_min) ?
+					       t.temp_warn_low_mc :
+					       t.temp_warn_high_mc;
+			else
+				*val = (attr == hwmon_temp_min ||
+					attr == hwmon_temp_lcrit) ?
+					       t.temp_low_mc :
+					       t.temp_high_mc;
 			return 0;
 		case hwmon_in:
-			*val = DIV_ROUND_CLOSEST(
-				attr == hwmon_in_min ? t->voltage_low_uv :
-						       t->voltage_high_uv,
-				1000);
-			return 0;
-		case hwmon_curr:
-			*val = DIV_ROUND_CLOSEST(
-				attr == hwmon_curr_min ? t->bias_low_ua :
-							 t->bias_high_ua,
-				1000);
-			return 0;
-		case hwmon_power:
-			if (channel)
+			is_warn = (attr == hwmon_in_min ||
+				   attr == hwmon_in_max) &&
+				  (t.warn_valid & BOB_TELEM_F_VOLTAGE);
+			if (is_warn)
 				*val = DIV_ROUND_CLOSEST(
-					attr == hwmon_power_min ?
-						t->rx_power_low_nw :
-						t->rx_power_high_nw,
+					attr == hwmon_in_min ?
+						t.voltage_warn_low_uv :
+						t.voltage_warn_high_uv,
 					1000);
 			else
 				*val = DIV_ROUND_CLOSEST(
-					attr == hwmon_power_min ?
-						t->tx_power_low_nw :
-						t->tx_power_high_nw,
+					(attr == hwmon_in_min ||
+					 attr == hwmon_in_lcrit) ?
+						t.voltage_low_uv :
+						t.voltage_high_uv,
 					1000);
+			return 0;
+		case hwmon_curr:
+			is_warn = (attr == hwmon_curr_min ||
+				   attr == hwmon_curr_max) &&
+				  (t.warn_valid & BOB_TELEM_F_BIAS);
+			if (is_warn)
+				*val = DIV_ROUND_CLOSEST(
+					attr == hwmon_curr_min ?
+						t.bias_warn_low_ua :
+						t.bias_warn_high_ua,
+					1000);
+			else
+				*val = DIV_ROUND_CLOSEST(
+					(attr == hwmon_curr_min ||
+					 attr == hwmon_curr_lcrit) ?
+						t.bias_low_ua :
+						t.bias_high_ua,
+					1000);
+			return 0;
+		case hwmon_power:
+			if (channel) {
+				is_warn = (attr == hwmon_power_min ||
+					   attr == hwmon_power_max) &&
+					  (t.warn_valid & BOB_TELEM_F_RX_POWER);
+				if (is_warn)
+					*val = DIV_ROUND_CLOSEST(
+						attr == hwmon_power_min ?
+							t.rx_power_warn_low_nw :
+							t.rx_power_warn_high_nw,
+						1000);
+				else
+					*val = DIV_ROUND_CLOSEST(
+						(attr == hwmon_power_min ||
+						 attr == hwmon_power_lcrit) ?
+							t.rx_power_low_nw :
+							t.rx_power_high_nw,
+						1000);
+			} else {
+				is_warn = (attr == hwmon_power_min ||
+					   attr == hwmon_power_max) &&
+					  (t.warn_valid & BOB_TELEM_F_TX_POWER);
+				if (is_warn)
+					*val = DIV_ROUND_CLOSEST(
+						attr == hwmon_power_min ?
+							t.tx_power_warn_low_nw :
+							t.tx_power_warn_high_nw,
+						1000);
+				else
+					*val = DIV_ROUND_CLOSEST(
+						(attr == hwmon_power_min ||
+						 attr == hwmon_power_lcrit) ?
+							t.tx_power_low_nw :
+							t.tx_power_high_nw,
+						1000);
+			}
 			return 0;
 		default:
 			return -EOPNOTSUPP;
@@ -196,40 +264,61 @@ static int bob_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 		return ret;
 
 	if (bob_hwmon_is_alarm(type, attr)) {
+		bool is_crit = false;
 		u32 bit = 0;
+		u32 flags;
 
-		if (!(telem.valid & BOB_TELEM_F_ALARMS))
-			return -ENODATA;
 		switch (type) {
 		case hwmon_temp:
-			bit = (attr == hwmon_temp_min_alarm) ?
+			is_crit = (attr == hwmon_temp_lcrit_alarm ||
+				   attr == hwmon_temp_crit_alarm);
+			bit = (attr == hwmon_temp_min_alarm ||
+			       attr == hwmon_temp_lcrit_alarm) ?
 				      BOB_ALARM_TEMP_LOW :
 				      BOB_ALARM_TEMP_HIGH;
 			break;
 		case hwmon_in:
-			bit = (attr == hwmon_in_min_alarm) ?
+			is_crit = (attr == hwmon_in_lcrit_alarm ||
+				   attr == hwmon_in_crit_alarm);
+			bit = (attr == hwmon_in_min_alarm ||
+			       attr == hwmon_in_lcrit_alarm) ?
 				      BOB_ALARM_VOLTAGE_LOW :
 				      BOB_ALARM_VOLTAGE_HIGH;
 			break;
 		case hwmon_curr:
-			bit = (attr == hwmon_curr_min_alarm) ?
+			is_crit = (attr == hwmon_curr_lcrit_alarm ||
+				   attr == hwmon_curr_crit_alarm);
+			bit = (attr == hwmon_curr_min_alarm ||
+			       attr == hwmon_curr_lcrit_alarm) ?
 				      BOB_ALARM_TX_BIAS_LOW :
 				      BOB_ALARM_TX_BIAS_HIGH;
 			break;
 		case hwmon_power:
+			is_crit = (attr == hwmon_power_lcrit_alarm ||
+				   attr == hwmon_power_crit_alarm);
 			if (channel)
-				bit = (attr == hwmon_power_min_alarm) ?
+				bit = (attr == hwmon_power_min_alarm ||
+				       attr == hwmon_power_lcrit_alarm) ?
 					      BOB_ALARM_RX_POWER_LOW :
 					      BOB_ALARM_RX_POWER_HIGH;
 			else
-				bit = (attr == hwmon_power_min_alarm) ?
+				bit = (attr == hwmon_power_min_alarm ||
+				       attr == hwmon_power_lcrit_alarm) ?
 					      BOB_ALARM_TX_POWER_LOW :
 					      BOB_ALARM_TX_POWER_HIGH;
 			break;
 		default:
 			return -EOPNOTSUPP;
 		}
-		*val = !!(telem.alarms & bit);
+
+		if (!is_crit && (telem.valid & BOB_TELEM_F_WARNINGS))
+			flags = telem.warnings;
+		else if (telem.valid & BOB_TELEM_F_ALARMS)
+			flags = telem.alarms;
+		else
+			return -ENODATA;
+
+		*val = !!(flags & bit);
 		return 0;
 	}
 
@@ -274,19 +363,29 @@ static int bob_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 static const struct hwmon_channel_info *const bob_hwmon_info[] = {
 	HWMON_CHANNEL_INFO(temp,
 			   HWMON_T_INPUT | HWMON_T_LABEL | HWMON_T_MIN |
-			   HWMON_T_MAX | HWMON_T_MIN_ALARM | HWMON_T_MAX_ALARM,
+			   HWMON_T_MAX | HWMON_T_LCRIT | HWMON_T_CRIT |
+			   HWMON_T_MIN_ALARM | HWMON_T_MAX_ALARM |
+			   HWMON_T_LCRIT_ALARM | HWMON_T_CRIT_ALARM,
 			   HWMON_T_INPUT | HWMON_T_LABEL),
 	HWMON_CHANNEL_INFO(in,
 			   HWMON_I_INPUT | HWMON_I_LABEL | HWMON_I_MIN |
-			   HWMON_I_MAX | HWMON_I_MIN_ALARM | HWMON_I_MAX_ALARM),
+			   HWMON_I_MAX | HWMON_I_LCRIT | HWMON_I_CRIT |
+			   HWMON_I_MIN_ALARM | HWMON_I_MAX_ALARM |
+			   HWMON_I_LCRIT_ALARM | HWMON_I_CRIT_ALARM),
 	HWMON_CHANNEL_INFO(curr,
 			   HWMON_C_INPUT | HWMON_C_LABEL | HWMON_C_MIN |
-			   HWMON_C_MAX | HWMON_C_MIN_ALARM | HWMON_C_MAX_ALARM),
+			   HWMON_C_MAX | HWMON_C_LCRIT | HWMON_C_CRIT |
+			   HWMON_C_MIN_ALARM | HWMON_C_MAX_ALARM |
+			   HWMON_C_LCRIT_ALARM | HWMON_C_CRIT_ALARM),
 	HWMON_CHANNEL_INFO(power,
 			   HWMON_P_INPUT | HWMON_P_LABEL | HWMON_P_MIN |
-			   HWMON_P_MAX | HWMON_P_MIN_ALARM | HWMON_P_MAX_ALARM,
+			   HWMON_P_MAX | HWMON_P_LCRIT | HWMON_P_CRIT |
+			   HWMON_P_MIN_ALARM | HWMON_P_MAX_ALARM |
+			   HWMON_P_LCRIT_ALARM | HWMON_P_CRIT_ALARM,
 			   HWMON_P_INPUT | HWMON_P_LABEL | HWMON_P_MIN |
-			   HWMON_P_MAX | HWMON_P_MIN_ALARM | HWMON_P_MAX_ALARM),
+			   HWMON_P_MAX | HWMON_P_LCRIT | HWMON_P_CRIT |
+			   HWMON_P_MIN_ALARM | HWMON_P_MAX_ALARM |
+			   HWMON_P_LCRIT_ALARM | HWMON_P_CRIT_ALARM),
 	NULL
 };
 

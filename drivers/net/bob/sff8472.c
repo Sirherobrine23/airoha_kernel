@@ -186,14 +186,97 @@ int bob_sff8472_write_page(struct bob_sff8472 *sff, u8 page, u8 offset,
 }
 EXPORT_SYMBOL_GPL(bob_sff8472_write_page);
 
+#define BOB_SFF_A2_THRESHOLDS		0x00
+#define BOB_SFF_A2_THRESHOLDS_LEN	40
+#define BOB_SFF_A2_WARN_FLAGS_1		0x74
+
+static u32 bob_sff8472_decode_flags(const u8 raw[2])
+{
+	u32 flags = 0;
+
+	if (raw[0] & BOB_SFF_ALARM1_TEMP_HIGH)
+		flags |= BOB_ALARM_TEMP_HIGH;
+	if (raw[0] & BOB_SFF_ALARM1_TEMP_LOW)
+		flags |= BOB_ALARM_TEMP_LOW;
+	if (raw[0] & BOB_SFF_ALARM1_VCC_HIGH)
+		flags |= BOB_ALARM_VOLTAGE_HIGH;
+	if (raw[0] & BOB_SFF_ALARM1_VCC_LOW)
+		flags |= BOB_ALARM_VOLTAGE_LOW;
+	if (raw[0] & BOB_SFF_ALARM1_TX_BIAS_HIGH)
+		flags |= BOB_ALARM_TX_BIAS_HIGH;
+	if (raw[0] & BOB_SFF_ALARM1_TX_BIAS_LOW)
+		flags |= BOB_ALARM_TX_BIAS_LOW;
+	if (raw[0] & BOB_SFF_ALARM1_TX_POWER_HIGH)
+		flags |= BOB_ALARM_TX_POWER_HIGH;
+	if (raw[0] & BOB_SFF_ALARM1_TX_POWER_LOW)
+		flags |= BOB_ALARM_TX_POWER_LOW;
+	if (raw[1] & BOB_SFF_ALARM2_RX_POWER_HIGH)
+		flags |= BOB_ALARM_RX_POWER_HIGH;
+	if (raw[1] & BOB_SFF_ALARM2_RX_POWER_LOW)
+		flags |= BOB_ALARM_RX_POWER_LOW;
+
+	return flags;
+}
+
+int bob_sff8472_read_thresholds(struct bob_sff8472 *sff,
+				struct bob_thresholds *thresh)
+{
+	u8 raw[BOB_SFF_A2_THRESHOLDS_LEN];
+	int ret;
+
+	if (!sff || !thresh)
+		return -EINVAL;
+
+	mutex_lock(&sff->page_lock);
+	ret = bob_sff8472_read(sff, sff->a2_client->addr,
+			       BOB_SFF_A2_THRESHOLDS, raw, sizeof(raw));
+	mutex_unlock(&sff->page_lock);
+	if (ret)
+		return ret;
+
+	memset(thresh, 0, sizeof(*thresh));
+	thresh->temp_high_mc = ((s32)(s16)get_unaligned_be16(&raw[0]) * 1000) / 256;
+	thresh->temp_low_mc = ((s32)(s16)get_unaligned_be16(&raw[2]) * 1000) / 256;
+	thresh->temp_warn_high_mc = ((s32)(s16)get_unaligned_be16(&raw[4]) * 1000) / 256;
+	thresh->temp_warn_low_mc = ((s32)(s16)get_unaligned_be16(&raw[6]) * 1000) / 256;
+
+	thresh->voltage_high_uv = (u32)get_unaligned_be16(&raw[8]) * 100;
+	thresh->voltage_low_uv = (u32)get_unaligned_be16(&raw[10]) * 100;
+	thresh->voltage_warn_high_uv = (u32)get_unaligned_be16(&raw[12]) * 100;
+	thresh->voltage_warn_low_uv = (u32)get_unaligned_be16(&raw[14]) * 100;
+
+	thresh->bias_high_ua = (u32)get_unaligned_be16(&raw[16]) * 2;
+	thresh->bias_low_ua = (u32)get_unaligned_be16(&raw[18]) * 2;
+	thresh->bias_warn_high_ua = (u32)get_unaligned_be16(&raw[20]) * 2;
+	thresh->bias_warn_low_ua = (u32)get_unaligned_be16(&raw[22]) * 2;
+
+	thresh->tx_power_high_nw = (u32)get_unaligned_be16(&raw[24]) * 100;
+	thresh->tx_power_low_nw = (u32)get_unaligned_be16(&raw[26]) * 100;
+	thresh->tx_power_warn_high_nw = (u32)get_unaligned_be16(&raw[28]) * 100;
+	thresh->tx_power_warn_low_nw = (u32)get_unaligned_be16(&raw[30]) * 100;
+
+	thresh->rx_power_high_nw = (u32)get_unaligned_be16(&raw[32]) * 100;
+	thresh->rx_power_low_nw = (u32)get_unaligned_be16(&raw[34]) * 100;
+	thresh->rx_power_warn_high_nw = (u32)get_unaligned_be16(&raw[36]) * 100;
+	thresh->rx_power_warn_low_nw = (u32)get_unaligned_be16(&raw[38]) * 100;
+
+	thresh->valid = BOB_TELEM_F_TEMP | BOB_TELEM_F_VOLTAGE |
+			BOB_TELEM_F_BIAS | BOB_TELEM_F_TX_POWER |
+			BOB_TELEM_F_RX_POWER;
+	thresh->warn_valid = thresh->valid;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(bob_sff8472_read_thresholds);
+
 int bob_sff8472_read_ddmi(struct bob_sff8472 *sff, struct bob_telemetry *telem)
 {
 	u8 raw[10];
 	u8 alarms[2];
+	u8 warns[2];
 	s16 temp_raw;
 	u16 vcc_raw, bias_raw, tx_raw, rx_raw;
-	u32 flags = 0;
-	int ret;
+	int ret, warn_ret;
 
 	if (!sff || !telem)
 		return -EINVAL;
@@ -205,6 +288,10 @@ int bob_sff8472_read_ddmi(struct bob_sff8472 *sff, struct bob_telemetry *telem)
 		ret = bob_sff8472_read(sff, sff->a2_client->addr,
 				       BOB_SFF_A2_ALARM_FLAGS_1,
 				       alarms, sizeof(alarms));
+	warn_ret = ret ? ret :
+		   bob_sff8472_read(sff, sff->a2_client->addr,
+				    BOB_SFF_A2_WARN_FLAGS_1,
+				    warns, sizeof(warns));
 	mutex_unlock(&sff->page_lock);
 	if (ret)
 		return ret;
@@ -222,31 +309,14 @@ int bob_sff8472_read_ddmi(struct bob_sff8472 *sff, struct bob_telemetry *telem)
 	telem->tx_power_nw = (u32)tx_raw * 100;
 	telem->rx_power_nw = (u32)rx_raw * 100;
 
-	if (alarms[0] & BOB_SFF_ALARM1_TEMP_HIGH)
-		flags |= BOB_ALARM_TEMP_HIGH;
-	if (alarms[0] & BOB_SFF_ALARM1_TEMP_LOW)
-		flags |= BOB_ALARM_TEMP_LOW;
-	if (alarms[0] & BOB_SFF_ALARM1_VCC_HIGH)
-		flags |= BOB_ALARM_VOLTAGE_HIGH;
-	if (alarms[0] & BOB_SFF_ALARM1_VCC_LOW)
-		flags |= BOB_ALARM_VOLTAGE_LOW;
-	if (alarms[0] & BOB_SFF_ALARM1_TX_BIAS_HIGH)
-		flags |= BOB_ALARM_TX_BIAS_HIGH;
-	if (alarms[0] & BOB_SFF_ALARM1_TX_BIAS_LOW)
-		flags |= BOB_ALARM_TX_BIAS_LOW;
-	if (alarms[0] & BOB_SFF_ALARM1_TX_POWER_HIGH)
-		flags |= BOB_ALARM_TX_POWER_HIGH;
-	if (alarms[0] & BOB_SFF_ALARM1_TX_POWER_LOW)
-		flags |= BOB_ALARM_TX_POWER_LOW;
-	if (alarms[1] & BOB_SFF_ALARM2_RX_POWER_HIGH)
-		flags |= BOB_ALARM_RX_POWER_HIGH;
-	if (alarms[1] & BOB_SFF_ALARM2_RX_POWER_LOW)
-		flags |= BOB_ALARM_RX_POWER_LOW;
-
-	telem->alarms = flags;
+	telem->alarms = bob_sff8472_decode_flags(alarms);
 	telem->valid = BOB_TELEM_F_TEMP | BOB_TELEM_F_VOLTAGE |
 		       BOB_TELEM_F_BIAS | BOB_TELEM_F_TX_POWER |
 		       BOB_TELEM_F_RX_POWER | BOB_TELEM_F_ALARMS;
+	if (!warn_ret) {
+		telem->warnings = bob_sff8472_decode_flags(warns);
+		telem->valid |= BOB_TELEM_F_WARNINGS;
+	}
 
 	return 0;
 }
@@ -270,7 +340,8 @@ int bob_sff8472_read_status(struct bob_sff8472 *sff, struct bob_state *state)
 	state->ready = !(reg & BOB_SFF_STATUS_DATA_NOT_READY);
 	state->rx_los = !!(reg & BOB_SFF_STATUS_RX_LOS);
 	state->tx_fault = !!(reg & BOB_SFF_STATUS_TX_FAULT);
-	state->rogue_onu = !!(reg & BOB_SFF_STATUS_ROGUE_ONU);
+	/* SFF-8472 byte 110 bit 5 is RS(1) State, not a standard Rogue ONU bit. */
+	state->rogue_onu = false;
 	state->tx_enabled = !(reg & (BOB_SFF_STATUS_TX_DISABLE |
 				     BOB_SFF_STATUS_SOFT_TX_DISABLE));
 	state->valid = BOB_STATE_F_PRESENT | BOB_STATE_F_READY |

@@ -947,6 +947,27 @@ out:
 }
 EXPORT_SYMBOL_GPL(bob_get_telemetry);
 
+int bob_get_thresholds(struct bob_device *bob, struct bob_thresholds *thresh)
+{
+	int ret = -EOPNOTSUPP;
+
+	if (!bob || !thresh)
+		return -EINVAL;
+
+	memset(thresh, 0, sizeof(*thresh));
+	mutex_lock(&bob->op_lock);
+	if (bob->registered && bob->ops->get_thresholds) {
+		ret = bob->ops->get_thresholds(bob, thresh);
+	} else if (bob->desc && bob->desc->thresholds) {
+		*thresh = *bob->desc->thresholds;
+		ret = 0;
+	}
+	mutex_unlock(&bob->op_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(bob_get_thresholds);
+
 void bob_invalidate_telemetry(struct bob_device *bob)
 {
 	if (!bob)

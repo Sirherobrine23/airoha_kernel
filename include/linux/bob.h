@@ -110,6 +110,7 @@ struct bob_state {
 #define BOB_TELEM_F_TX_POWER		BIT(4)
 #define BOB_TELEM_F_RX_POWER		BIT(5)
 #define BOB_TELEM_F_ALARMS		BIT(6)
+#define BOB_TELEM_F_WARNINGS		BIT(7)
 
 /* Normalized optical alarm flags */
 #define BOB_ALARM_TX_POWER_LOW		BIT(0)
@@ -143,10 +144,11 @@ struct bob_telemetry {
 	u32 tx_power_nw;
 	u32 rx_power_nw;
 	u32 alarms;
+	u32 warnings;
 };
 
 struct bob_thresholds {
-	u32 valid; /* BOB_TELEM_F_* */
+	u32 valid; /* BOB_TELEM_F_* for alarm (crit/lcrit) thresholds */
 	s32 temp_low_mc;
 	s32 temp_high_mc;
 	u32 voltage_low_uv;
@@ -157,6 +159,18 @@ struct bob_thresholds {
 	u32 tx_power_high_nw;
 	u32 rx_power_low_nw;
 	u32 rx_power_high_nw;
+
+	u32 warn_valid; /* BOB_TELEM_F_* for warning (min/max) thresholds */
+	s32 temp_warn_low_mc;
+	s32 temp_warn_high_mc;
+	u32 voltage_warn_low_uv;
+	u32 voltage_warn_high_uv;
+	u32 bias_warn_low_ua;
+	u32 bias_warn_high_ua;
+	u32 tx_power_warn_low_nw;
+	u32 tx_power_warn_high_nw;
+	u32 rx_power_warn_low_nw;
+	u32 rx_power_warn_high_nw;
 };
 
 /**
@@ -195,6 +209,8 @@ struct bob_ops {
 	int (*set_apd_enable)(struct bob_device *bob, bool enable);
 	int (*get_state)(struct bob_device *bob, struct bob_state *state);
 	int (*get_telemetry)(struct bob_device *bob, struct bob_telemetry *telem);
+	int (*get_thresholds)(struct bob_device *bob,
+			      struct bob_thresholds *thresh);
 	int (*read_page)(struct bob_device *bob, u8 i2c_addr, u8 page,
 			 u8 offset, void *buf, size_t len);
 	void (*diag_show)(struct bob_device *bob, struct seq_file *s);
@@ -246,6 +262,7 @@ int bob_set_link_state(struct bob_device *bob, bool up);
 int bob_set_apd_enable(struct bob_device *bob, bool enable);
 int bob_get_state(struct bob_device *bob, struct bob_state *state);
 int bob_get_telemetry(struct bob_device *bob, struct bob_telemetry *telem);
+int bob_get_thresholds(struct bob_device *bob, struct bob_thresholds *thresh);
 void bob_invalidate_telemetry(struct bob_device *bob);
 int bob_read_page(struct bob_device *bob, u8 i2c_addr, u8 page,
 		  u8 offset, void *buf, size_t len);
@@ -387,6 +404,12 @@ static inline int bob_get_telemetry(struct bob_device *bob,
 	return -EOPNOTSUPP;
 }
 
+static inline int bob_get_thresholds(struct bob_device *bob,
+				     struct bob_thresholds *thresh)
+{
+	return -EOPNOTSUPP;
+}
+
 static inline void bob_invalidate_telemetry(struct bob_device *bob)
 {
 }
@@ -400,6 +423,18 @@ static inline int bob_read_page(struct bob_device *bob, u8 i2c_addr, u8 page,
 static inline const char *bob_protocol_name(enum bob_protocol protocol)
 {
 	return "unspecified";
+}
+#endif
+
+struct bob_sff8472;
+#if IS_REACHABLE(CONFIG_BOB_SFF8472)
+int bob_sff8472_read_thresholds(struct bob_sff8472 *sff,
+				struct bob_thresholds *thresh);
+#else
+static inline int bob_sff8472_read_thresholds(struct bob_sff8472 *sff,
+					      struct bob_thresholds *thresh)
+{
+	return -EOPNOTSUPP;
 }
 #endif
 
