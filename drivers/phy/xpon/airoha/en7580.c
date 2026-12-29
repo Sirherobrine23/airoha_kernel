@@ -2189,14 +2189,16 @@ static int en7580_phy_power_on(struct airoha_xpon_phy *priv)
 		!!(priv->trans_invert & XPON_SETTING_TX_FAULT_INV) * BIT(24);
 	airoha_xpon_phy_rmw(priv, EN7580_PHY_PMA_SETTING0, BIT(8) | BIT(24), value);
 
-	/* Clear latched Rogue ONU counter and INT_STA0 before enabling IRQ. */
+	/*
+	 * Clear stale Rogue ONU status and keep PMA Rogue ONU IRQ masked by
+	 * default, matching the Airoha SDK (rogue_onu_det_en == 0).
+	 */
+	airoha_xpon_phy_rmw(priv, EN7580_PHY_PMA_INT_ENABLE0,
+			    EN7580_PMA_ROGUE_ONU_INT, 0);
 	airoha_xpon_phy_rmw(priv, EN7580_PHY_PMA_SD_BEHAVIOR1, BIT(8), BIT(8));
 	airoha_xpon_phy_rmw(priv, EN7580_PHY_PMA_SD_BEHAVIOR1, BIT(8), 0);
 	value = airoha_xpon_phy_read(priv, EN7580_PHY_PMA_INT_STATUS0);
 	airoha_xpon_phy_write(priv, EN7580_PHY_PMA_INT_STATUS0, value);
-	airoha_xpon_phy_rmw(priv, EN7580_PHY_PMA_INT_ENABLE0,
-			    EN7580_PMA_ROGUE_ONU_INT,
-			    EN7580_PMA_ROGUE_ONU_INT);
 
 	soc->xgspon_calibrated = false;
 	soc->xgspon_rx_parked = true;

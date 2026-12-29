@@ -4194,30 +4194,33 @@ int airoha_an758x_xgspon_power_on(struct airoha_xpon_phy *priv)
 		airoha_xpon_phy_rmw(priv, AN758X_PCS_DEBUG,
 				    BIT(6) | BIT(5) | BIT(4) | BIT(1), BIT(4));
 
-	/* Clear latched Rogue ONU state before enabling PMA interrupt detection. */
+	/*
+	 * Clear stale Rogue ONU status and keep PMA Rogue ONU detection masked
+	 * by default, matching the Airoha SDK (rogue_onu_det_en == 0): enabling
+	 * PMA_INT_EN0[0] without calibrated SD_BEHAVIOR_SETTING_0/1 thresholds
+	 * causes an immediate false Rogue ONU trip ~1s after PHY power-on.
+	 */
 	if (xgs->variant == AIROHA_AN7583) {
+		an758x_pma_rmw(priv, AN758X_PMA_INT_EN0,
+			       AN7583_TX_BEN_ALARM_INT_ASIC, 0);
+		an758x_pma_rmw(priv, AN7583_PMA_TRANS_BURST_FORCE,
+			       AN7583_BEN_ALARM_EN | AN7583_BEN_ALARM_CLR,
+			       AN7583_BEN_ALARM_CLR);
+		an758x_pma_rmw(priv, AN7583_PMA_TRANS_BURST_FORCE,
+			       AN7583_BEN_ALARM_CLR, 0);
 		value = an758x_pma_read(priv, AN758X_PMA_INT_STA0);
 		airoha_xpon_phy_write(priv,
 				      priv->soc->pma_offset + AN758X_PMA_INT_STA0,
 				      value);
-		an758x_pma_rmw(priv, AN7583_PMA_TRANS_BURST_FORCE,
-			       AN7583_BEN_ALARM_CLR, AN7583_BEN_ALARM_CLR);
-		an758x_pma_rmw(priv, AN7583_PMA_TRANS_BURST_FORCE,
-			       AN7583_BEN_ALARM_CLR, 0);
-		an758x_pma_rmw(priv, AN7583_PMA_TRANS_BURST_FORCE,
-			       AN7583_BEN_ALARM_EN, AN7583_BEN_ALARM_EN);
-		an758x_pma_rmw(priv, AN758X_PMA_INT_EN0,
-			       AN7583_TX_BEN_ALARM_INT_ASIC,
-			       AN7583_TX_BEN_ALARM_INT_ASIC);
 	} else {
+		an758x_pma_rmw(priv, AN758X_PMA_INT_EN0,
+			       AN758X_PMA_ROGUE_ONU_INT, 0);
 		an758x_pma_rmw(priv, AN758X_PMA_SD_BEHAVIOR1, BIT(8), BIT(8));
 		an758x_pma_rmw(priv, AN758X_PMA_SD_BEHAVIOR1, BIT(8), 0);
 		value = an758x_pma_read(priv, AN758X_PMA_INT_STA0);
 		airoha_xpon_phy_write(priv,
 				      priv->soc->pma_offset + AN758X_PMA_INT_STA0,
 				      value);
-		an758x_pma_rmw(priv, AN758X_PMA_INT_EN0,
-			       AN758X_PMA_ROGUE_ONU_INT, AN758X_PMA_ROGUE_ONU_INT);
 	}
 
 	/* Only AN7581 invokes xpon_pma_param_opt(); AN7583 omits it. */
