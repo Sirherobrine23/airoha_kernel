@@ -92,20 +92,113 @@ static bool omci_ctc_hidden(const struct xpon_omci_ctx *ctx, u16 class_id)
 
 static void omci_note_fake_response(struct xpon_omci_ctx *ctx, u8 mt,
 				    u16 class_id, u16 entity_id, u8 orig_rc,
-				    bool permissive, bool fake)
+				    bool permissive, bool fake,
+				    bool *rsp_faked, u8 *rsp_orig_rc)
 {
 	const struct omci_me_class_desc *desc =
 		omci_find_class_profile(ctx->profile_effective, class_id);
 
 	ctx->fake_responses++;
-	ctx->last_faked = true;
-	ctx->last_orig_rc = orig_rc;
+	*rsp_faked = true;
+	*rsp_orig_rc = orig_rc;
 	dev_info_ratelimited(ctx->xpon->parent,
 			     "xpon%u: OMCI fake OK: mt=%u class=%u(%s) inst=0x%04x orig_rc=%u (profile=%s fake=%u perm=%u)\n",
 			     ctx->xpon->id, mt, class_id,
 			     desc ? desc->name : "unknown", entity_id, orig_rc,
 			     xpon_omci_profile_name(ctx->profile_effective),
 			     fake, permissive);
+}
+
+void omci_send_avc(struct xpon_omci_ctx *ctx, u16 class_id, u16 entity_id,
+		   u16 attr_mask, const u8 *data, size_t data_len)
+{
+	u8 pdu[XPON_OMCI_BASELINE_NO_MIC_LEN] = {};
+
+	if (!ctx || !ctx->channel_up)
+		return;
+
+	put_unaligned_be16(0, &pdu[0]);
+	pdu[2] = OMCI_MT_AVC;
+	pdu[3] = XPON_OMCI_BASELINE_DEV_ID;
+	put_unaligned_be16(class_id, &pdu[4]);
+	put_unaligned_be16(entity_id, &pdu[6]);
+	put_unaligned_be16(attr_mask, &pdu[8]);
+	if (data && data_len)
+		memcpy(&pdu[10], data, min_t(size_t, data_len, 30));
+	pdu[43] = 0x28;
+
+	omci_send_pdu(ctx, pdu, sizeof(pdu), ctx->omcc_gem_port, false,
+		      false, 0);
+}
+
+void omci_send_alarm(struct xpon_omci_ctx *ctx, u16 class_id, u16 entity_id,
+		     const u8 bitmap[28])
+{
+	u8 pdu[XPON_OMCI_BASELINE_NO_MIC_LEN] = {};
+
+	if (!ctx || !ctx->channel_up)
+		return;
+
+	put_unaligned_be16(0, &pdu[0]);
+	pdu[2] = OMCI_MT_ALARM;
+	pdu[3] = XPON_OMCI_BASELINE_DEV_ID;
+	put_unaligned_be16(class_id, &pdu[4]);
+	put_unaligned_be16(entity_id, &pdu[6]);
+	memcpy(&pdu[8], bitmap, 28);
+	pdu[43] = 0x28;
+
+	omci_send_pdu(ctx, pdu, sizeof(pdu), ctx->omcc_gem_port, false,
+		      false, 0);
+}
+
+static void omci_pm_work_fn(struct work_struct *work)
+{
+	struct xpon_omci_ctx *ctx = container_of(to_delayed_work(work),
+						 struct xpon_omci_ctx, pm_work);
+
+	mutex_lock(&ctx->lock);
+	if (ctx->channel_up) {
+		omci_mib_pm_tick(ctx, true);
+		schedule_delayed_work(&ctx->pm_work, 15 * 60 * HZ);
+	}
+	mutex_unlock(&ctx->lock);
+}
+
+static int omci_sw_dl_section(struct xpon_omci_ctx *ctx, u16 entity_id,
+			      const u8 *content, size_t content_len, bool ar)
+{
+	size_t chunk, rem;
+	u8 sec_num;
+
+	if (!ctx->sw_dl.active || ctx->sw_dl.entity_id != entity_id ||
+	    content_len <= 1)
+		return -EINVAL;
+
+	sec_num = content[0];
+	if (sec_num != ctx->sw_dl.next_section || sec_num > ctx->sw_dl.window_size) {
+		ctx->sw_dl.overflow = true;
+		return -EINVAL;
+	}
+
+	chunk = content_len - 1;
+	if (!ctx->sw_dl.image_size || ctx->sw_dl.received >= ctx->sw_dl.image_size) {
+		ctx->sw_dl.overflow = true;
+		return -EFBIG;
+	}
+
+	rem = ctx->sw_dl.image_size - ctx->sw_dl.received;
+	if (chunk > rem) {
+		if (memchr_inv(content + 1 + rem, 0, chunk - rem)) {
+			ctx->sw_dl.overflow = true;
+			return -EFBIG;
+		}
+		chunk = rem;
+	}
+
+	ctx->sw_dl.crc_be = crc32_be(ctx->sw_dl.crc_be, content + 1, chunk);
+	ctx->sw_dl.received += chunk;
+	ctx->sw_dl.next_section = ar ? 0 : (sec_num + 1);
+	return 0;
 }
 
 static void omci_send_ani_g_test_result(struct xpon_omci_ctx *ctx,
@@ -176,10 +269,13 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 	u8 mt_byte, mt, dev_id, onu_type, cfg_veip_slot;
 	bool extended, ar, permissive, fake, became_op = false;
 	bool send_ani_g_test_res = false;
+	bool do_reboot = false;
+	u8 reboot_image = 0, reboot_depth = 0;
 	bool rsp_faked = false;
 	u8 rsp_orig_rc = 0;
 	const u8 *content;
 	size_t content_len, rsp_max, rsp_len;
+	struct omci_tid_cache *tc;
 	u8 *rsp;
 	u8 *rc_out;
 
@@ -219,8 +315,16 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 		goto out_free;
 	}
 
-	if (!ar)
+	if (!ar) {
+		if (mt == OMCI_MT_DOWNLOAD_SECTION &&
+		    class_id == OMCI_ME_SOFTWARE_IMAGE) {
+			mutex_lock(&ctx->lock);
+			omci_sw_dl_section(ctx, entity_id, content, content_len,
+					   false);
+			mutex_unlock(&ctx->lock);
+		}
 		goto out_free;
+	}
 
 	rsp = kzalloc(XPON_OMCI_PDU_MAX, GFP_KERNEL);
 	if (!rsp)
@@ -235,21 +339,25 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 
 	mutex_lock(&ctx->lock);
 
-	/* Duplicate transaction check */
-	if (ctx->last_valid && ctx->last_tid == tid && ctx->last_rsp_len) {
+	/* Dual-priority duplicate transaction check (TCI bit 15 = priority) */
+	tc = &ctx->tid_cache[!!(tid & 0x8000)];
+	if (tc->valid && tc->tid == tid && tc->extended == extended &&
+	    tc->rsp_len) {
+		bool tc_ext = tc->extended;
+
 		ctx->duplicates++;
-		memcpy(rsp, ctx->last_rsp, ctx->last_rsp_len);
-		rsp_len = ctx->last_rsp_len;
-		rsp_faked = ctx->last_faked;
-		rsp_orig_rc = ctx->last_orig_rc;
+		memcpy(rsp, tc->rsp, tc->rsp_len);
+		rsp_len = tc->rsp_len;
+		rsp_faked = tc->faked;
+		rsp_orig_rc = tc->orig_rc;
 		mutex_unlock(&ctx->lock);
-		omci_send_pdu(ctx, rsp, rsp_len, port_id, extended,
+		omci_send_pdu(ctx, rsp, rsp_len, port_id, tc_ext,
 			      rsp_faked, rsp_orig_rc);
 		if (mt == OMCI_MT_TEST && class_id == OMCI_ME_ANI_G &&
-		    rsp[extended ? XPON_OMCI_EXT_HDR_LEN : 8] == OMCI_RC_OK)
+		    rsp[tc_ext ? XPON_OMCI_EXT_HDR_LEN : 8] == OMCI_RC_OK)
 			omci_send_ani_g_test_result(ctx, tid, mt_byte, dev_id,
 						    entity_id, port_id,
-						    extended);
+						    tc_ext);
 		kfree(rsp);
 		goto out_free;
 	}
@@ -274,8 +382,8 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 	}
 
 	*rc_out = OMCI_RC_OK;
-	ctx->last_faked = false;
-	ctx->last_orig_rc = 0;
+	rsp_faked = false;
+	rsp_orig_rc = 0;
 
 	if (onu_type == XPON_ONU_TYPE_HGU &&
 	    cfg_veip_slot == XPON_VEIP_SLOT_AUTO &&
@@ -308,7 +416,14 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 	}
 
 	case OMCI_MT_MIB_UPLOAD_NEXT: {
-		u16 seq = get_unaligned_be16(&content[0]);
+		u16 seq;
+
+		if (content_len < 2) {
+			if (extended)
+				rsp_len = XPON_OMCI_EXT_HDR_LEN + 6;
+			break;
+		}
+		seq = get_unaligned_be16(&content[0]);
 
 		if (seq < ctx->upload_count && ctx->upload_items) {
 			struct omci_upload_item *it = &ctx->upload_items[seq];
@@ -325,7 +440,10 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 				became_op = true;
 			}
 		} else {
-			*rc_out = OMCI_RC_PARAM_ERR;
+			/* G.988 §A.3.14: class ID 0 terminates MIB upload */
+			*rc_out = 0;
+			if (extended)
+				rsp_len = XPON_OMCI_EXT_HDR_LEN + 6;
 		}
 		break;
 	}
@@ -344,7 +462,9 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 				omci_note_fake_response(ctx, mt, class_id,
 							entity_id,
 							OMCI_RC_INST_EXISTS,
-							permissive, fake);
+							permissive, fake,
+							&rsp_faked,
+							&rsp_orig_rc);
 			} else {
 				*rc_out = OMCI_RC_INST_EXISTS;
 				break;
@@ -358,7 +478,9 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 				omci_note_fake_response(ctx, mt, class_id,
 							entity_id,
 							OMCI_RC_UNKNOWN_ME,
-							permissive, fake);
+							permissive, fake,
+							&rsp_faked,
+							&rsp_orig_rc);
 			} else {
 				*rc_out = OMCI_RC_UNKNOWN_ME;
 				break;
@@ -393,7 +515,9 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 				omci_note_fake_response(ctx, mt, class_id,
 							entity_id,
 							OMCI_RC_UNKNOWN_INST,
-							permissive, fake);
+							permissive, fake,
+							&rsp_faked,
+							&rsp_orig_rc);
 				omci_bump_sync(ctx);
 				*rc_out = OMCI_RC_OK;
 			} else {
@@ -407,10 +531,17 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 	}
 
 	case OMCI_MT_SET: {
-		const struct omci_me_class_desc *desc =
-			omci_find_class_profile(ctx->profile_effective, class_id);
-		u16 mask = get_unaligned_be16(&content[0]);
-		struct omci_me_obj *obj = omci_mib_find(ctx, class_id, entity_id);
+		const struct omci_me_class_desc *desc;
+		struct omci_me_obj *obj;
+		u16 mask;
+
+		if (content_len < 2) {
+			*rc_out = OMCI_RC_PARAM_ERR;
+			break;
+		}
+		desc = omci_find_class_profile(ctx->profile_effective, class_id);
+		mask = get_unaligned_be16(&content[0]);
+		obj = omci_mib_find(ctx, class_id, entity_id);
 
 		if (!obj) {
 			u8 orig_rc = desc ? OMCI_RC_UNKNOWN_INST :
@@ -424,7 +555,9 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 					ctx->unsupported++;
 				omci_note_fake_response(ctx, mt, class_id,
 							entity_id, orig_rc,
-							permissive, fake);
+							permissive, fake,
+							&rsp_faked,
+							&rsp_orig_rc);
 				obj = omci_mib_create_obj(ctx, class_id, entity_id);
 			} else {
 				if (!desc)
@@ -451,14 +584,77 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 		break;
 	}
 
+	case OMCI_MT_SET_TABLE: {
+		const struct omci_me_class_desc *desc;
+		struct omci_me_obj *obj;
+		u16 mask;
+		int ret;
+
+		if (content_len < 2) {
+			*rc_out = OMCI_RC_PARAM_ERR;
+			break;
+		}
+		desc = omci_find_class_profile(ctx->profile_effective, class_id);
+		mask = get_unaligned_be16(&content[0]);
+		obj = omci_mib_find(ctx, class_id, entity_id);
+
+		if (!obj) {
+			u8 orig_rc = desc ? OMCI_RC_UNKNOWN_INST :
+					    OMCI_RC_UNKNOWN_ME;
+
+			if (ctx->profile_quirks & OMCI_OLT_QUIRK_ALLOW_SET_CREATE) {
+				obj = omci_mib_create_obj(ctx, class_id, entity_id);
+			} else if (omci_should_fake_result(ctx, class_id, orig_rc,
+							   permissive, fake)) {
+				if (!desc)
+					ctx->unsupported++;
+				omci_note_fake_response(ctx, mt, class_id,
+							entity_id, orig_rc,
+							permissive, fake,
+							&rsp_faked,
+							&rsp_orig_rc);
+				obj = omci_mib_create_obj(ctx, class_id, entity_id);
+			} else {
+				if (!desc)
+					ctx->unsupported++;
+				*rc_out = orig_rc;
+				break;
+			}
+		}
+		if (!obj) {
+			*rc_out = OMCI_RC_PROC_ERR;
+			break;
+		}
+		ret = omci_mib_apply_table(ctx, obj, mask, content + 2,
+					   content_len > 2 ? content_len - 2 : 0);
+		if (ret) {
+			*rc_out = OMCI_RC_PARAM_ERR;
+			break;
+		}
+		omci_bump_sync(ctx);
+		if (!ctx->operational) {
+			ctx->operational = true;
+			became_op = true;
+		}
+		*rc_out = OMCI_RC_OK;
+		break;
+	}
+
 	case OMCI_MT_GET:
 	case OMCI_MT_GET_CURRENT_DATA: {
-		const struct omci_me_class_desc *desc =
-			omci_find_class_profile(ctx->profile_effective, class_id);
-		u16 req_mask = get_unaligned_be16(&content[0]);
-		struct omci_me_obj *obj = omci_mib_find(ctx, class_id, entity_id);
-		u16 out_mask = 0;
+		const struct omci_me_class_desc *desc;
+		struct omci_me_obj *obj;
+		u16 req_mask, out_mask = 0;
 		size_t out_len = 0;
+		size_t hdr_off = extended ? 7 : 3;
+
+		if (content_len < 2) {
+			*rc_out = OMCI_RC_PARAM_ERR;
+			break;
+		}
+		desc = omci_find_class_profile(ctx->profile_effective, class_id);
+		req_mask = get_unaligned_be16(&content[0]);
+		obj = omci_mib_find(ctx, class_id, entity_id);
 
 		if (!obj) {
 			u8 orig_rc = desc ? OMCI_RC_UNKNOWN_INST :
@@ -468,52 +664,110 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 				ctx->unsupported++;
 			if (class_id == OMCI_ME_SOFTWARE_IMAGE &&
 			    entity_id >= 2) {
-				/*
-				 * Per ITU-T G.988, an ONU exposes two Software
-				 * Image instances (0 and 1). Some OLTs (such
-				 * as Genexis) probe instance 2 during
-				 * discovery and expect OMCI_RC_ATTR_FAILED
-				 * with the failed-attribute execution mask set.
-				 */
 				*rc_out = OMCI_RC_ATTR_FAILED;
-				if (!extended)
+				if (extended) {
+					put_unaligned_be16(0, rc_out + 1);
+					put_unaligned_be16(0, rc_out + 3);
+					put_unaligned_be16(req_mask, rc_out + 5);
+					rsp_len = XPON_OMCI_EXT_HDR_LEN + 7;
+				} else {
 					put_unaligned_be16(req_mask,
 							   rc_out + 30);
+				}
 			} else if (omci_should_fake_result(ctx, class_id,
 							   orig_rc, permissive,
 							   fake)) {
 				omci_note_fake_response(ctx, mt, class_id,
 							entity_id, orig_rc,
-							permissive, fake);
+							permissive, fake,
+							&rsp_faked,
+							&rsp_orig_rc);
 				*rc_out = OMCI_RC_OK;
-				put_unaligned_be16(req_mask, rc_out + 1);
-				if (extended)
-					rsp_len = XPON_OMCI_EXT_HDR_LEN + 3;
+				if (extended) {
+					size_t max_data = rsp_max > hdr_off ?
+							  rsp_max - hdr_off : 0;
+					size_t fake_len = 0;
+					u16 fake_mask = 0;
+
+					if (desc) {
+						u8 a;
+
+						for (a = 0; a < desc->num_attrs; a++) {
+							u8 idx = desc->attrs[a].bit - 1;
+							u16 bit;
+							u8 sz;
+
+							if (idx >= OMCI_ME_MAX_ATTRS)
+								continue;
+							bit = BIT(15 - idx);
+							if (!(req_mask & bit))
+								continue;
+							sz = desc->attrs[a].is_table ?
+							     4 : desc->attrs[a].size;
+							if (fake_len + sz > max_data)
+								break;
+							fake_len += sz;
+							fake_mask |= bit;
+						}
+					}
+					put_unaligned_be16(fake_mask, rc_out + 1);
+					put_unaligned_be16(req_mask & ~fake_mask,
+							   rc_out + 3);
+					put_unaligned_be16(0, rc_out + 5);
+					rsp_len = XPON_OMCI_EXT_HDR_LEN + 7 +
+						  fake_len;
+				} else {
+					put_unaligned_be16(req_mask, rc_out + 1);
+				}
 			} else {
 				*rc_out = orig_rc;
 			}
 			break;
 		}
-		/* Baseline GET reserves bytes 36..39 for optional/exec masks (25B data max) */
-		omci_mib_pack_attrs(ctx, obj, req_mask, rc_out + 3,
-				    extended ? (rsp_max > 3 ? rsp_max - 3 : 0) : 25,
+		/*
+		 * Baseline GET reserves bytes 36..39 for optional/exec masks
+		 * (25B data max). Extended GET (G.988 §A.2.9) places optional
+		 * and failed-attribute masks at content offsets 3..4 and 5..6,
+		 * with attribute values starting at offset 7.
+		 */
+		omci_mib_pack_attrs(ctx, obj, req_mask, rc_out + hdr_off,
+				    extended ? (rsp_max > hdr_off ?
+						rsp_max - hdr_off : 0) : 25,
 				    &out_mask, &out_len);
-		if (req_mask && out_mask != req_mask && !extended) {
-			/*
-			 * ITU-T G.988 baseline Get response carries the
-			 * failed-attribute execution mask at content offset 30
-			 * (bytes 38..39) when any requested attribute could
-			 * not be packed.
-			 */
+		if (req_mask && out_mask != req_mask) {
+			u16 missing = req_mask & ~out_mask;
+			u16 opt_mask = 0, exec_mask = 0;
+			u8 i;
+
+			for (i = 0; i < OMCI_ME_MAX_ATTRS; i++) {
+				u16 bit = BIT(15 - i);
+
+				if (!(missing & bit))
+					continue;
+				if (!obj->attr_len[i])
+					opt_mask |= bit;
+				else
+					exec_mask |= bit;
+			}
 			*rc_out = OMCI_RC_ATTR_FAILED;
 			put_unaligned_be16(out_mask, rc_out + 1);
-			put_unaligned_be16(req_mask & ~out_mask, rc_out + 30);
+			if (extended) {
+				put_unaligned_be16(opt_mask, rc_out + 3);
+				put_unaligned_be16(exec_mask, rc_out + 5);
+			} else {
+				put_unaligned_be16(opt_mask, rc_out + 28);
+				put_unaligned_be16(exec_mask, rc_out + 30);
+			}
 		} else {
 			*rc_out = OMCI_RC_OK;
 			put_unaligned_be16(out_mask, rc_out + 1);
+			if (extended) {
+				put_unaligned_be16(0, rc_out + 3);
+				put_unaligned_be16(0, rc_out + 5);
+			}
 		}
 		if (extended)
-			rsp_len = XPON_OMCI_EXT_HDR_LEN + 3 + out_len;
+			rsp_len = XPON_OMCI_EXT_HDR_LEN + 7 + out_len;
 		/*
 		 * On reconnect to the same OLT (e.g. Nokia/ALCL), the OLT
 		 * queries ME 2 (ONU-Data) mib_sync and skips MIB reset/CREATE
@@ -530,18 +784,239 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 		break;
 	}
 
-	case OMCI_MT_GET_ALL_ALARMS:
-		put_unaligned_be16(0, rc_out);
-		if (extended)
-			rsp_len = XPON_OMCI_EXT_HDR_LEN + 2;
-		break;
+	case OMCI_MT_GET_NEXT: {
+		const struct omci_me_class_desc *desc;
+		struct omci_me_obj *obj;
+		u16 req_mask, seq;
+		size_t out_len = 0;
+		int ret;
 
-	case OMCI_MT_SYNC_TIME:
-		*rc_out = OMCI_RC_OK;
-		rc_out[1] = 0;
+		if (content_len < 4) {
+			*rc_out = OMCI_RC_PARAM_ERR;
+			break;
+		}
+		desc = omci_find_class_profile(ctx->profile_effective, class_id);
+		req_mask = get_unaligned_be16(&content[0]);
+		seq = get_unaligned_be16(&content[2]);
+		obj = omci_mib_find(ctx, class_id, entity_id);
+
+		if (!obj) {
+			u8 orig_rc = desc ? OMCI_RC_UNKNOWN_INST :
+					    OMCI_RC_UNKNOWN_ME;
+
+			if (!desc)
+				ctx->unsupported++;
+			*rc_out = orig_rc;
+			break;
+		}
+		ret = omci_mib_table_pack(ctx, obj, req_mask, seq, rc_out + 3,
+					  extended ? (rsp_max > 3 ? rsp_max - 3 : 0) : 29,
+					  &out_len);
+		if (ret) {
+			*rc_out = OMCI_RC_PARAM_ERR;
+		} else {
+			*rc_out = OMCI_RC_OK;
+			put_unaligned_be16(req_mask, rc_out + 1);
+			if (extended)
+				rsp_len = XPON_OMCI_EXT_HDR_LEN + 3 + out_len;
+		}
+		break;
+	}
+
+	case OMCI_MT_GET_ALL_ALARMS: {
+		u16 count = omci_mib_prepare_alarms(ctx);
+
+		put_unaligned_be16(count, rc_out);
 		if (extended)
 			rsp_len = XPON_OMCI_EXT_HDR_LEN + 2;
 		break;
+	}
+
+	case OMCI_MT_GET_ALL_ALARMS_NEXT: {
+		u16 seq;
+
+		if (content_len < 2) {
+			if (extended)
+				rsp_len = XPON_OMCI_EXT_HDR_LEN + 32;
+			break;
+		}
+		seq = get_unaligned_be16(&content[0]);
+
+		if (seq < ctx->alarm_count && ctx->alarm_items) {
+			struct omci_alarm_item *it = &ctx->alarm_items[seq];
+
+			put_unaligned_be16(it->class_id, rc_out);
+			put_unaligned_be16(it->entity_id, rc_out + 2);
+			memcpy(rc_out + 4, it->bitmap, 28);
+			if (extended)
+				rsp_len = XPON_OMCI_EXT_HDR_LEN + 32;
+		} else {
+			/* G.988 §A.3.12: class ID 0 terminates alarm upload */
+			*rc_out = 0;
+			if (extended)
+				rsp_len = XPON_OMCI_EXT_HDR_LEN + 32;
+		}
+		break;
+	}
+
+	case OMCI_MT_SYNC_TIME: {
+		int ret = omci_mib_sync_time(ctx, content, content_len);
+
+		mod_delayed_work(system_wq, &ctx->pm_work, 15 * 60 * HZ);
+		*rc_out = OMCI_RC_OK;
+		rc_out[1] = ret ? 0 : 1; /* G.988 §A.3.24: 1=date+15m, 0=15m only */
+		if (extended)
+			rsp_len = XPON_OMCI_EXT_HDR_LEN + 2;
+		break;
+	}
+
+	case OMCI_MT_START_SW_DOWNLOAD: {
+		struct omci_me_obj *img;
+		u8 committed = 0, active = 0, zero = 0;
+		u32 img_size;
+
+		if (class_id != OMCI_ME_SOFTWARE_IMAGE || entity_id >= 2 ||
+		    content_len < 5) {
+			*rc_out = OMCI_RC_PARAM_ERR;
+			break;
+		}
+		img = omci_mib_find(ctx, OMCI_ME_SOFTWARE_IMAGE, entity_id);
+		if (!img) {
+			*rc_out = OMCI_RC_UNKNOWN_INST;
+			break;
+		}
+		omci_mib_read_attr(img, 1, &committed, 1);
+		omci_mib_read_attr(img, 2, &active, 1);
+		img_size = get_unaligned_be32(&content[1]);
+		if (committed || active || !img_size) {
+			*rc_out = OMCI_RC_PARAM_ERR;
+			break;
+		}
+		omci_mib_write_attr(img, 3, &zero, 1);
+		ctx->sw_dl.active = true;
+		ctx->sw_dl.overflow = false;
+		ctx->sw_dl.entity_id = entity_id;
+		ctx->sw_dl.window_size = content[0];
+		ctx->sw_dl.next_section = 0;
+		ctx->sw_dl.image_size = img_size;
+		ctx->sw_dl.received = 0;
+		ctx->sw_dl.crc_be = ~0U;
+		*rc_out = OMCI_RC_OK;
+		rc_out[1] = ctx->sw_dl.window_size;
+		if (extended)
+			rsp_len = XPON_OMCI_EXT_HDR_LEN + 2;
+		dev_info(xpon->parent,
+			 "xpon%u: OMCI SW download start bank=%u size=%u window=%u\n",
+			 xpon->id, entity_id, ctx->sw_dl.image_size,
+			 ctx->sw_dl.window_size);
+		break;
+	}
+
+	case OMCI_MT_DOWNLOAD_SECTION: {
+		if (class_id != OMCI_ME_SOFTWARE_IMAGE || entity_id >= 2 ||
+		    content_len <= 1 || !ctx->sw_dl.active ||
+		    ctx->sw_dl.entity_id != entity_id) {
+			*rc_out = OMCI_RC_PARAM_ERR;
+			break;
+		}
+		if (omci_sw_dl_section(ctx, entity_id, content, content_len,
+				       true)) {
+			*rc_out = OMCI_RC_PARAM_ERR;
+			break;
+		}
+		*rc_out = OMCI_RC_OK;
+		rc_out[1] = content[0];
+		if (extended)
+			rsp_len = XPON_OMCI_EXT_HDR_LEN + 2;
+		break;
+	}
+
+	case OMCI_MT_END_SW_DOWNLOAD: {
+		struct omci_me_obj *img;
+		u32 exp_crc, exp_size, calc_be;
+		u8 valid = 1;
+
+		if (class_id != OMCI_ME_SOFTWARE_IMAGE || entity_id >= 2 ||
+		    content_len < 8 || !ctx->sw_dl.active ||
+		    ctx->sw_dl.entity_id != entity_id) {
+			*rc_out = OMCI_RC_PARAM_ERR;
+			break;
+		}
+		exp_crc = get_unaligned_be32(&content[0]);
+		exp_size = get_unaligned_be32(&content[4]);
+		calc_be = ~ctx->sw_dl.crc_be;
+		ctx->sw_dl.active = false;
+
+		if (ctx->sw_dl.overflow || !exp_size ||
+		    exp_size != ctx->sw_dl.image_size ||
+		    ctx->sw_dl.received != exp_size || calc_be != exp_crc) {
+			dev_warn(xpon->parent,
+				 "xpon%u: OMCI SW download verify failed bank=%u rx=%u/%u ovf=%u crc=0x%08x exp=0x%08x\n",
+				 xpon->id, entity_id, ctx->sw_dl.received,
+				 exp_size, ctx->sw_dl.overflow, calc_be,
+				 exp_crc);
+			*rc_out = OMCI_RC_PROC_ERR;
+			break;
+		}
+		img = omci_mib_find(ctx, OMCI_ME_SOFTWARE_IMAGE, entity_id);
+		if (img)
+			omci_mib_write_attr(img, 3, &valid, 1);
+		dev_info(xpon->parent,
+			 "xpon%u: OMCI SW download complete bank=%u bytes=%u\n",
+			 xpon->id, entity_id, ctx->sw_dl.received);
+		*rc_out = OMCI_RC_OK;
+		break;
+	}
+
+	case OMCI_MT_ACTIVATE_IMAGE: {
+		struct omci_me_obj *img, *other;
+		u8 valid = 0, one = 1, zero = 0;
+
+		if (class_id != OMCI_ME_SOFTWARE_IMAGE || entity_id >= 2 ||
+		    content_len < 1 || content[0] > 2) {
+			*rc_out = OMCI_RC_PARAM_ERR;
+			break;
+		}
+		img = omci_mib_find(ctx, OMCI_ME_SOFTWARE_IMAGE, entity_id);
+		if (!img || omci_mib_read_attr(img, 3, &valid, 1) != 1 || !valid) {
+			*rc_out = OMCI_RC_PARAM_ERR;
+			break;
+		}
+		omci_mib_write_attr(img, 2, &one, 1);
+		other = omci_mib_find(ctx, OMCI_ME_SOFTWARE_IMAGE, 1 - entity_id);
+		if (other)
+			omci_mib_write_attr(other, 2, &zero, 1);
+		do_reboot = true;
+		reboot_image = entity_id;
+		reboot_depth = 0; /* G.988 §A.3.22 flag is activation condition, not depth */
+		*rc_out = OMCI_RC_OK;
+		break;
+	}
+
+	case OMCI_MT_COMMIT_IMAGE: {
+		struct omci_me_obj *img, *other;
+		u8 valid = 0, one = 1, zero = 0;
+
+		if (class_id != OMCI_ME_SOFTWARE_IMAGE || entity_id >= 2) {
+			*rc_out = OMCI_RC_PARAM_ERR;
+			break;
+		}
+		img = omci_mib_find(ctx, OMCI_ME_SOFTWARE_IMAGE, entity_id);
+		if (!img) {
+			*rc_out = OMCI_RC_UNKNOWN_INST;
+			break;
+		}
+		if (omci_mib_read_attr(img, 3, &valid, 1) != 1 || !valid) {
+			*rc_out = OMCI_RC_PARAM_ERR;
+			break;
+		}
+		omci_mib_write_attr(img, 1, &one, 1);
+		other = omci_mib_find(ctx, OMCI_ME_SOFTWARE_IMAGE, 1 - entity_id);
+		if (other)
+			omci_mib_write_attr(other, 1, &zero, 1);
+		*rc_out = OMCI_RC_OK;
+		break;
+	}
 
 	case OMCI_MT_TEST: {
 		const struct omci_me_class_desc *desc =
@@ -559,7 +1034,9 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 						    permissive, fake)) {
 				omci_note_fake_response(ctx, mt, class_id,
 							entity_id, orig_rc,
-							permissive, fake);
+							permissive, fake,
+							&rsp_faked,
+							&rsp_orig_rc);
 				*rc_out = OMCI_RC_OK;
 			} else {
 				*rc_out = orig_rc;
@@ -580,7 +1057,8 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 					    permissive, fake)) {
 			omci_note_fake_response(ctx, mt, class_id, entity_id,
 						OMCI_RC_NOT_SUPPORTED,
-						permissive, fake);
+						permissive, fake,
+						&rsp_faked, &rsp_orig_rc);
 			*rc_out = OMCI_RC_OK;
 		} else {
 			*rc_out = OMCI_RC_NOT_SUPPORTED;
@@ -592,6 +1070,9 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 		dev_warn(xpon->parent,
 			 "xpon%u: OMCI Reboot requested (class=%u inst=0x%04x)\n",
 			 xpon->id, class_id, entity_id);
+		do_reboot = true;
+		reboot_image = 0;
+		reboot_depth = content_len ? content[0] : 0;
 		*rc_out = OMCI_RC_OK;
 		break;
 
@@ -602,7 +1083,8 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 					    permissive, fake)) {
 			omci_note_fake_response(ctx, mt, class_id, entity_id,
 						OMCI_RC_NOT_SUPPORTED,
-						permissive, fake);
+						permissive, fake,
+						&rsp_faked, &rsp_orig_rc);
 			*rc_out = OMCI_RC_OK;
 		} else {
 			*rc_out = OMCI_RC_NOT_SUPPORTED;
@@ -612,12 +1094,13 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 
 respond:
 	if (mt != OMCI_MT_MIB_UPLOAD && mt != OMCI_MT_MIB_UPLOAD_NEXT &&
-	    mt != OMCI_MT_GET_ALL_ALARMS && *rc_out != OMCI_RC_OK) {
+	    mt != OMCI_MT_GET_ALL_ALARMS && mt != OMCI_MT_GET_ALL_ALARMS_NEXT &&
+	    *rc_out != OMCI_RC_OK) {
 		const struct omci_me_class_desc *err_desc =
 			omci_find_class_profile(ctx->profile_effective, class_id);
 
 		if (mt == OMCI_MT_CREATE || mt == OMCI_MT_SET ||
-		    mt == OMCI_MT_DELETE)
+		    mt == OMCI_MT_SET_TABLE || mt == OMCI_MT_DELETE)
 			dev_warn_ratelimited(xpon->parent,
 					     "xpon%u: OMCI error rsp: mt=%u class=%u(%s) inst=0x%04x rc=%u\n",
 					     xpon->id, mt, class_id,
@@ -638,12 +1121,13 @@ respond:
 	}
 
 	ctx->responses++;
-	ctx->last_tid = tid;
-	ctx->last_valid = true;
-	ctx->last_rsp_len = rsp_len;
-	memcpy(ctx->last_rsp, rsp, rsp_len);
-	rsp_faked = ctx->last_faked;
-	rsp_orig_rc = ctx->last_orig_rc;
+	tc->tid = tid;
+	tc->valid = true;
+	tc->extended = extended;
+	tc->rsp_len = rsp_len;
+	memcpy(tc->rsp, rsp, rsp_len);
+	tc->faked = rsp_faked;
+	tc->orig_rc = rsp_orig_rc;
 
 	mutex_unlock(&ctx->lock);
 
@@ -655,6 +1139,8 @@ respond:
 	if (send_ani_g_test_res)
 		omci_send_ani_g_test_result(ctx, tid, mt_byte, dev_id,
 					    entity_id, port_id, extended);
+	if (do_reboot)
+		xpon_report_reboot(xpon, reboot_image, reboot_depth);
 	kfree(rsp);
 	xpon_queue_event(xpon, XPON_EVENT_OMCI);
 out_free:
@@ -675,6 +1161,7 @@ int xpon_omci_init(struct xpon_device *xpon)
 	ctx->veip_slot_detected = XPON_VEIP_SLOT_AUTO;
 	mutex_init(&ctx->lock);
 	xa_init(&ctx->mib);
+	INIT_DELAYED_WORK(&ctx->pm_work, omci_pm_work_fn);
 	xpon->omci = ctx;
 
 	ret = xpon_ctrl_init(&xpon->omci_chan, xpon, "omci", true,
@@ -699,8 +1186,12 @@ void xpon_omci_cleanup(struct xpon_device *xpon)
 	if (!ctx)
 		return;
 
+	cancel_delayed_work_sync(&ctx->pm_work);
 	mutex_lock(&ctx->lock);
 	omci_mib_clear(ctx);
+	kfree(ctx->alarm_items);
+	ctx->alarm_items = NULL;
+	ctx->alarm_count = 0;
 	mutex_unlock(&ctx->lock);
 	xa_destroy(&ctx->mib);
 
@@ -720,16 +1211,21 @@ void xpon_omci_channel_changed(struct xpon_device *xpon, u16 onu_id,
 	ctx->channel_up = up;
 	ctx->onu_id = up ? onu_id : 0;
 	ctx->omcc_gem_port = up ? gem_port_id : 0;
-	ctx->last_valid = false;
-	if (!up) {
+	omci_tid_cache_invalidate(ctx);
+	if (up) {
+		schedule_delayed_work(&ctx->pm_work, 15 * 60 * HZ);
+	} else {
 		ctx->operational = false;
+		ctx->sw_dl.active = false;
 		ctx->veip_slot_detected = XPON_VEIP_SLOT_AUTO;
 		omci_mib_sync_veip_slot(ctx);
 	}
 	mutex_unlock(&ctx->lock);
 
-	if (!up)
+	if (!up) {
+		cancel_delayed_work_sync(&ctx->pm_work);
 		xpon_set_omci_operational(xpon, false);
+	}
 	xpon_queue_event(xpon, XPON_EVENT_OMCI);
 }
 

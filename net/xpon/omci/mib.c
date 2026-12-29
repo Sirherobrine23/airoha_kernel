@@ -5,12 +5,15 @@
  * into net/xpon (T-CONT, GEM, UNIs, and ANI/UNI HW offload rules).
  */
 
+#include <linux/if_ether.h>
+#include <linux/inetdevice.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/netdevice.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/time64.h>
 #include <linux/unaligned.h>
 
 #include "internal.h"
@@ -102,8 +105,14 @@ struct omci_me_obj *omci_mib_create_obj(struct xpon_omci_ctx *ctx,
 			u8 idx = desc->attrs[i].bit - 1;
 			u8 sz = desc->attrs[i].size;
 
-			if (idx >= OMCI_ME_MAX_ATTRS ||
-			    off + sz > OMCI_ME_DATA_MAX)
+			if (idx >= OMCI_ME_MAX_ATTRS)
+				continue;
+			if (desc->attrs[i].is_table) {
+				obj->table_mask |= BIT(15 - idx);
+				obj->attr_len[idx] = sz;
+				continue;
+			}
+			if (off + sz > OMCI_ME_DATA_MAX)
 				continue;
 			obj->attr_off[idx] = off;
 			obj->attr_len[idx] = sz;
@@ -151,6 +160,245 @@ int omci_mib_read_attr(struct omci_me_obj *obj, u8 attr_idx,
 	return sz;
 }
 
+static void omci_me_free_tables(struct omci_me_obj *obj)
+{
+	u8 i;
+
+	for (i = 0; i < obj->num_tables; i++)
+		kfree(obj->tables[i].rows);
+	kfree(obj->tables);
+	obj->tables = NULL;
+	obj->num_tables = 0;
+}
+
+struct omci_table_attr *omci_mib_table_find(struct omci_me_obj *obj,
+					    u8 attr_idx)
+{
+	u8 i;
+
+	for (i = 0; i < obj->num_tables; i++) {
+		if (obj->tables[i].attr_idx == attr_idx)
+			return &obj->tables[i];
+	}
+	return NULL;
+}
+
+static struct omci_table_attr *
+omci_mib_table_get_or_alloc(struct omci_me_obj *obj, u8 attr_idx, u8 row_size)
+{
+	struct omci_table_attr *tbl, *arr;
+
+	tbl = omci_mib_table_find(obj, attr_idx);
+	if (tbl)
+		return tbl;
+
+	arr = krealloc_array(obj->tables, obj->num_tables + 1, sizeof(*arr),
+			     GFP_KERNEL);
+	if (!arr)
+		return NULL;
+	obj->tables = arr;
+	tbl = &obj->tables[obj->num_tables++];
+	memset(tbl, 0, sizeof(*tbl));
+	tbl->attr_idx = attr_idx;
+	tbl->row_size = row_size;
+	return tbl;
+}
+
+static void omci_mib_table_upsert(struct omci_me_obj *obj, u8 attr_idx,
+				  u8 row_size, const u8 *row, u8 key_len,
+				  bool is_delete, bool clear_all, u16 max_rows)
+{
+	struct omci_table_attr *tbl;
+	u16 i;
+
+	if (!row_size)
+		return;
+
+	tbl = omci_mib_table_get_or_alloc(obj, attr_idx, row_size);
+	if (!tbl)
+		return;
+
+	obj->present_mask |= BIT(15 - attr_idx);
+
+	if (clear_all) {
+		tbl->count = 0;
+		return;
+	}
+
+	if (key_len && key_len <= row_size) {
+		for (i = 0; i < tbl->count; i++) {
+			u8 *cur = tbl->rows + (size_t)i * row_size;
+
+			if (!memcmp(cur, row, key_len)) {
+				if (is_delete) {
+					if (i + 1 < tbl->count)
+						memcpy(cur,
+						       tbl->rows + (size_t)(tbl->count - 1) * row_size,
+						       row_size);
+					tbl->count--;
+				} else {
+					memcpy(cur, row, row_size);
+				}
+				return;
+			}
+		}
+	}
+
+	if (is_delete || tbl->count >= max_rows)
+		return;
+
+	if (tbl->count >= tbl->cap) {
+		u16 new_cap = tbl->cap ? min_t(u16, tbl->cap * 2, max_rows) :
+					 min_t(u16, 16, max_rows);
+		u8 *new_rows = krealloc_array(tbl->rows, new_cap, row_size,
+					      GFP_KERNEL);
+
+		if (!new_rows)
+			return;
+		tbl->rows = new_rows;
+		tbl->cap = new_cap;
+	}
+
+	memcpy(tbl->rows + (size_t)tbl->count * row_size, row, row_size);
+	tbl->count++;
+}
+
+static void omci_mib_table_replace(struct omci_me_obj *obj, u8 attr_idx,
+				   u8 row_size, const u8 *rows, u16 count)
+{
+	struct omci_table_attr *tbl;
+	u8 *buf;
+
+	tbl = omci_mib_table_get_or_alloc(obj, attr_idx, row_size);
+	if (!tbl)
+		return;
+
+	obj->present_mask |= BIT(15 - attr_idx);
+	if (!count) {
+		tbl->count = 0;
+		return;
+	}
+	if (count > tbl->cap) {
+		buf = krealloc_array(tbl->rows, count, row_size, GFP_KERNEL);
+		if (!buf)
+			return;
+		tbl->rows = buf;
+		tbl->cap = count;
+	}
+	memcpy(tbl->rows, rows, (size_t)count * row_size);
+	tbl->count = count;
+}
+
+static void omci_mib_store_table_row(struct xpon_omci_ctx *ctx,
+				     struct omci_me_obj *obj, u8 attr_idx,
+				     u8 row_size, const u8 *row)
+{
+	if (obj->class_id == OMCI_ME_EXT_VLAN_TAG_OP && attr_idx == 5 &&
+	    row_size == 16) {
+		bool is_del = !memchr_inv(row + 8, 0xff, 8);
+
+		if (!memchr_inv(row, 0, 16))
+			return;
+		omci_mib_table_upsert(obj, attr_idx, 16, row, 8, is_del,
+				      false, OMCI_EXT_VLAN_MAX_RULES);
+		return;
+	}
+
+	if (obj->class_id == OMCI_ME_ENH_SECURITY_CTRL && attr_idx == 10 &&
+	    row_size == 18) {
+		u8 opr = row[0] & 0x03;
+		u8 key_idx = (row[1] >> 6) & 0x03;
+		u8 key_row[18];
+
+		if (opr == 3) /* G.988 §9.13.11: reserved */
+			return;
+
+		memcpy(key_row, row, 18);
+		key_row[0] = 0; /* match on key_index (byte 1) */
+		key_row[1] = key_idx << 6;
+		if (opr == 2) {
+			u8 k;
+
+			omci_mib_table_upsert(obj, attr_idx, 18, key_row, 2,
+					      false, true, 8);
+			for (k = 1; k <= 2; k++)
+				xpon_set_broadcast_key(ctx->xpon, k, NULL, 0,
+						       false);
+		} else {
+			if (key_idx < 1 || key_idx > 2)
+				return;
+			omci_mib_table_upsert(obj, attr_idx, 18, key_row, 2,
+					      opr == 1, false, 8);
+			xpon_set_broadcast_key(ctx->xpon, key_idx,
+					       opr == 0 ? row + 2 : NULL,
+					       opr == 0 ? 16 : 0, opr == 0);
+		}
+		return;
+	}
+
+	if ((((obj->class_id == OMCI_ME_MCAST_OPS_PROFILE ||
+	       obj->class_id == OMCI_ME_CTC_EXT_MCAST_PROFILE) &&
+	      (attr_idx == 6 || attr_idx == 7)) ||
+	     (obj->class_id == OMCI_ME_MCAST_SUB_CFG_INFO &&
+	      (attr_idx == 5 || attr_idx == 6))) &&
+	    row_size >= 2 && row_size <= 64) {
+		u16 ctrl = get_unaligned_be16(row);
+		u8 op = (ctrl >> 14) & 0x3;
+		u8 masked[64];
+
+		/* G.988 §9.3.27/28: 1=WRITE, 2=DELETE, 3=CLEAR, 0=reserved */
+		if (op == 0)
+			return;
+		memcpy(masked, row, row_size);
+		masked[0] &= 0x3f; /* mask out 2-bit set_ctrl in key */
+		omci_mib_table_upsert(obj, attr_idx, row_size, masked, 2,
+				      op == 2, op == 3,
+				      OMCI_TABLE_MAX_ROWS);
+		return;
+	}
+
+	if (obj->class_id == OMCI_ME_MCAST_GEM_IWTP &&
+	    (attr_idx == 8 || attr_idx == 9) && row_size >= 12) {
+		bool clear_all = !memchr_inv(row, 0, row_size);
+		bool is_del = !clear_all && !memchr_inv(row + 4, 0, row_size - 4);
+
+		omci_mib_table_upsert(obj, attr_idx, row_size, row,
+				      is_del ? 4 : row_size,
+				      is_del, clear_all,
+				      OMCI_TABLE_MAX_ROWS);
+		return;
+	}
+
+	omci_mib_table_upsert(obj, attr_idx, row_size, row,
+			      min_t(u8, row_size, 2), false, false,
+			      OMCI_TABLE_MAX_ROWS);
+}
+
+static bool omci_resolve_gem_from_pm(struct xpon_omci_ctx *ctx, u16 entity_id,
+				     u16 *gem_port_id)
+{
+	struct omci_me_obj *obj;
+
+	obj = omci_mib_find(ctx, OMCI_ME_GEM_PORT_CTP, entity_id);
+	if (obj) {
+		__be16 raw = 0;
+
+		if (omci_mib_read_attr(obj, 0, &raw, 2) == 2) {
+			*gem_port_id = be16_to_cpu(raw);
+			return true;
+		}
+	}
+	obj = omci_mib_find(ctx, OMCI_ME_GEM_IWTP, entity_id);
+	if (obj) {
+		__be16 ctp_id = 0;
+
+		if (omci_mib_read_attr(obj, 0, &ctp_id, 2) == 2)
+			return omci_resolve_gem_from_pm(ctx, be16_to_cpu(ctp_id),
+							gem_port_id);
+	}
+	return false;
+}
+
 static void omci_mib_refresh_dynamic(struct xpon_omci_ctx *ctx,
 				     struct omci_me_obj *obj)
 {
@@ -170,7 +418,46 @@ static void omci_mib_refresh_dynamic(struct xpon_omci_ctx *ctx,
 		u8 sync = ctx->mib_sync & 0xff;
 
 		omci_mib_write_attr(obj, 0, &sync, 1);
+	} else if (obj->class_id == OMCI_ME_PPTP_ETH_UNI) {
+		struct net_device *uni_dev = xpon_uni_get_netdev(xpon, obj->entity_id & 0xff);
+		u8 oper = 1, cfg_ind = 0x03;
+
+		if (uni_dev) {
+			oper = netif_carrier_ok(uni_dev) ? 0 : 1;
+			dev_put(uni_dev);
+			omci_mib_write_attr(obj, 5, &oper, 1);
+			omci_mib_write_attr(obj, 6, &cfg_ind, 1);
+		}
+	} else if (obj->class_id == OMCI_ME_VEIP) {
+		u8 oper;
+
+		spin_lock(&xpon->state_lock);
+		oper = xpon->state.carrier ? 0 : 1;
+		spin_unlock(&xpon->state_lock);
+		omci_mib_write_attr(obj, 1, &oper, 1);
 	} else if (obj->class_id == OMCI_ME_IP_HOST_CFG) {
+		struct net_device *ndev = xpon_device_netdev(xpon);
+
+		if (ndev) {
+			omci_mib_write_attr(obj, 1, ndev->dev_addr, ETH_ALEN);
+#ifdef CONFIG_INET
+			rcu_read_lock();
+			{
+				struct in_device *in_dev = __in_dev_get_rcu(ndev);
+				const struct in_ifaddr *ifa;
+
+				if (in_dev) {
+					ifa = rcu_dereference(in_dev->ifa_list);
+					if (ifa) {
+						omci_mib_write_attr(obj, 8, &ifa->ifa_local, 4);
+						omci_mib_write_attr(obj, 9, &ifa->ifa_mask, 4);
+					}
+				}
+			}
+			rcu_read_unlock();
+#endif
+		}
+	} else if (obj->class_id == OMCI_ME_IPV6_HOST_CFG) {
 		struct net_device *ndev = xpon_device_netdev(xpon);
 
 		if (ndev)
@@ -185,6 +472,176 @@ static void omci_mib_refresh_dynamic(struct xpon_omci_ctx *ctx,
 			(u32)div_u64(ktime_to_ms(ktime_get_boottime()), 10));
 
 		omci_mib_write_attr(obj, 9, &uptime, 4);
+	} else if (obj->class_id == OMCI_ME_OMCI) {
+		static const u8 mts[] = {
+			OMCI_MT_CREATE, OMCI_MT_DELETE, OMCI_MT_SET,
+			OMCI_MT_GET, OMCI_MT_GET_ALL_ALARMS,
+			OMCI_MT_GET_ALL_ALARMS_NEXT, OMCI_MT_MIB_UPLOAD,
+			OMCI_MT_MIB_UPLOAD_NEXT, OMCI_MT_MIB_RESET,
+			OMCI_MT_ALARM, OMCI_MT_AVC, OMCI_MT_TEST,
+			OMCI_MT_START_SW_DOWNLOAD, OMCI_MT_DOWNLOAD_SECTION,
+			OMCI_MT_END_SW_DOWNLOAD, OMCI_MT_ACTIVATE_IMAGE,
+			OMCI_MT_COMMIT_IMAGE, OMCI_MT_SYNC_TIME,
+			OMCI_MT_REBOOT, OMCI_MT_GET_NEXT, OMCI_MT_TEST_RESULT,
+			OMCI_MT_GET_CURRENT_DATA, OMCI_MT_SET_TABLE,
+		};
+		u16 cls[128];
+		__be16 cls_be[128];
+		size_t n, i;
+
+		n = omci_classes_list(ctx->profile_effective, cls,
+				      ARRAY_SIZE(cls));
+		for (i = 0; i < n; i++)
+			cls_be[i] = cpu_to_be16(cls[i]);
+		omci_mib_table_replace(obj, 0, 2, (const u8 *)cls_be, n);
+		omci_mib_table_replace(obj, 1, 1, mts, ARRAY_SIZE(mts));
+	} else if (obj->class_id == OMCI_ME_GEM_PORT_PMHD ||
+		   obj->class_id == OMCI_ME_GEM_PORT_CTP_PMHD) {
+		struct xpon_port_stats st = {};
+		u16 gem_id = 0;
+
+		if (omci_resolve_gem_from_pm(ctx, obj->entity_id, &gem_id) &&
+		    xpon->ops && xpon->ops->get_gem_stats &&
+		    !xpon->ops->get_gem_stats(xpon, gem_id, &st) && st.valid) {
+			u64 rx_p = st.rx_packets >= obj->pm_base[0] ?
+				   st.rx_packets - obj->pm_base[0] : st.rx_packets;
+			u64 tx_p = st.tx_packets >= obj->pm_base[1] ?
+				   st.tx_packets - obj->pm_base[1] : st.tx_packets;
+			u64 rx_b = st.rx_bytes >= obj->pm_base[2] ?
+				   st.rx_bytes - obj->pm_base[2] : st.rx_bytes;
+			u64 tx_b = st.tx_bytes >= obj->pm_base[3] ?
+				   st.tx_bytes - obj->pm_base[3] : st.tx_bytes;
+
+			omci_mib_write_attr(obj, 0, &ctx->pm_interval, 1);
+			if (obj->class_id == OMCI_ME_GEM_PORT_PMHD) {
+				u8 rxp5[5] = {}, rxb5[5] = {}, txb5[5] = {};
+				__be64 b;
+
+				b = cpu_to_be64(rx_p);
+				memcpy(rxp5, ((u8 *)&b) + 3, 5);
+				b = cpu_to_be64(div_u64(rx_b, 48));
+				memcpy(rxb5, ((u8 *)&b) + 3, 5);
+				b = cpu_to_be64(div_u64(tx_b, 48));
+				memcpy(txb5, ((u8 *)&b) + 3, 5);
+				omci_mib_write_attr(obj, 4, rxp5, 5);
+				omci_mib_write_attr(obj, 5, rxb5, 5);
+				omci_mib_write_attr(obj, 6, txb5, 5);
+			} else {
+				__be32 p32;
+				__be64 b64;
+
+				p32 = cpu_to_be32((u32)tx_p);
+				omci_mib_write_attr(obj, 2, &p32, 4);
+				p32 = cpu_to_be32((u32)rx_p);
+				omci_mib_write_attr(obj, 3, &p32, 4);
+				b64 = cpu_to_be64(rx_b);
+				omci_mib_write_attr(obj, 4, &b64, 8);
+				b64 = cpu_to_be64(tx_b);
+				omci_mib_write_attr(obj, 5, &b64, 8);
+			}
+		}
+	} else if (obj->class_id == OMCI_ME_XGPON_TC_PMHD ||
+		   obj->class_id == OMCI_ME_ENH_TC_PMHD ||
+		   obj->class_id == OMCI_ME_XGPON_DS_PMHD ||
+		   obj->class_id == OMCI_ME_XGPON_US_PMHD) {
+		struct xpon_hw_status hw = {};
+
+		omci_mib_write_attr(obj, 0, &ctx->pm_interval, 1);
+		if (xpon->ops && xpon->ops->get_hw_status &&
+		    !xpon->ops->get_hw_status(xpon, &hw)) {
+			if (obj->class_id == OMCI_ME_XGPON_TC_PMHD) {
+				__be32 hec = cpu_to_be32((u32)hw.rx_hec_errors);
+				__be32 txf = cpu_to_be32((u32)hw.tx_frames);
+
+				omci_mib_write_attr(obj, 3, &hec, 4);
+				omci_mib_write_attr(obj, 5, &txf, 4);
+			} else if (obj->class_id == OMCI_ME_ENH_TC_PMHD) {
+				__be32 hec = cpu_to_be32((u32)hw.rx_hec_errors);
+				__be64 txf = cpu_to_be64(hw.tx_frames);
+
+				omci_mib_write_attr(obj, 3, &hec, 4);
+				omci_mib_write_attr(obj, 5, &txf, 8);
+			} else if (obj->class_id == OMCI_ME_XGPON_DS_PMHD) {
+				struct xpon_ploam_status pst = {};
+				__be32 rxm;
+
+				xpon_ploam_get_status(xpon, &pst);
+				rxm = cpu_to_be32(pst.rx_messages);
+				omci_mib_write_attr(obj, 3, &rxm, 4);
+			} else {
+				struct xpon_ploam_status pst = {};
+				__be32 txm;
+
+				xpon_ploam_get_status(xpon, &pst);
+				txm = cpu_to_be32(pst.tx_messages);
+				omci_mib_write_attr(obj, 2, &txm, 4);
+			}
+		}
+	} else if (obj->class_id == OMCI_ME_ETH_PMHD ||
+		   obj->class_id == OMCI_ME_ETH_PMHD_3 ||
+		   obj->class_id == OMCI_ME_ETH_FRAME_DS_PMHD ||
+		   obj->class_id == OMCI_ME_ETH_FRAME_US_PMHD ||
+		   obj->class_id == OMCI_ME_ETH_FRAME_EXT_PM ||
+		   obj->class_id == OMCI_ME_ETH_FRAME_EXT_PM_64) {
+		struct net_device *uni_dev = xpon_uni_get_netdev(xpon, obj->entity_id & 0xff);
+		struct net_device *ndev = uni_dev ? uni_dev : xpon_device_netdev(xpon);
+		struct rtnl_link_stats64 kst;
+
+		omci_mib_write_attr(obj, 0, &ctx->pm_interval, 1);
+		if (ndev) {
+			bool use_tx = (obj->class_id == OMCI_ME_ETH_FRAME_US_PMHD);
+			u64 bytes, pkts, drops, mcast;
+
+			if (obj->class_id == OMCI_ME_ETH_FRAME_EXT_PM ||
+			    obj->class_id == OMCI_ME_ETH_FRAME_EXT_PM_64) {
+				u8 cb[16] = {};
+
+				/*
+				 * G.988 §9.3.32/§9.3.34 control block bytes 10..11:
+				 * bit 1 = direction (0=upstream, 1=downstream).
+				 */
+				if (omci_mib_read_attr(obj, 1, cb, sizeof(cb)) == sizeof(cb))
+					use_tx = !(get_unaligned_be16(&cb[10]) & BIT(1));
+			}
+
+			dev_get_stats(ndev, &kst);
+			bytes = use_tx ? kst.tx_bytes : kst.rx_bytes;
+			pkts = use_tx ? kst.tx_packets : kst.rx_packets;
+			drops = use_tx ? kst.tx_dropped : kst.rx_dropped;
+			mcast = use_tx ? 0 : kst.multicast;
+
+			if (obj->class_id == OMCI_ME_ETH_PMHD) {
+				__be32 crc = cpu_to_be32((u32)kst.rx_crc_errors);
+				__be32 rxd = cpu_to_be32((u32)kst.rx_dropped);
+				__be32 txd = cpu_to_be32((u32)kst.tx_dropped);
+
+				omci_mib_write_attr(obj, 2, &crc, 4);
+				omci_mib_write_attr(obj, 6, &rxd, 4);
+				omci_mib_write_attr(obj, 7, &txd, 4);
+			} else if (obj->class_id == OMCI_ME_ETH_FRAME_EXT_PM_64) {
+				__be64 oct = cpu_to_be64(bytes);
+				__be64 pkt = cpu_to_be64(pkts);
+				__be64 drp = cpu_to_be64(drops);
+				__be64 mc = cpu_to_be64(mcast);
+
+				omci_mib_write_attr(obj, 2, &drp, 8);
+				omci_mib_write_attr(obj, 3, &oct, 8);
+				omci_mib_write_attr(obj, 4, &pkt, 8);
+				omci_mib_write_attr(obj, 6, &mc, 8);
+			} else {
+				__be32 oct = cpu_to_be32((u32)bytes);
+				__be32 pkt = cpu_to_be32((u32)pkts);
+				__be32 drp = cpu_to_be32((u32)drops);
+				__be32 mc = cpu_to_be32((u32)mcast);
+
+				omci_mib_write_attr(obj, 2, &drp, 4);
+				omci_mib_write_attr(obj, 3, &oct, 4);
+				omci_mib_write_attr(obj, 4, &pkt, 4);
+				omci_mib_write_attr(obj, 6, &mc, 4);
+			}
+		}
+		if (uni_dev)
+			dev_put(uni_dev);
 	} else if (obj->class_id == OMCI_ME_CTC_LOID_AUTH) {
 		struct xpon_identity id;
 
@@ -213,6 +670,17 @@ int omci_mib_pack_attrs(struct xpon_omci_ctx *ctx, struct omci_me_obj *obj,
 			continue;
 		if (!sz)
 			continue;
+		if (obj->table_mask & bit) {
+			struct omci_table_attr *tbl = omci_mib_table_find(obj, i);
+			__be32 tlen = cpu_to_be32(tbl ? (u32)tbl->count * tbl->row_size : 0);
+
+			if (pos + 4 > max_len)
+				break;
+			memcpy(out + pos, &tlen, 4);
+			pos += 4;
+			packed |= bit;
+			continue;
+		}
 		if (pos + sz > max_len)
 			break;
 		memcpy(out + pos, &obj->data[obj->attr_off[i]], sz);
@@ -225,32 +693,65 @@ int omci_mib_pack_attrs(struct xpon_omci_ctx *ctx, struct omci_me_obj *obj,
 	return 0;
 }
 
-static void omci_ext_vlan_store_row(struct omci_me_obj *obj, const u8 row[16])
+int omci_mib_table_pack(struct xpon_omci_ctx *ctx, struct omci_me_obj *obj,
+			u16 req_mask, u16 seq, u8 *out, size_t max_len,
+			size_t *out_len)
 {
-	bool is_delete = !memchr_inv(row + 8, 0xff, 8);
-	u8 i;
+	struct omci_table_attr *tbl;
+	u8 attr_idx;
+	size_t total, chunk, offset, avail;
 
-	/* Ignore all-zero no-op rows */
-	if (!memchr_inv(row, 0, 16))
-		return;
+	*out_len = 0;
+	if (!req_mask || (req_mask & (req_mask - 1)))
+		return -EINVAL;
 
-	for (i = 0; i < obj->ext_vlan_count; i++) {
-		if (!memcmp(obj->ext_vlan_rules[i], row, 8)) {
-			if (is_delete) {
-				if (i + 1 < obj->ext_vlan_count)
-					memcpy(obj->ext_vlan_rules[i],
-					       obj->ext_vlan_rules[obj->ext_vlan_count - 1],
-					       16);
-				obj->ext_vlan_count--;
-			} else {
-				memcpy(obj->ext_vlan_rules[i], row, 16);
-			}
-			return;
-		}
-	}
+	attr_idx = 15 - __ffs(req_mask);
+	if (!(obj->table_mask & req_mask))
+		return -ENOENT;
 
-	if (!is_delete && obj->ext_vlan_count < OMCI_EXT_VLAN_MAX_RULES)
-		memcpy(obj->ext_vlan_rules[obj->ext_vlan_count++], row, 16);
+	omci_mib_refresh_dynamic(ctx, obj);
+	tbl = omci_mib_table_find(obj, attr_idx);
+	if (!tbl || !tbl->count || !tbl->row_size)
+		return seq == 0 ? 0 : -ERANGE;
+
+	total = (size_t)tbl->count * tbl->row_size;
+	if (tbl->row_size <= max_len)
+		chunk = (max_len / tbl->row_size) * tbl->row_size;
+	else
+		chunk = max_len;
+
+	offset = (size_t)seq * chunk;
+	if (offset >= total)
+		return -ERANGE;
+
+	avail = min(chunk, total - offset);
+	memcpy(out, tbl->rows + offset, avail);
+	*out_len = avail;
+	return 0;
+}
+
+int omci_mib_apply_table(struct xpon_omci_ctx *ctx, struct omci_me_obj *obj,
+			 u16 mask, const u8 *in, size_t in_len)
+{
+	u8 attr_idx, row_sz;
+	size_t pos;
+
+	if (!mask || (mask & (mask - 1)))
+		return -EINVAL;
+
+	attr_idx = 15 - __ffs(mask);
+	if (!(obj->table_mask & mask))
+		return -ENOENT;
+
+	row_sz = obj->attr_len[attr_idx];
+	if (!row_sz || in_len < row_sz)
+		return -EINVAL;
+
+	for (pos = 0; pos + row_sz <= in_len; pos += row_sz)
+		omci_mib_store_table_row(ctx, obj, attr_idx, row_sz, in + pos);
+
+	omci_mib_apply_provisioning(ctx, obj, false, mask);
+	return 0;
 }
 
 int omci_mib_apply_attrs(struct xpon_omci_ctx *ctx, struct omci_me_obj *obj,
@@ -281,10 +782,10 @@ int omci_mib_apply_attrs(struct xpon_omci_ctx *ctx, struct omci_me_obj *obj,
 
 		if (pos + sz > in_len)
 			break;
-		omci_mib_write_attr(obj, idx, in + pos, sz);
-		if (obj->class_id == OMCI_ME_EXT_VLAN_TAG_OP && idx == 5 &&
-		    sz == 16)
-			omci_ext_vlan_store_row(obj, in + pos);
+		if (desc->attrs[i].is_table)
+			omci_mib_store_table_row(ctx, obj, idx, sz, in + pos);
+		else
+			omci_mib_write_attr(obj, idx, in + pos, sz);
 		pos += sz;
 	}
 
@@ -308,7 +809,7 @@ int omci_mib_apply_attrs(struct xpon_omci_ctx *ctx, struct omci_me_obj *obj,
 		xpon_omci_profile_refresh(ctx);
 	}
 
-	omci_mib_apply_provisioning(ctx, obj, false);
+	omci_mib_apply_provisioning(ctx, obj, false, is_create ? 0xffff : mask);
 	return 0;
 }
 
@@ -352,6 +853,50 @@ static bool omci_resolve_iwtp(struct xpon_omci_ctx *ctx, u16 iwtp_id,
 	return true;
 }
 
+static u8 omci_resolve_gem_queue(struct xpon_omci_ctx *ctx, u16 gem_port_id)
+{
+	struct omci_me_obj *ctp, *pq;
+	unsigned long idx;
+
+	xa_for_each(&ctx->mib, idx, ctp) {
+		u16 port = 0, tm_ptr = 0;
+		__be32 rel = 0;
+
+		if (ctp->class_id != OMCI_ME_GEM_PORT_CTP)
+			continue;
+		if (!omci_read_be16(ctp, 0, &port) || port != gem_port_id)
+			continue;
+		if (!omci_read_be16(ctp, 3, &tm_ptr) || !tm_ptr ||
+		    tm_ptr == 0xffff)
+			return 0;
+		pq = omci_mib_find(ctx, OMCI_ME_PRIORITY_QUEUE, tm_ptr);
+		if (pq && omci_mib_read_attr(pq, 5, &rel, 4) == 4)
+			return (u8)min_t(u32, be32_to_cpu(rel) & 0xffff, 7);
+		return 0;
+	}
+	return 0;
+}
+
+static bool omci_apply_rule_raw(struct xpon_omci_ctx *ctx, u32 *rule_seq,
+				struct xpon_rule *rule)
+{
+	if (xpon_rule_has_duplicate(ctx->xpon, rule))
+		return true;
+
+	rule->id = 0x10000000U | (++(*rule_seq) & 0x0fffffffU);
+	if (!xpon_rule_apply(ctx->xpon, rule)) {
+		dev_dbg(ctx->xpon->parent,
+			"xpon%u: OMCI rule GEM=%u alloc=%u q=%u dir=%u tags=%u vid=%u pcp=%u%s%s\n",
+			ctx->xpon->id, rule->wire_id, rule->tcont_alloc_id,
+			rule->queue, rule->dir, rule->match.tag_count,
+			rule->match.outer_vid, rule->match.outer_pcp,
+			rule->action.drop ? " (drop)" : "",
+			rule->action.push_outer ? " (rewrite)" : "");
+		return true;
+	}
+	return false;
+}
+
 static bool omci_install_rule(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 			      u16 uni_id, u16 gem_port_id, u16 alloc_id,
 			      u16 match_vid, u8 match_pcp, bool has_rewrite,
@@ -365,7 +910,7 @@ static bool omci_install_rule(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 	rule.uni_id = uni_id;
 	rule.wire_id = gem_port_id;
 	rule.tcont_alloc_id = alloc_id;
-	rule.queue = (match_pcp < 8) ? match_pcp : 0;
+	rule.queue = omci_resolve_gem_queue(ctx, gem_port_id);
 
 	rule.match.tag_count = (match_vid < 4096) ? 1 : 0;
 	rule.match.outer_vid = (match_vid < 4096) ? match_vid : 0xffff;
@@ -383,23 +928,12 @@ static bool omci_install_rule(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 		rule.action.new_outer_pcp = (treat_pcp < 8) ? treat_pcp : 0xff;
 	}
 
-	if (xpon_rule_has_duplicate(ctx->xpon, &rule))
-		return true;
-
-	rule.id = 0x10000000U | (++(*rule_seq) & 0x0fffffffU);
-	if (!xpon_rule_apply(ctx->xpon, &rule)) {
-		dev_dbg(ctx->xpon->parent,
-			"xpon%u: OMCI rule GEM=%u alloc=%u vid=%u pcp=%u%s\n",
-			ctx->xpon->id, gem_port_id, alloc_id,
-			rule.match.outer_vid, rule.match.outer_pcp,
-			rule.action.push_outer ? " (rewrite)" : "");
-		return true;
-	}
-	return false;
+	return omci_apply_rule_raw(ctx, rule_seq, &rule);
 }
 
-static void omci_install_mcast_rule(struct xpon_omci_ctx *ctx, u32 *rule_seq,
-				    u16 gem_port_id, u16 mc_vid)
+static void omci_install_mcast_rule_ex(struct xpon_omci_ctx *ctx, u32 *rule_seq,
+				       u16 gem_port_id, u16 mc_vid,
+				       u8 ds_tag_ctrl, u16 ds_tci)
 {
 	struct xpon_rule rule = {};
 
@@ -413,11 +947,37 @@ static void omci_install_mcast_rule(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 	rule.match.inner_vid = 0xffff;
 	rule.match.inner_pcp = 0xff;
 
-	if (xpon_rule_has_duplicate(ctx->xpon, &rule))
-		return;
+	switch (ds_tag_ctrl) {
+	case 1: /* G.988 §9.3.27: Strip outer VLAN tag */
+		if (mc_vid < 4096)
+			rule.action.pop_tags = 1;
+		break;
+	case 2: /* Add outer VLAN tag (VID + PCP) without popping */
+		rule.action.pop_tags = 0;
+		rule.action.push_outer = true;
+		rule.action.new_outer_tpid = cpu_to_be16(0x8100);
+		rule.action.new_outer_vid = ds_tci & 0x0fff;
+		rule.action.new_outer_pcp = (ds_tci >> 13) & 0x7;
+		break;
+	case 3: /* Replace outer TCI (VID + PCP) */
+		rule.action.pop_tags = (mc_vid < 4096) ? 1 : 0;
+		rule.action.push_outer = true;
+		rule.action.new_outer_tpid = cpu_to_be16(0x8100);
+		rule.action.new_outer_vid = ds_tci & 0x0fff;
+		rule.action.new_outer_pcp = (ds_tci >> 13) & 0x7;
+		break;
+	case 4: /* Replace outer VID only (preserve PCP) */
+		rule.action.pop_tags = (mc_vid < 4096) ? 1 : 0;
+		rule.action.push_outer = true;
+		rule.action.new_outer_tpid = cpu_to_be16(0x8100);
+		rule.action.new_outer_vid = ds_tci & 0x0fff;
+		rule.action.new_outer_pcp = 0xff;
+		break;
+	default:
+		break;
+	}
 
-	rule.id = 0x10000000U | (++(*rule_seq) & 0x0fffffffU);
-	xpon_rule_apply(ctx->xpon, &rule);
+	omci_apply_rule_raw(ctx, rule_seq, &rule);
 }
 
 /* ITU-T G.988 Table 9.3.11-1: ME 84 (VLAN Tagging Filter Data) */
@@ -750,6 +1310,93 @@ static bool omci_vlan_tag_op_matches_path(struct omci_me_obj *vop,
 	}
 }
 
+static __be16 omci_ext_vlan_ethertype(u8 code)
+{
+	/* G.988 §9.3.13 Filter Ethertype */
+	switch (code) {
+	case 1:
+		return cpu_to_be16(ETH_P_IP);
+	case 2:
+		return cpu_to_be16(ETH_P_PPP_DISC);
+	case 3:
+		return cpu_to_be16(ETH_P_ARP);
+	case 4:
+		return cpu_to_be16(ETH_P_IPV6);
+	case 5:
+		return cpu_to_be16(ETH_P_PAE);
+	default:
+		return 0;
+	}
+}
+
+static __be16 omci_ext_vlan_match_tpid(u8 code, u16 input_tpid)
+{
+	switch (code) {
+	case 4:
+		return cpu_to_be16(ETH_P_8021Q);
+	case 5:
+	case 6:
+	case 7:
+		return cpu_to_be16(input_tpid);
+	default:
+		return 0;
+	}
+}
+
+static __be16 omci_ext_vlan_treat_tpid(u8 code, u16 output_tpid,
+				       __be16 inner_tpid, __be16 outer_tpid)
+{
+	/* G.988 §9.3.13 Treatment TPID/DEI */
+	switch (code) {
+	case 0: /* Copy TPID (and DEI) from inner tag */
+		return inner_tpid ? inner_tpid : cpu_to_be16(ETH_P_8021Q);
+	case 1: /* Copy TPID (and DEI) from outer tag */
+		return outer_tpid ? outer_tpid : cpu_to_be16(ETH_P_8021Q);
+	case 2: /* Set TPID = output TPID, copy DEI from inner tag */
+	case 3: /* Set TPID = output TPID, copy DEI from outer tag */
+	case 6: /* Set TPID = output TPID, DEI = 0 */
+	case 7: /* Set TPID = output TPID, DEI = 1 */
+		return cpu_to_be16(output_tpid);
+	case 4: /* Set TPID = 0x8100, DEI = 0 */
+		return cpu_to_be16(ETH_P_8021Q);
+	case 5: /* Reserved */
+	default:
+		return 0;
+	}
+}
+
+static u16 omci_ext_vlan_resolve_vid(u16 treat_vid, u16 f_in_vid, u16 f_out_vid)
+{
+	if (treat_vid < 4095)
+		return treat_vid;
+	if (treat_vid == 4096) /* G.988 §9.3.13: copy VID from inner tag */
+		return (f_in_vid < 4095) ? f_in_vid : 0xffff;
+	if (treat_vid == 4097) /* G.988 §9.3.13: copy VID from outer tag */
+		return (f_out_vid < 4095) ? f_out_vid : 0xffff;
+	return 0xffff;
+}
+
+static u8 omci_ext_vlan_resolve_pbit(u8 treat_p, u8 f_in_p, u8 f_out_p,
+				     u8 dscp0_pbit)
+{
+	if (treat_p < 8)
+		return treat_p;
+	if (treat_p == 8) /* G.988 §9.3.13: copy P-bit from inner tag */
+		return (f_in_p < 8) ? f_in_p : 0xff;
+	if (treat_p == 9) /* G.988 §9.3.13: copy P-bit from outer tag */
+		return (f_out_p < 8) ? f_out_p : 0xff;
+	if (treat_p == 10)
+		return dscp0_pbit;
+	return 0xff;
+}
+
+static u8 omci_ext_vlan_dscp0_pbit(const u8 dscp_map[24], bool have_dscp)
+{
+	if (!have_dscp)
+		return 0xff;
+	return (dscp_map[0] >> 5) & 0x7;
+}
+
 static bool omci_stage_path_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 				  u16 bridge_id, u16 lan_port_id,
 				  u16 wan_port_id, u16 uni_id, u8 uni_tp_type,
@@ -759,11 +1406,12 @@ static bool omci_stage_path_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 	struct omci_vlan_filter wan_flt, lan_flt;
 	struct omci_me_obj *obj;
 	unsigned long idx;
-	u16 covered_vids[32];
-	u16 discarded_vids[32];
+	u16 covered_vids[64];
+	u16 discarded_vids[64];
 	u8 n_covered = 0, n_discarded = 0;
 	bool saw_evtocd_specific = false;
 	bool installed = false;
+	u8 gem_queue = omci_resolve_gem_queue(ctx, gem_port_id);
 
 	omci_vlan_filter_read(ctx, wan_port_id, &wan_flt);
 	omci_vlan_filter_read(ctx, lan_port_id, &lan_flt);
@@ -775,44 +1423,259 @@ static bool omci_stage_path_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 	 * their bridge-side VID.
 	 */
 	xa_for_each(&ctx->mib, idx, obj) {
-		bool is_wan_ev = false;
-		u8 i;
+		struct omci_table_attr *tbl;
+		bool is_wan_ev = false, have_dscp;
+		u16 input_tpid = ETH_P_8021Q, output_tpid = ETH_P_8021Q;
+		u8 ds_mode = 0, dscp_map[24] = {};
+		u8 dscp0_pbit, rule_dir;
+		u16 i;
 
-		if (obj->class_id != OMCI_ME_EXT_VLAN_TAG_OP ||
-		    !obj->ext_vlan_count)
+		if (obj->class_id != OMCI_ME_EXT_VLAN_TAG_OP)
+			continue;
+		tbl = omci_mib_table_find(obj, 5);
+		if (!tbl || !tbl->count || tbl->row_size != 16)
 			continue;
 		if (!omci_ext_vlan_matches_path(obj, lan_port_id, wan_port_id,
 						uni_id, uni_tp_type, mapper_id,
 						iwtp_id, &is_wan_ev))
 			continue;
 
-		for (i = 0; i < obj->ext_vlan_count; i++) {
-			const u8 *e = obj->ext_vlan_rules[i];
+		omci_read_be16(obj, 2, &input_tpid);
+		if (!input_tpid)
+			input_tpid = ETH_P_8021Q;
+		omci_read_be16(obj, 3, &output_tpid);
+		if (!output_tpid)
+			output_tpid = ETH_P_8021Q;
+		omci_mib_read_attr(obj, 4, &ds_mode, 1);
+		have_dscp = (omci_mib_read_attr(obj, 7, dscp_map, 24) == 24);
+		dscp0_pbit = omci_ext_vlan_dscp0_pbit(dscp_map, have_dscp);
+		if (ds_mode == 1 || ds_mode == 8)
+			rule_dir = XPON_UAPI_RULE_UPSTREAM;
+		else
+			rule_dir = XPON_UAPI_RULE_BIDIR;
+
+		if (ds_mode == 8) {
+			u8 tc;
+
+			/* G.988 §9.3.13 ds_mode=8: discard all DS frames */
+			for (tc = 0; tc <= 2; tc++) {
+				struct xpon_rule ds_drop = {};
+
+				ds_drop.origin = XPON_UAPI_RULE_OMCI;
+				ds_drop.dir = XPON_UAPI_RULE_DOWNSTREAM;
+				ds_drop.priority = 250;
+				ds_drop.uni_id = uni_id & 0xff;
+				ds_drop.wire_id = gem_port_id;
+				ds_drop.tcont_alloc_id = alloc_id;
+				ds_drop.queue = gem_queue;
+				ds_drop.match.tag_count = tc;
+				ds_drop.match.outer_vid = 0xffff;
+				ds_drop.match.outer_pcp = 0xff;
+				ds_drop.match.inner_vid = 0xffff;
+				ds_drop.match.inner_pcp = 0xff;
+				ds_drop.action.drop = true;
+				omci_apply_rule_raw(ctx, rule_seq, &ds_drop);
+			}
+		}
+
+		for (i = 0; i < tbl->count; i++) {
+			const u8 *e = tbl->rows + (size_t)i * 16;
 			u32 w0 = get_unaligned_be32(&e[0]);
 			u32 w1 = get_unaligned_be32(&e[4]);
 			u32 w2 = get_unaligned_be32(&e[8]);
 			u32 w3 = get_unaligned_be32(&e[12]);
 			u8 f_out_p = (w0 >> 28) & 0xf;
+			u16 f_out_vid = (w0 >> 15) & 0x1fff;
+			u8 f_out_tpid = (w0 >> 12) & 0x7;
 			u8 f_in_p = (w1 >> 28) & 0xf;
 			u16 f_in_vid = (w1 >> 15) & 0x1fff;
+			u8 f_in_tpid = (w1 >> 12) & 0x7;
+			u8 f_eth = w1 & 0xf;
 			u8 rm = (w2 >> 30) & 0x3;
+			u8 t_out_p = (w2 >> 16) & 0xf;
+			u16 t_out_vid = (w2 >> 3) & 0x1fff;
+			u8 t_out_tpid = w2 & 0x7;
 			u8 t_in_p = (w3 >> 16) & 0xf;
 			u16 t_in_vid = (w3 >> 3) & 0x1fff;
+			u8 t_in_tpid = w3 & 0x7;
+			__be16 ethertype = omci_ext_vlan_ethertype(f_eth);
+			__be16 m_out_tpid = omci_ext_vlan_match_tpid(f_out_tpid, input_tpid);
+			__be16 m_in_tpid = omci_ext_vlan_match_tpid(f_in_tpid, input_tpid);
 
 			if (rm == 3) {
+				struct xpon_rule drop_rule = {};
+
 				if (f_in_vid < 4095 &&
 				    (f_in_p == 8 || f_in_p == 14))
 					omci_vid_list_add(discarded_vids,
 							  &n_discarded,
 							  ARRAY_SIZE(discarded_vids),
 							  f_in_vid);
-				continue; /* Discard row */
+				drop_rule.origin = XPON_UAPI_RULE_OMCI;
+				drop_rule.dir = rule_dir;
+				drop_rule.priority = 50;
+				drop_rule.uni_id = uni_id & 0xff;
+				drop_rule.wire_id = gem_port_id;
+				drop_rule.tcont_alloc_id = alloc_id;
+				drop_rule.queue = gem_queue;
+				drop_rule.match.ethertype = ethertype;
+				drop_rule.match.outer_vid = 0xffff;
+				drop_rule.match.outer_pcp = 0xff;
+				drop_rule.match.inner_vid = 0xffff;
+				drop_rule.match.inner_pcp = 0xff;
+				drop_rule.action.drop = true;
+				if (f_out_p < 14) {
+					drop_rule.match.tag_count = 2;
+					drop_rule.match.outer_tpid = m_out_tpid;
+					drop_rule.match.outer_vid =
+						(f_out_vid < 4095) ? f_out_vid : 0xffff;
+					drop_rule.match.outer_pcp =
+						(f_out_p < 8) ? f_out_p : 0xff;
+					drop_rule.match.inner_tpid = m_in_tpid;
+					drop_rule.match.inner_vid =
+						(f_in_vid < 4095) ? f_in_vid : 0xffff;
+					drop_rule.match.inner_pcp =
+						(f_in_p < 8) ? f_in_p : 0xff;
+					omci_apply_rule_raw(ctx, rule_seq, &drop_rule);
+				} else if (f_in_p < 14) {
+					drop_rule.match.tag_count = 1;
+					drop_rule.match.outer_tpid = m_in_tpid;
+					drop_rule.match.outer_vid =
+						(f_in_vid < 4095) ? f_in_vid : 0xffff;
+					drop_rule.match.outer_pcp =
+						(f_in_p < 8) ? f_in_p : 0xff;
+					omci_apply_rule_raw(ctx, rule_seq, &drop_rule);
+				} else if (f_out_p == 15 && f_in_p == 15) {
+					drop_rule.priority = ethertype ? 50 : 240;
+					drop_rule.match.tag_count = 0;
+					omci_apply_rule_raw(ctx, rule_seq, &drop_rule);
+				} else if (f_out_p == 15 && f_in_p == 14) {
+					drop_rule.priority = ethertype ? 50 : 240;
+					drop_rule.match.tag_count = 1;
+					omci_apply_rule_raw(ctx, rule_seq, &drop_rule);
+				} else {
+					u8 tc;
+
+					/*
+					 * Wildcard/default drop (f_out_p==14):
+					 * emit explicit tag_count 0/1/2 rules
+					 * at low priority so specific rules win.
+					 */
+					drop_rule.priority = 240;
+					for (tc = 0; tc <= 2; tc++) {
+						drop_rule.match.tag_count = tc;
+						omci_apply_rule_raw(ctx, rule_seq, &drop_rule);
+					}
+				}
+				continue;
+			}
+
+			/* Double-tag / QinQ match, default double-tag, or double-tag push/pop */
+			if (f_out_p < 14 || (f_out_p == 14 && f_in_p == 14) ||
+			    t_out_p < 15 || rm == 2) {
+				struct xpon_rule qrule = {};
+				u16 out_vid = omci_ext_vlan_resolve_vid(t_out_vid, f_in_vid, f_out_vid);
+				u16 in_vid = omci_ext_vlan_resolve_vid(t_in_vid, f_in_vid, f_out_vid);
+				u16 check_vid = (t_out_p < 15 && out_vid < 4095) ?
+						out_vid :
+						((f_out_vid < 4095) ? f_out_vid :
+						 ((t_in_p < 15 && in_vid < 4095) ? in_vid : f_in_vid));
+				u8 out_pcp = omci_ext_vlan_resolve_pbit(t_out_p, f_in_p, f_out_p, dscp0_pbit);
+
+				saw_evtocd_specific = true;
+				if (check_vid < 4095) {
+					if (!omci_vf_allows_tagged(&wan_flt, check_vid, out_pcp))
+						continue;
+					if (!omci_vf_is_positive_vid(&wan_flt) &&
+					    omci_bridge_other_wan_claims_vid(ctx, bridge_id,
+									     wan_port_id,
+									     check_vid))
+						continue;
+				}
+				if (pcp < 8 && out_pcp < 8 && out_pcp != pcp)
+					continue;
+
+				qrule.origin = XPON_UAPI_RULE_OMCI;
+				qrule.dir = rule_dir;
+				qrule.priority = (f_out_p == 14 && f_in_p == 14) ? 180 : 80;
+				qrule.uni_id = uni_id & 0xff;
+				qrule.wire_id = gem_port_id;
+				qrule.tcont_alloc_id = alloc_id;
+				qrule.queue = gem_queue;
+				qrule.match.ethertype = ethertype;
+				qrule.match.outer_vid = 0xffff;
+				qrule.match.outer_pcp = 0xff;
+				qrule.match.inner_vid = 0xffff;
+				qrule.match.inner_pcp = 0xff;
+				if (f_out_p < 14 || (f_out_p == 14 && f_in_p == 14)) {
+					qrule.match.tag_count = 2;
+					qrule.match.outer_tpid = m_out_tpid;
+					qrule.match.outer_vid =
+						(f_out_vid < 4095) ? f_out_vid : 0xffff;
+					qrule.match.outer_pcp =
+						(f_out_p < 8) ? f_out_p : 0xff;
+					qrule.match.inner_tpid = m_in_tpid;
+					qrule.match.inner_vid =
+						(f_in_vid < 4095) ? f_in_vid : 0xffff;
+					qrule.match.inner_pcp =
+						(f_in_p < 8) ? f_in_p : 0xff;
+				} else if (f_in_p < 14) {
+					qrule.match.tag_count = 1;
+					qrule.match.outer_tpid = m_in_tpid;
+					qrule.match.outer_vid =
+						(f_in_vid < 4095) ? f_in_vid : 0xffff;
+					qrule.match.outer_pcp =
+						(f_in_p < 8) ? f_in_p : 0xff;
+				} else {
+					qrule.match.tag_count = 0;
+				}
+
+				qrule.action.pop_tags = rm;
+				if (t_out_p < 15) {
+					qrule.action.push_outer = true;
+					qrule.action.new_outer_tpid =
+						omci_ext_vlan_treat_tpid(t_out_tpid, output_tpid,
+									 m_in_tpid, m_out_tpid);
+					qrule.action.new_outer_vid = out_vid;
+					qrule.action.new_outer_pcp = out_pcp;
+				}
+				if (t_in_p < 15) {
+					u8 in_tp = omci_ext_vlan_resolve_pbit(t_in_p, f_in_p,
+									      f_out_p, dscp0_pbit);
+
+					if (qrule.action.push_outer) {
+						qrule.action.push_inner = true;
+						qrule.action.new_inner_tpid =
+							omci_ext_vlan_treat_tpid(t_in_tpid, output_tpid,
+										 m_in_tpid, m_out_tpid);
+						qrule.action.new_inner_vid = in_vid;
+						qrule.action.new_inner_pcp = in_tp;
+					} else {
+						qrule.action.push_outer = true;
+						qrule.action.new_outer_tpid =
+							omci_ext_vlan_treat_tpid(t_in_tpid, output_tpid,
+										 m_in_tpid, m_out_tpid);
+						qrule.action.new_outer_vid = in_vid;
+						qrule.action.new_outer_pcp = in_tp;
+					}
+				}
+				if (omci_apply_rule_raw(ctx, rule_seq, &qrule)) {
+					installed = true;
+					if (check_vid < 4095)
+						omci_vid_list_add(covered_vids,
+								  &n_covered,
+								  ARRAY_SIZE(covered_vids),
+								  check_vid);
+				}
+				continue;
 			}
 
 			if (f_out_p == 15 && f_in_p == 15) {
 				/* Untagged -> push tag: expose network VID for pon0.<VID> */
 				if (t_in_p < 15 && t_in_vid < 4095) {
-					u8 out_pcp = (t_in_p < 8) ? t_in_p : 0xff;
+					u8 out_pcp = (t_in_p < 8) ? t_in_p :
+						     (t_in_p == 10 ? dscp0_pbit : 0xff);
+					struct xpon_rule urule = {};
 
 					saw_evtocd_specific = true;
 					if (!omci_vf_allows_tagged(&wan_flt, t_in_vid, out_pcp) ||
@@ -826,11 +1689,23 @@ static bool omci_stage_path_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 					if (pcp < 8 && out_pcp < 8 && out_pcp != pcp)
 						continue;
 
-					if (omci_install_rule(ctx, rule_seq,
-							      uni_id & 0xff,
-							      gem_port_id, alloc_id,
-							      t_in_vid, pcp, false,
-							      0xffff, 0xff, false)) {
+					urule.origin = XPON_UAPI_RULE_OMCI;
+					urule.dir = rule_dir;
+					urule.priority = 100;
+					urule.uni_id = uni_id & 0xff;
+					urule.wire_id = gem_port_id;
+					urule.tcont_alloc_id = alloc_id;
+					urule.queue = gem_queue;
+					urule.match.tag_count = 1;
+					urule.match.outer_tpid =
+						omci_ext_vlan_treat_tpid(t_in_tpid, output_tpid,
+									 m_in_tpid, m_out_tpid);
+					urule.match.outer_vid = t_in_vid;
+					urule.match.outer_pcp = (pcp < 8) ? pcp : 0xff;
+					urule.match.inner_vid = 0xffff;
+					urule.match.inner_pcp = 0xff;
+					urule.match.ethertype = ethertype;
+					if (omci_apply_rule_raw(ctx, rule_seq, &urule)) {
 						installed = true;
 						omci_vid_list_add(covered_vids,
 								  &n_covered,
@@ -857,8 +1732,10 @@ static bool omci_stage_path_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 				u16 bridge_vid = (rw && !is_wan_ev) ?
 						 t_in_vid : f_in_vid;
 				u8 in_pcp = (f_in_p < 8) ? f_in_p : 0xff;
-				u8 out_pcp = (t_in_p < 8) ? t_in_p : in_pcp;
+				u8 out_pcp = (t_in_p < 8) ? t_in_p :
+					     (t_in_p == 10 ? dscp0_pbit : in_pcp);
 				u8 mpcp = (f_in_p < 8) ? f_in_p : pcp;
+				struct xpon_rule srule = {};
 
 				saw_evtocd_specific = true;
 				if (rm == 1 && t_in_p == 15) {
@@ -881,12 +1758,33 @@ static bool omci_stage_path_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 				if (pcp < 8 && out_pcp < 8 && out_pcp != pcp)
 					continue;
 
-				if (omci_install_rule(ctx, rule_seq, uni_id & 0xff,
-						      gem_port_id, alloc_id,
-						      f_in_vid, mpcp, rw,
-						      rw ? t_in_vid : 0xffff,
-						      (t_in_p < 8) ? t_in_p : 0xff,
-						      false)) {
+				srule.origin = XPON_UAPI_RULE_OMCI;
+				srule.dir = rule_dir;
+				srule.priority = 100;
+				srule.uni_id = uni_id & 0xff;
+				srule.wire_id = gem_port_id;
+				srule.tcont_alloc_id = alloc_id;
+				srule.queue = gem_queue;
+				srule.match.tag_count = 1;
+				srule.match.outer_tpid =
+					omci_ext_vlan_match_tpid(f_in_tpid, input_tpid);
+				srule.match.outer_vid = f_in_vid;
+				srule.match.outer_pcp = (mpcp < 8) ? mpcp : 0xff;
+				srule.match.inner_vid = 0xffff;
+				srule.match.inner_pcp = 0xff;
+				srule.match.ethertype = ethertype;
+				if (rm == 1 && t_in_p == 15) {
+					srule.action.pop_tags = 1;
+				} else if (rw) {
+					srule.action.pop_tags = 1;
+					srule.action.push_outer = true;
+					srule.action.new_outer_tpid =
+						omci_ext_vlan_treat_tpid(t_in_tpid, output_tpid,
+									 m_in_tpid, m_out_tpid);
+					srule.action.new_outer_vid = t_in_vid;
+					srule.action.new_outer_pcp = out_pcp;
+				}
+				if (omci_apply_rule_raw(ctx, rule_seq, &srule)) {
 					installed = true;
 					omci_vid_list_add(covered_vids,
 							  &n_covered,
@@ -895,7 +1793,8 @@ static bool omci_stage_path_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 				}
 			} else if (t_in_p < 15 && t_in_vid < 4095) {
 				u8 out_pcp = (t_in_p < 8) ? t_in_p :
-					     ((f_in_p < 8) ? f_in_p : 0xff);
+					     (t_in_p == 10 ? dscp0_pbit :
+					      ((f_in_p < 8) ? f_in_p : 0xff));
 
 				saw_evtocd_specific = true;
 				if (!omci_vf_allows_tagged(&wan_flt, t_in_vid, out_pcp) ||
@@ -1223,32 +2122,114 @@ static void omci_mib_reconcile_services(struct xpon_omci_ctx *ctx)
 
 	/* Pass 4: Downstream Multicast GEM IWTP (ME 281) + MCast Ops Profile (ME 309) */
 	xa_for_each(&ctx->mib, idx1, obj) {
-		struct omci_me_obj *mprof, *mc_port;
-		u16 gem = 0, alloc = 0, mc_vid = 0xffff;
-		u8 ds_tci[3] = {};
-		bool emitted = false;
+		struct omci_me_obj *mprof, *mc_port, *msub;
+		u16 gem = 0, alloc = 0, mc_vid = 0xffff, ds_tci_val = 0;
+		u8 ds_tci[3] = {}, ds_ctrl = 0;
+		bool emitted = false, has_sub_cfg = false;
 
 		if (obj->class_id != OMCI_ME_MCAST_GEM_IWTP)
 			continue;
 		if (!omci_resolve_iwtp(ctx, obj->entity_id, true, &gem, &alloc))
 			continue;
 
-		xa_for_each(&ctx->mib, idx2, mprof) {
-			if (mprof->class_id != OMCI_ME_MCAST_OPS_PROFILE)
-				continue;
-			if (omci_mib_read_attr(mprof, 15, ds_tci, 3) == 3 &&
-			    ds_tci[0] != 0) {
-				u16 v = get_unaligned_be16(&ds_tci[1]) & 0x0fff;
+		xa_for_each(&ctx->mib, idx2, msub) {
+			if (msub->class_id == OMCI_ME_MCAST_SUB_CFG_INFO) {
+				has_sub_cfg = true;
+				break;
+			}
+		}
 
-				if (v && v < 4095) {
-					mc_vid = v;
-					break;
+		xa_for_each(&ctx->mib, idx2, mprof) {
+			static const u8 acl_attrs[2] = { 6, 7 };
+			bool referenced = !has_sub_cfg;
+			u8 a;
+
+			if (mprof->class_id != OMCI_ME_MCAST_OPS_PROFILE &&
+			    mprof->class_id != OMCI_ME_CTC_EXT_MCAST_PROFILE)
+				continue;
+
+			/* Follow ME 310 (Multicast Subscriber Config Info) pointers when present */
+			if (has_sub_cfg) {
+				unsigned long idx3;
+
+				xa_for_each(&ctx->mib, idx3, msub) {
+					struct omci_table_attr *sp_tbl;
+					u16 ptr = 0, r;
+
+					if (msub->class_id != OMCI_ME_MCAST_SUB_CFG_INFO)
+						continue;
+					if (omci_read_be16(msub, 1, &ptr) &&
+					    ptr == mprof->entity_id) {
+						referenced = true;
+						break;
+					}
+					sp_tbl = omci_mib_table_find(msub, 5);
+					if (!sp_tbl || sp_tbl->row_size < 12)
+						continue;
+					for (r = 0; r < sp_tbl->count; r++) {
+						const u8 *srow = sp_tbl->rows +
+								 (size_t)r * sp_tbl->row_size;
+
+						if (get_unaligned_be16(srow + 10) ==
+						    mprof->entity_id) {
+							referenced = true;
+							break;
+						}
+					}
+					if (referenced)
+						break;
+				}
+				if (!referenced)
+					continue;
+			}
+
+			if (omci_mib_read_attr(mprof, 15, ds_tci, 3) == 3) {
+				ds_ctrl = ds_tci[0];
+				ds_tci_val = get_unaligned_be16(&ds_tci[1]);
+				if (ds_ctrl != 0) {
+					u16 v = ds_tci_val & 0x0fff;
+
+					if (v && v < 4095)
+						mc_vid = v;
+				}
+			}
+
+			for (a = 0; a < ARRAY_SIZE(acl_attrs); a++) {
+				struct omci_table_attr *acl =
+					omci_mib_table_find(mprof, acl_attrs[a]);
+				u16 r;
+
+				if (!acl || acl->row_size < 6)
+					continue;
+				for (r = 0; r < acl->count; r++) {
+					const u8 *row = acl->rows +
+							(size_t)r * acl->row_size;
+					u16 r_ctrl = get_unaligned_be16(row);
+					u8 row_part = (r_ctrl >> 11) & 0x7;
+					u16 r_gem, r_vid;
+
+					/* G.988 §9.3.27: only row_part 0 carries GEM/VID */
+					if (row_part != 0)
+						continue;
+					r_gem = get_unaligned_be16(row + 2);
+					r_vid = get_unaligned_be16(row + 4) & 0x0fff;
+
+					if (r_gem && r_gem != gem)
+						continue;
+					omci_install_mcast_rule_ex(ctx, &rule_seq, gem,
+								   (r_vid && r_vid < 4095) ? r_vid : 0xffff,
+								   ds_ctrl, ds_tci_val);
+					emitted = true;
 				}
 			}
 		}
 
+		if (emitted)
+			continue;
+
 		if (mc_vid < 4095) {
-			omci_install_mcast_rule(ctx, &rule_seq, gem, mc_vid);
+			omci_install_mcast_rule_ex(ctx, &rule_seq, gem, mc_vid,
+						   ds_ctrl, ds_tci_val);
 			continue;
 		}
 
@@ -1273,15 +2254,17 @@ static void omci_mib_reconcile_services(struct xpon_omci_ctx *ctx)
 				u16 v = mc_flt.tci[i] & 0x0fff;
 
 				if (v && v < 4095) {
-					omci_install_mcast_rule(ctx, &rule_seq,
-								gem, v);
+					omci_install_mcast_rule_ex(ctx, &rule_seq,
+								   gem, v,
+								   ds_ctrl, ds_tci_val);
 					emitted = true;
 				}
 			}
 		}
 
 		if (!emitted)
-			omci_install_mcast_rule(ctx, &rule_seq, gem, 0xffff);
+			omci_install_mcast_rule_ex(ctx, &rule_seq, gem, 0xffff,
+						   ds_ctrl, ds_tci_val);
 	}
 }
 
@@ -1381,6 +2364,157 @@ static void omci_mib_detect_veip_from_obj(struct xpon_omci_ctx *ctx,
 	omci_mib_sync_veip_slot(ctx);
 }
 
+static bool omci_tcont_lookup_hw_slot(struct xpon_device *xpon, u16 alloc_id,
+				      u16 *hw_slot)
+{
+	struct xpon_tcont_info *tc;
+	bool found = false;
+
+	mutex_lock(&xpon->prov_lock);
+	tc = xa_load(&xpon->tconts, alloc_id);
+	if (tc && tc->hw_active) {
+		*hw_slot = tc->hw_slot;
+		found = true;
+	}
+	mutex_unlock(&xpon->prov_lock);
+	return found;
+}
+
+static void omci_mib_apply_tcont_qos(struct xpon_omci_ctx *ctx, u16 tcont_me_id)
+{
+	struct xpon_device *xpon = ctx->xpon;
+	struct omci_me_obj *tcont, *obj, *td;
+	struct xpon_tcont_qos qos = {};
+	u16 alloc_id = 0xffff, hw_slot = 0;
+	u8 tcont_policy = 1, sp_cnt = 0, wrr_cnt = 0;
+	unsigned long idx;
+
+	tcont = omci_mib_find(ctx, OMCI_ME_TCONT, tcont_me_id);
+	if (!tcont || !omci_read_be16(tcont, 0, &alloc_id) ||
+	    alloc_id == 0xffff || alloc_id == 0x00ff)
+		return;
+	if (!omci_tcont_lookup_hw_slot(xpon, alloc_id, &hw_slot))
+		return;
+
+	omci_mib_read_attr(tcont, 2, &tcont_policy, 1);
+
+	qos.hw_slot = hw_slot;
+	qos.alloc_id = alloc_id;
+
+	xa_for_each(&ctx->mib, idx, obj) {
+		__be32 rel_raw = 0;
+		u32 rel;
+		u16 parent_id, sched_ptr = 0;
+		u8 q, w = 0, sched_pol = 0;
+		u8 drop_th[8] = {}, max_p[2] = {};
+
+		if (obj->class_id != OMCI_ME_PRIORITY_QUEUE)
+			continue;
+		if (omci_mib_read_attr(obj, 5, &rel_raw, 4) != 4)
+			continue;
+		rel = be32_to_cpu(rel_raw);
+		parent_id = rel >> 16;
+
+		if (parent_id != tcont_me_id) {
+			struct omci_me_obj *sched;
+			u16 s_tcont = 0;
+
+			if (!omci_read_be16(obj, 6, &sched_ptr) || !sched_ptr)
+				continue;
+			sched = omci_mib_find(ctx, OMCI_ME_TRAFFIC_SCHEDULER,
+					      sched_ptr);
+			if (!sched || !omci_read_be16(sched, 0, &s_tcont) ||
+			    s_tcont != tcont_me_id)
+				continue;
+			omci_mib_read_attr(sched, 2, &sched_pol, 1);
+		} else if (omci_read_be16(obj, 6, &sched_ptr) && sched_ptr) {
+			struct omci_me_obj *sched =
+				omci_mib_find(ctx, OMCI_ME_TRAFFIC_SCHEDULER,
+					      sched_ptr);
+
+			if (sched)
+				omci_mib_read_attr(sched, 2, &sched_pol, 1);
+		}
+
+		q = min_t(u32, rel & 0xffff, 7);
+		omci_mib_read_attr(obj, 7, &w, 1);
+		qos.weights[q] = w;
+		if (w > 0 || sched_pol == 2 || tcont_policy == 2)
+			wrr_cnt++;
+		else
+			sp_cnt++;
+
+		if (omci_mib_read_attr(obj, 12, drop_th, 8) == 8 &&
+		    memchr_inv(drop_th, 0, 8)) {
+			struct xpon_queue_drop_cfg dcfg = {
+				.hw_slot = hw_slot,
+				.queue = q,
+				.enable = true,
+				.green_min_bytes = get_unaligned_be16(&drop_th[0]),
+				.green_max_bytes = get_unaligned_be16(&drop_th[2]),
+				.yellow_min_bytes = get_unaligned_be16(&drop_th[4]),
+				.yellow_max_bytes = get_unaligned_be16(&drop_th[6]),
+			};
+
+			if (omci_mib_read_attr(obj, 13, max_p, 2) == 2)
+				dcfg.drop_prob = min_t(u8, max_p[0], 100);
+			xpon_queue_set_drop(xpon, &dcfg);
+		}
+	}
+
+	if (wrr_cnt && sp_cnt) {
+		qos.mode = XPON_QOS_SCHED_SP_WRR;
+		qos.sp_queues = sp_cnt;
+	} else if (wrr_cnt || tcont_policy == 2) {
+		qos.mode = XPON_QOS_SCHED_WRR;
+	} else {
+		qos.mode = XPON_QOS_SCHED_SP;
+	}
+
+	/* Aggregate Traffic Descriptor (ME 280) referenced by GEM CTPs */
+	xa_for_each(&ctx->mib, idx, obj) {
+		u16 tp = 0, td_ptr = 0;
+		__be32 cir = 0, pir = 0, cbs = 0, pbs = 0;
+		u8 cmode = 0;
+
+		if (obj->class_id != OMCI_ME_GEM_PORT_CTP)
+			continue;
+		if (!omci_read_be16(obj, 1, &tp) || tp != tcont_me_id)
+			continue;
+		if (!omci_read_be16(obj, 4, &td_ptr) || !td_ptr ||
+		    td_ptr == 0xffff)
+			continue;
+		td = omci_mib_find(ctx, OMCI_ME_TRAFFIC_DESCRIPTOR, td_ptr);
+		if (!td)
+			continue;
+		omci_mib_read_attr(td, 0, &cir, 4);
+		omci_mib_read_attr(td, 1, &pir, 4);
+		omci_mib_read_attr(td, 2, &cbs, 4);
+		omci_mib_read_attr(td, 3, &pbs, 4);
+		omci_mib_read_attr(td, 4, &cmode, 1);
+
+		qos.cir_kbps = (u32)div_u64((u64)be32_to_cpu(cir) * 8ULL, 1000U);
+		qos.pir_kbps = (u32)div_u64((u64)be32_to_cpu(pir) * 8ULL, 1000U);
+		qos.cbs_bytes = be32_to_cpu(cbs);
+		qos.pbs_bytes = be32_to_cpu(pbs);
+		qos.colour_mode = cmode;
+		break;
+	}
+
+	xpon_set_tcont_qos(xpon, &qos);
+}
+
+static void omci_mib_apply_all_qos(struct xpon_omci_ctx *ctx)
+{
+	struct omci_me_obj *obj;
+	unsigned long idx;
+
+	xa_for_each(&ctx->mib, idx, obj) {
+		if (obj->class_id == OMCI_ME_TCONT)
+			omci_mib_apply_tcont_qos(ctx, obj->entity_id);
+	}
+}
+
 static void omci_mib_apply_tcont(struct xpon_omci_ctx *ctx,
 				 struct omci_me_obj *obj, bool removed,
 				 bool rebind_gems)
@@ -1400,6 +2534,8 @@ static void omci_mib_apply_tcont(struct xpon_omci_ctx *ctx,
 		return;
 
 	xpon_tcont_set(xpon, alloc_id, obj->entity_id, policy, !removed);
+	if (!removed)
+		omci_mib_apply_tcont_qos(ctx, obj->entity_id);
 
 	if (!rebind_gems)
 		return;
@@ -1422,7 +2558,8 @@ static void omci_mib_apply_tcont(struct xpon_omci_ctx *ctx,
 }
 
 void omci_mib_apply_provisioning(struct xpon_omci_ctx *ctx,
-				 struct omci_me_obj *obj, bool removed)
+				 struct omci_me_obj *obj, bool removed,
+				 u16 attr_mask)
 {
 	struct xpon_device *xpon = ctx->xpon;
 
@@ -1434,11 +2571,51 @@ void omci_mib_apply_provisioning(struct xpon_omci_ctx *ctx,
 
 	case OMCI_ME_GEM_PORT_CTP:
 		omci_mib_apply_gem_ctp(ctx, obj, removed);
+		if (!removed) {
+			u16 tcont_ptr = 0;
+
+			if (omci_read_be16(obj, 1, &tcont_ptr))
+				omci_mib_apply_tcont_qos(ctx, tcont_ptr);
+		}
 		omci_mib_reconcile_services(ctx);
 		break;
 
+	case OMCI_ME_PRIORITY_QUEUE: {
+		__be32 rel_raw = 0;
+		u16 sched_ptr = 0;
+
+		if (!removed) {
+			if (omci_mib_read_attr(obj, 5, &rel_raw, 4) == 4) {
+				u16 parent = be32_to_cpu(rel_raw) >> 16;
+
+				if (omci_mib_find(ctx, OMCI_ME_TCONT, parent))
+					omci_mib_apply_tcont_qos(ctx, parent);
+			}
+			if (omci_read_be16(obj, 6, &sched_ptr) && sched_ptr) {
+				struct omci_me_obj *sched =
+					omci_mib_find(ctx,
+						      OMCI_ME_TRAFFIC_SCHEDULER,
+						      sched_ptr);
+				u16 tcont_ptr = 0;
+
+				if (sched && omci_read_be16(sched, 0, &tcont_ptr))
+					omci_mib_apply_tcont_qos(ctx, tcont_ptr);
+			}
+		}
+		omci_mib_reconcile_services(ctx);
+		break;
+	}
+
+	case OMCI_ME_TRAFFIC_SCHEDULER: {
+		u16 tcont_ptr = 0;
+
+		if (!removed && omci_read_be16(obj, 0, &tcont_ptr))
+			omci_mib_apply_tcont_qos(ctx, tcont_ptr);
+		break;
+	}
+
 	case OMCI_ME_PPTP_ETH_UNI: {
-		u8 admin = 0;
+		u8 admin = 0, old_oper = 1, oper;
 		u16 uni_id = (ctx->profile_quirks &
 			      OMCI_OLT_QUIRK_FULL_UNI_ENTITY_ID) ?
 			     obj->entity_id : (obj->entity_id & 0xff);
@@ -1446,9 +2623,31 @@ void omci_mib_apply_provisioning(struct xpon_omci_ctx *ctx,
 		if ((ctx->profile_quirks & OMCI_OLT_QUIRK_IGNORE_UNSUPPORTED_UNI) &&
 		    (obj->entity_id & 0xff) > xpon->uni_count)
 			break;
-		if (!removed && omci_mib_read_attr(obj, 4, &admin, 1) == 1)
+		if (!removed && (attr_mask & BIT(15 - 4)) &&
+		    omci_mib_read_attr(obj, 4, &admin, 1) == 1) {
+			struct net_device *uni_dev;
+
+			omci_mib_read_attr(obj, 5, &old_oper, 1);
 			/* G.988: admin state 0=unlock(up), 1=lock(down) */
 			xpon_uni_set_admin(xpon, uni_id, admin == 0);
+			if (admin) {
+				oper = 1;
+			} else {
+				uni_dev = xpon_uni_get_netdev(xpon,
+							      obj->entity_id & 0xff);
+				if (uni_dev) {
+					oper = netif_carrier_ok(uni_dev) ? 0 : 1;
+					dev_put(uni_dev);
+				} else {
+					oper = 0;
+				}
+			}
+			omci_mib_write_attr(obj, 5, &oper, 1);
+			if (oper != old_oper)
+				omci_send_avc(ctx, OMCI_ME_PPTP_ETH_UNI,
+					      obj->entity_id, BIT(15 - 5),
+					      &oper, 1);
+		}
 		omci_mib_reconcile_services(ctx);
 		break;
 	}
@@ -1496,13 +2695,38 @@ void omci_mib_apply_provisioning(struct xpon_omci_ctx *ctx,
 		break;
 	}
 
+	case OMCI_ME_VEIP: {
+		u8 admin = 0, old_oper = 1, oper;
+
+		if (!removed) {
+			omci_mib_detect_veip_from_obj(ctx, obj);
+			if ((attr_mask & BIT(15 - 0)) &&
+			    omci_mib_read_attr(obj, 0, &admin, 1) == 1) {
+				omci_mib_read_attr(obj, 1, &old_oper, 1);
+				if (admin) {
+					oper = 1;
+				} else {
+					spin_lock(&xpon->state_lock);
+					oper = xpon->state.carrier ? 0 : 1;
+					spin_unlock(&xpon->state_lock);
+				}
+				omci_mib_write_attr(obj, 1, &oper, 1);
+				if (oper != old_oper)
+					omci_send_avc(ctx, OMCI_ME_VEIP,
+						      obj->entity_id,
+						      BIT(15 - 1), &oper, 1);
+			}
+		}
+		omci_mib_reconcile_services(ctx);
+		break;
+	}
+
 	case OMCI_ME_GEM_IWTP:
 	case OMCI_ME_MCAST_GEM_IWTP:
 	case OMCI_ME_IEEE_8021P_MAPPER:
 	case OMCI_ME_VLAN_TAG_FILTER:
 	case OMCI_ME_VLAN_TAG_OP_CFG:
 	case OMCI_ME_EXT_VLAN_TAG_OP:
-	case OMCI_ME_VEIP:
 		if (!removed)
 			omci_mib_detect_veip_from_obj(ctx, obj);
 		omci_mib_reconcile_services(ctx);
@@ -1599,6 +2823,7 @@ void omci_mib_apply_provisioning(struct xpon_omci_ctx *ctx,
 				xpon->id, obj->entity_id, be32_to_cpu(cir),
 				be32_to_cpu(pir), be32_to_cpu(cbs),
 				be32_to_cpu(pbs), cmode, mtype);
+			omci_mib_apply_all_qos(ctx);
 		}
 		break;
 	}
@@ -1631,7 +2856,8 @@ int omci_mib_delete_obj(struct xpon_omci_ctx *ctx, u16 class_id, u16 entity_id)
 	if (!obj)
 		return -ENOENT;
 
-	omci_mib_apply_provisioning(ctx, obj, true);
+	omci_mib_apply_provisioning(ctx, obj, true, 0);
+	omci_me_free_tables(obj);
 	kfree(obj);
 	if (ctx->mib_objects)
 		ctx->mib_objects--;
@@ -1645,6 +2871,7 @@ void omci_mib_clear(struct xpon_omci_ctx *ctx)
 
 	xa_for_each(&ctx->mib, idx, obj) {
 		xa_erase(&ctx->mib, idx);
+		omci_me_free_tables(obj);
 		kfree(obj);
 	}
 	ctx->mib_objects = 0;
@@ -1678,6 +2905,7 @@ static void omci_mib_erase_obj_raw(struct xpon_omci_ctx *ctx,
 	if (!obj)
 		return;
 
+	omci_me_free_tables(obj);
 	kfree(obj);
 	if (ctx->mib_objects)
 		ctx->mib_objects--;
@@ -1792,7 +3020,7 @@ void omci_mib_sync_veip_slot(struct xpon_omci_ctx *ctx)
 		kfree(ctx->upload_items);
 		ctx->upload_items = NULL;
 		ctx->upload_count = 0;
-		ctx->last_valid = false;
+		omci_tid_cache_invalidate(ctx);
 		if (ctx->channel_up)
 			omci_mib_reconcile_services(ctx);
 	}
@@ -1924,7 +3152,7 @@ void omci_mib_init_baseline(struct xpon_omci_ctx *ctx)
 		u8v = 1; /* AES-128 */
 		omci_mib_write_attr(obj, 3, &u8v, 1);
 		omci_mib_write_attr(obj, 4, &u8v, 1);
-		u16v = cpu_to_be16(64);
+		u16v = cpu_to_be16((max_tconts + (unis ? unis : 1)) * 8);
 		omci_mib_write_attr(obj, 5, &u16v, 2);
 		u8v = max_tconts;
 		omci_mib_write_attr(obj, 6, &u8v, 1);
@@ -1965,9 +3193,11 @@ void omci_mib_init_baseline(struct xpon_omci_ctx *ctx)
 		omci_mib_write_attr(obj, 2, &u16v, 2); /* GEM block len */
 	}
 
-	/* ME 262: T-CONTs (0x8001..0x8000+N) & ME 277: Upstream Priority Queues */
+	/* ME 262: T-CONTs, ME 278: Traffic Schedulers, ME 277: 8 US PQs per T-CONT */
 	for (i = 0; i < max_tconts; i++) {
 		u16 tcont_id = 0x8001 + i;
+		u16 sched_id = 0x8000 + i;
+		u8 q;
 
 		obj = omci_mib_create_obj(ctx, OMCI_ME_TCONT, tcont_id);
 		if (obj) {
@@ -1976,17 +3206,33 @@ void omci_mib_init_baseline(struct xpon_omci_ctx *ctx)
 			u8v = 1;
 			omci_mib_write_attr(obj, 2, &u8v, 1);
 		}
-		obj = omci_mib_create_obj(ctx, OMCI_ME_PRIORITY_QUEUE,
-					  0x8000 + i);
+		obj = omci_mib_create_obj(ctx, OMCI_ME_TRAFFIC_SCHEDULER,
+					  sched_id);
 		if (obj) {
-			__be32 rel = cpu_to_be32(((u32)tcont_id << 16) | 0);
-
+			u16v = cpu_to_be16(tcont_id);
+			omci_mib_write_attr(obj, 0, &u16v, 2);
+			u8v = 1; /* Strict priority */
+			omci_mib_write_attr(obj, 2, &u8v, 1);
 			u8v = 0;
-			omci_mib_write_attr(obj, 0, &u8v, 1);
-			u16v = cpu_to_be16(0x0080);
-			omci_mib_write_attr(obj, 1, &u16v, 2);
-			omci_mib_write_attr(obj, 2, &u16v, 2);
-			omci_mib_write_attr(obj, 5, &rel, 4);
+			omci_mib_write_attr(obj, 3, &u8v, 1);
+		}
+		for (q = 0; q < 8; q++) {
+			obj = omci_mib_create_obj(ctx, OMCI_ME_PRIORITY_QUEUE,
+						  0x8000 + i * 8 + q);
+			if (obj) {
+				__be32 rel = cpu_to_be32(((u32)tcont_id << 16) | q);
+
+				u8v = 0;
+				omci_mib_write_attr(obj, 0, &u8v, 1);
+				u16v = cpu_to_be16(0x0080);
+				omci_mib_write_attr(obj, 1, &u16v, 2);
+				omci_mib_write_attr(obj, 2, &u16v, 2);
+				omci_mib_write_attr(obj, 5, &rel, 4);
+				u16v = cpu_to_be16(sched_id);
+				omci_mib_write_attr(obj, 6, &u16v, 2);
+				u8v = 0;
+				omci_mib_write_attr(obj, 7, &u8v, 1);
+			}
 		}
 	}
 
@@ -2017,8 +3263,11 @@ void omci_mib_init_baseline(struct xpon_omci_ctx *ctx)
 			omci_mib_write_attr(obj, 1, &u8v, 1);
 		}
 		for (i = 1; i <= cnt; i++) {
+			u16 uni_me = 0x0100 + i;
+			u8 q;
+
 			obj = omci_mib_create_obj(ctx, OMCI_ME_PPTP_ETH_UNI,
-						  0x0100 + i);
+						  uni_me);
 			if (obj) {
 				u8v = 47;
 				omci_mib_write_attr(obj, 0, &u8v, 1);
@@ -2029,12 +3278,27 @@ void omci_mib_init_baseline(struct xpon_omci_ctx *ctx)
 				u16v = cpu_to_be16(1518);
 				omci_mib_write_attr(obj, 7, &u16v, 2);
 			}
-			obj = omci_mib_create_obj(ctx, OMCI_ME_UNI_G,
-						  0x0100 + i);
+			obj = omci_mib_create_obj(ctx, OMCI_ME_UNI_G, uni_me);
 			if (obj) {
 				u8v = 0;
 				omci_mib_write_attr(obj, 1, &u8v, 1); /* unlocked */
 				omci_mib_write_attr(obj, 2, &u8v, 1); /* OMCI only */
+			}
+			/* 8 Downstream Priority Queues per UNI (ME 277) */
+			for (q = 0; q < 8; q++) {
+				obj = omci_mib_create_obj(ctx,
+							  OMCI_ME_PRIORITY_QUEUE,
+							  0x0100 + (i - 1) * 8 + q);
+				if (obj) {
+					__be32 rel = cpu_to_be32(((u32)uni_me << 16) | q);
+
+					u8v = 0;
+					omci_mib_write_attr(obj, 0, &u8v, 1);
+					u16v = cpu_to_be16(0x0080);
+					omci_mib_write_attr(obj, 1, &u16v, 2);
+					omci_mib_write_attr(obj, 2, &u16v, 2);
+					omci_mib_write_attr(obj, 5, &rel, 4);
+				}
 			}
 		}
 	}
@@ -2053,6 +3317,15 @@ void omci_mib_init_baseline(struct xpon_omci_ctx *ctx)
 
 	/* ME 287: OMCI self-description (excluded from MIB upload) */
 	omci_mib_create_obj(ctx, OMCI_ME_OMCI, 0);
+
+	/* ME 332: Enhanced Security Control (broadcast AES key table) */
+	obj = omci_mib_create_obj(ctx, OMCI_ME_ENH_SECURITY_CTRL, 0);
+	if (obj) {
+		u8v = 1;
+		omci_mib_write_attr(obj, 8, &u8v, 1); /* ONU auth state = OK */
+		u16v = cpu_to_be16(16);
+		omci_mib_write_attr(obj, 11, &u16v, 2); /* effective key len */
+	}
 
 	/* ME 440: Time Status Message */
 	omci_mib_create_obj(ctx, OMCI_ME_TIME_STATUS_MSG, 0);
@@ -2073,6 +3346,17 @@ void omci_mib_init_baseline(struct xpon_omci_ctx *ctx)
 		omci_mib_write_attr(obj, 8, zero4, 4);
 		omci_mib_write_attr(obj, 9, zero4, 4);
 		omci_mib_write_attr(obj, 10, zero4, 4);
+	}
+
+	/* ME 347: IPv6 Host Config Data */
+	obj = omci_mib_create_obj(ctx, OMCI_ME_IPV6_HOST_CFG, 0);
+	if (obj) {
+		struct net_device *ndev = xpon_device_netdev(xpon);
+
+		u8v = 0;
+		omci_mib_write_attr(obj, 0, &u8v, 1);
+		if (ndev)
+			omci_mib_write_attr(obj, 1, ndev->dev_addr, ETH_ALEN);
 	}
 
 	{
@@ -2199,6 +3483,7 @@ void omci_mib_reconcile_profile(struct xpon_omci_ctx *ctx, u8 old_profile,
 			if (old_desc != new_desc ||
 			    (old_profile && obj->owner_profile == old_profile)) {
 				xa_erase(&ctx->mib, idx);
+				omci_me_free_tables(obj);
 				kfree(obj);
 				if (ctx->mib_objects)
 					ctx->mib_objects--;
@@ -2208,7 +3493,7 @@ void omci_mib_reconcile_profile(struct xpon_omci_ctx *ctx, u8 old_profile,
 		kfree(ctx->upload_items);
 		ctx->upload_items = NULL;
 		ctx->upload_count = 0;
-		ctx->last_valid = false;
+		omci_tid_cache_invalidate(ctx);
 	}
 
 	switch (new_profile) {
@@ -2338,6 +3623,7 @@ void omci_mib_sync_ctc_extension(struct xpon_omci_ctx *ctx)
 			if (!desc || !(desc->flags & OMCI_ME_F_CTC))
 				continue;
 			xa_erase(&ctx->mib, idx);
+			omci_me_free_tables(obj);
 			kfree(obj);
 			if (ctx->mib_objects)
 				ctx->mib_objects--;
@@ -2479,6 +3765,187 @@ int xpon_omci_mib_del(struct xpon_device *xpon, u16 class_id, u16 entity_id)
 	return ret;
 }
 
+u16 omci_mib_prepare_alarms(struct xpon_omci_ctx *ctx)
+{
+	struct xpon_device *xpon = ctx->xpon;
+	struct xpon_optical_telemetry t = {};
+	struct omci_alarm_item *items;
+	u32 gpon_alarms;
+	u16 count = 0;
+	u8 ani_bm[28] = {}, onu_bm[28] = {};
+	bool have_ani = false, have_onu = false;
+
+	kfree(ctx->alarm_items);
+	ctx->alarm_items = NULL;
+	ctx->alarm_count = 0;
+
+	spin_lock(&xpon->state_lock);
+	gpon_alarms = xpon->state.gpon_alarms;
+	spin_unlock(&xpon->state_lock);
+
+	xpon_optical_get_telemetry(xpon, &t);
+
+	/* ANI-G (ME 263, 0x8001) alarms per G.988 §9.2.1 */
+	if (gpon_alarms & XPON_GPON_ALARM_SF) {
+		ani_bm[0] |= BIT(7); /* alarm 0: SF */
+		have_ani = true;
+	}
+	if (gpon_alarms & XPON_GPON_ALARM_SD) {
+		ani_bm[0] |= BIT(6); /* alarm 1: SD */
+		have_ani = true;
+	}
+	if (gpon_alarms & (XPON_GPON_ALARM_LOS | XPON_GPON_ALARM_LOF)) {
+		ani_bm[0] |= BIT(5); /* alarm 2: Low RX optical power / LOS */
+		have_ani = true;
+	}
+	if (t.tx_fault) {
+		ani_bm[0] |= BIT(2); /* alarm 5: Low/fault TX optical power */
+		have_ani = true;
+	}
+
+	/* ONU-G (ME 256, 0x0000) alarms per G.988 §9.1.1 */
+	if (gpon_alarms & XPON_GPON_ALARM_PEE) {
+		onu_bm[0] |= BIT(7); /* alarm 0: Equipment alarm */
+		have_onu = true;
+	}
+	if (gpon_alarms & XPON_GPON_ALARM_ROGUE) {
+		onu_bm[0] |= BIT(4); /* alarm 3: Self-test / rogue failure */
+		have_onu = true;
+	}
+
+	if (!have_ani && !have_onu)
+		return 0;
+
+	items = kcalloc(2, sizeof(*items), GFP_KERNEL);
+	if (!items)
+		return 0;
+
+	if (have_ani) {
+		items[count].class_id = OMCI_ME_ANI_G;
+		items[count].entity_id = 0x8001;
+		memcpy(items[count].bitmap, ani_bm, 28);
+		count++;
+	}
+	if (have_onu) {
+		items[count].class_id = OMCI_ME_ONU_G;
+		items[count].entity_id = 0;
+		memcpy(items[count].bitmap, onu_bm, 28);
+		count++;
+	}
+
+	ctx->alarm_items = items;
+	ctx->alarm_count = count;
+	return count;
+}
+
+void omci_mib_pm_tick(struct xpon_omci_ctx *ctx, bool reset_window)
+{
+	struct xpon_device *xpon = ctx->xpon;
+	struct omci_me_obj *obj;
+	unsigned long idx;
+
+	xa_for_each(&ctx->mib, idx, obj) {
+		const struct omci_me_class_desc *desc =
+			omci_find_class_profile(ctx->profile_effective,
+						obj->class_id);
+
+		if (!desc || !(desc->flags & OMCI_ME_F_PM))
+			continue;
+
+		omci_mib_refresh_dynamic(ctx, obj);
+
+		if (!reset_window)
+			continue;
+
+		/* Evaluate Threshold Data 1 (ME 273) TCA if bound (attr 2) */
+		if (obj->class_id == OMCI_ME_FEC_PMHD) {
+			u16 td_id = 0;
+			struct omci_me_obj *td;
+			__be32 uncorr = 0, thr = 0;
+
+			if (omci_read_be16(obj, 1, &td_id) && td_id &&
+			    (td = omci_mib_find(ctx, OMCI_ME_THRESHOLD_DATA_1, td_id)) &&
+			    omci_mib_read_attr(obj, 4, &uncorr, 4) == 4 &&
+			    omci_mib_read_attr(td, 2, &thr, 4) == 4 &&
+			    be32_to_cpu(thr) &&
+			    be32_to_cpu(uncorr) >= be32_to_cpu(thr)) {
+				u8 tca_bm[28] = { BIT(5) };
+
+				omci_send_alarm(ctx, obj->class_id,
+						obj->entity_id, tca_bm);
+			}
+		}
+
+		if (obj->class_id == OMCI_ME_GEM_PORT_PMHD ||
+		    obj->class_id == OMCI_ME_GEM_PORT_CTP_PMHD) {
+			struct xpon_port_stats st = {};
+			u16 gem_id = 0;
+
+			if (omci_resolve_gem_from_pm(ctx, obj->entity_id, &gem_id) &&
+			    xpon->ops && xpon->ops->get_gem_stats &&
+			    !xpon->ops->get_gem_stats(xpon, gem_id, &st) &&
+			    st.valid) {
+				obj->pm_base[0] = st.rx_packets;
+				obj->pm_base[1] = st.tx_packets;
+				obj->pm_base[2] = st.rx_bytes;
+				obj->pm_base[3] = st.tx_bytes;
+			}
+		}
+	}
+
+	if (reset_window)
+		ctx->pm_interval++;
+}
+
+static bool omci_sync_time_valid(u16 year, u8 month, u8 day,
+				 u8 hour, u8 min, u8 sec)
+{
+	static const u8 mdays[12] = {
+		31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
+	};
+	u8 max_day;
+
+	if (year < 1970 || month < 1 || month > 12 ||
+	    hour >= 24 || min >= 60 || sec >= 60)
+		return false;
+
+	max_day = mdays[month - 1];
+	if (month == 2 &&
+	    ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0))
+		max_day = 29;
+
+	return day >= 1 && day <= max_day;
+}
+
+int omci_mib_sync_time(struct xpon_omci_ctx *ctx, const u8 *content,
+		       size_t content_len)
+{
+	bool tod_ok = false;
+
+	if (content_len >= 7) {
+		u16 year = get_unaligned_be16(&content[0]);
+		u8 month = content[2];
+		u8 day = content[3];
+		u8 hour = content[4];
+		u8 min = content[5];
+		u8 sec = content[6];
+
+		if (omci_sync_time_valid(year, month, day, hour, min, sec)) {
+			struct xpon_tod tod = {
+				.seconds = (u64)mktime64(year, month, day,
+							 hour, min, sec),
+			};
+
+			if (!xpon_set_tod(ctx->xpon, &tod))
+				tod_ok = true;
+		}
+	}
+
+	ctx->pm_interval = 0;
+	omci_mib_pm_tick(ctx, true);
+	return tod_ok ? 0 : -EINVAL;
+}
+
 void omci_mib_replay_provisioning(struct xpon_omci_ctx *ctx)
 {
 	struct omci_me_obj *obj;
@@ -2492,6 +3959,26 @@ void omci_mib_replay_provisioning(struct xpon_omci_ctx *ctx)
 		if (obj->class_id == OMCI_ME_GEM_PORT_CTP)
 			omci_mib_apply_gem_ctp(ctx, obj, false);
 	}
+	xa_for_each(&ctx->mib, idx, obj) {
+		if (obj->class_id == OMCI_ME_ENH_SECURITY_CTRL) {
+			struct omci_table_attr *tbl =
+				omci_mib_table_find(obj, 10);
+			u16 r;
+
+			if (!tbl || tbl->row_size != 18)
+				continue;
+			for (r = 0; r < tbl->count; r++) {
+				const u8 *row = tbl->rows + (size_t)r * 18;
+				u8 key_idx = (row[1] >> 6) & 0x03;
+
+				if (key_idx < 1 || key_idx > 2)
+					continue;
+				xpon_set_broadcast_key(ctx->xpon, key_idx,
+						       row + 2, 16, true);
+			}
+		}
+	}
+	omci_mib_apply_all_qos(ctx);
 	omci_mib_reconcile_services(ctx);
 }
 
@@ -2509,6 +3996,12 @@ void xpon_omci_mib_reset(struct xpon_device *xpon)
 	xpon_rules_clear_origin(xpon, XPON_UAPI_RULE_OMCI);
 
 	mutex_lock(&ctx->lock);
+	omci_tid_cache_invalidate(ctx);
+	memset(&ctx->sw_dl, 0, sizeof(ctx->sw_dl));
+	kfree(ctx->alarm_items);
+	ctx->alarm_items = NULL;
+	ctx->alarm_count = 0;
+	ctx->mib_sync = 0;
 	omci_mib_init_baseline(ctx);
 	omci_mib_reconcile_profile(ctx, 0, ctx->profile_effective);
 	omci_mib_sync_ctc_extension(ctx);
@@ -2533,15 +4026,23 @@ char *xpon_omci_mib_dump_text(struct xpon_device *xpon, bool rules,
 	unsigned long idx;
 	size_t size = 0, pos = 0;
 	char *buf;
-	u8 i;
 
 	*len = 0;
 	if (!ctx)
 		return NULL;
 
 	mutex_lock(&ctx->lock);
-	xa_for_each(&ctx->mib, idx, obj)
-		size += rules ? obj->ext_vlan_count * 64 : 128;
+	xa_for_each(&ctx->mib, idx, obj) {
+		if (rules) {
+			struct omci_table_attr *tbl =
+				obj->class_id == OMCI_ME_EXT_VLAN_TAG_OP ?
+				omci_mib_table_find(obj, 5) : NULL;
+
+			size += tbl ? (size_t)tbl->count * 64 : 0;
+		} else {
+			size += 128;
+		}
+	}
 	buf = kvmalloc(size + 1, GFP_KERNEL);
 	if (!buf) {
 		mutex_unlock(&ctx->lock);
@@ -2551,11 +4052,18 @@ char *xpon_omci_mib_dump_text(struct xpon_device *xpon, bool rules,
 		const struct omci_me_class_desc *desc;
 
 		if (rules) {
-			for (i = 0; i < obj->ext_vlan_count; i++)
+			struct omci_table_attr *tbl =
+				obj->class_id == OMCI_ME_EXT_VLAN_TAG_OP ?
+				omci_mib_table_find(obj, 5) : NULL;
+			u16 r;
+
+			if (!tbl || tbl->row_size != 16)
+				continue;
+			for (r = 0; r < tbl->count; r++)
 				pos += scnprintf(buf + pos, size + 1 - pos,
 						 "entity=0x%04x rule=%16phN\n",
 						 obj->entity_id,
-						 obj->ext_vlan_rules[i]);
+						 tbl->rows + (size_t)r * 16);
 			continue;
 		}
 		desc = omci_find_class_profile(ctx->profile_effective,

@@ -76,11 +76,17 @@ static inline bool xpon_omci_parse_veip_slot(u16 raw, u8 *out)
 #define OMCI_MT_ALARM			16
 #define OMCI_MT_AVC			17
 #define OMCI_MT_TEST			18
+#define OMCI_MT_START_SW_DOWNLOAD	19
+#define OMCI_MT_DOWNLOAD_SECTION	20
+#define OMCI_MT_END_SW_DOWNLOAD		21
+#define OMCI_MT_ACTIVATE_IMAGE		22
+#define OMCI_MT_COMMIT_IMAGE		23
 #define OMCI_MT_SYNC_TIME		24
 #define OMCI_MT_REBOOT			25
 #define OMCI_MT_GET_NEXT		26
 #define OMCI_MT_TEST_RESULT		27
 #define OMCI_MT_GET_CURRENT_DATA	28
+#define OMCI_MT_SET_TABLE		29
 
 /* ITU-T G.988 Test types and ANI-G optical line supervision result types */
 #define OMCI_TEST_TYPE_SELF_TEST	7
@@ -195,6 +201,9 @@ static inline bool xpon_omci_parse_veip_slot(u16 raw, u8 *out)
 #define OMCI_ME_TCP_UDP_PMHD		342
 #define OMCI_ME_ENERGY_CONSUMP_PMHD	343
 #define OMCI_ME_XGPON_TC_PMHD		344
+#define OMCI_ME_XGPON_DS_PMHD		345
+#define OMCI_ME_XGPON_US_PMHD		346
+#define OMCI_ME_IPV6_HOST_CFG		347
 #define OMCI_ME_MAC_BRIDGE_ICMPV6	348
 #define OMCI_ME_ETH_FRAME_EXT_PM_64	425
 #define OMCI_ME_THRESHOLD_DATA_64	426

@@ -257,6 +257,13 @@ void xpon_omci_profile_refresh(struct xpon_omci_ctx *ctx)
 
 	ctx->profile_effective = effective;
 	ctx->profile_quirks = xpon_omci_profile_quirks(effective);
+	ctx->calix_olt = ctx->olt_g.valid &&
+			 (!strncasecmp(ctx->olt_g.vendor_id, "CXNK", 4) ||
+			  omci_field_contains(ctx->olt_g.equipment_id,
+					      XPON_EQUIP_ID_LEN, "CALIX"));
+	if (ctx->calix_olt)
+		ctx->profile_quirks |= OMCI_OLT_QUIRK_ALLOW_SET_CREATE |
+				       OMCI_OLT_QUIRK_IGNORE_UNSUPPORTED_UNI;
 	xpon_omci_profile_sanitize_olt_g(&ctx->olt_g, ctx->profile_quirks);
 
 	if (old_profile != effective)

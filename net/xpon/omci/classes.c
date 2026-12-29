@@ -157,7 +157,7 @@ static const struct omci_me_attr_desc attrs_ext_vlan[] = {
 	{ 3, 2, true, true, false },	/* Input TPID */
 	{ 4, 2, true, true, false },	/* Output TPID */
 	{ 5, 1, true, true, false },	/* Downstream mode */
-	{ 6, 16, true, true, false },	/* Received frame VLAN tagging op table entry */
+	{ 6, 16, true, true, false, true }, /* Received frame VLAN tagging op table entry */
 	{ 7, 2, true, true, true },	/* Associated ME pointer */
 	{ 8, 24, true, true, false },	/* DSCP to P-bit mapping */
 };
@@ -268,6 +268,8 @@ static const struct omci_me_attr_desc attrs_mcast_gem_iwtp[] = {
 	{ 6, 1, true, false, false },	/* Operational state */
 	{ 7, 2, true, true, true },	/* GAL profile pointer */
 	{ 8, 1, true, true, true },	/* Not used 2 */
+	{ 9, 12, true, true, false, true }, /* IPv4 multicast address table */
+	{ 10, 24, true, true, false, true }, /* IPv6 multicast address table */
 };
 
 static const struct omci_me_attr_desc attrs_pq[] = {
@@ -279,6 +281,14 @@ static const struct omci_me_attr_desc attrs_pq[] = {
 	{ 6, 4, true, true, false },	/* Related port */
 	{ 7, 2, true, true, false },	/* Traffic scheduler pointer */
 	{ 8, 1, true, true, false },	/* Weight */
+	{ 9, 2, true, true, false },	/* Back pressure operation */
+	{ 10, 4, true, true, false },	/* Back pressure time */
+	{ 11, 2, true, true, false },	/* Back pressure occur queue threshold */
+	{ 12, 2, true, true, false },	/* Back pressure clear queue threshold */
+	{ 13, 8, true, true, false },	/* Packet drop queue thresholds */
+	{ 14, 2, true, true, false },	/* Packet drop max_p */
+	{ 15, 1, true, true, false },	/* Queue drop w_q */
+	{ 16, 1, true, true, false },	/* Drop precedence colour marking */
 };
 
 static const struct omci_me_attr_desc attrs_sched[] = {
@@ -531,11 +541,11 @@ static const struct omci_me_attr_desc attrs_mac_bridge_port_desig[] = {
 };
 
 static const struct omci_me_attr_desc attrs_mac_bridge_port_filter[] = {
-	{ 1, 8, true, true, false },	/* Mac filter table */
+	{ 1, 8, true, true, false, true }, /* Mac filter table */
 };
 
 static const struct omci_me_attr_desc attrs_mac_bridge_port_table[] = {
-	{ 1, 4, true, false, false },	/* Bridge table */
+	{ 1, 4, true, false, false, true }, /* Bridge table */
 };
 
 static const struct omci_me_attr_desc attrs_mac_bridge_pmhd[] = {
@@ -924,8 +934,8 @@ static const struct omci_me_attr_desc attrs_protection_data[] = {
 };
 
 static const struct omci_me_attr_desc attrs_omci[] = {
-	{ 1, 4, true, false, false },	/* ME type table */
-	{ 2, 4, true, false, false },	/* Message type table */
+	{ 1, 2, true, false, false, true }, /* ME type table */
+	{ 2, 1, true, false, false, true }, /* Message type table */
 };
 
 static const struct omci_me_attr_desc attrs_managed_entity[] = {
@@ -1042,9 +1052,9 @@ static const struct omci_me_attr_desc attrs_mcast_ops_profile[] = {
 	{ 4, 2, true, true, true },	/* Upstream IGMP TCI */
 	{ 5, 1, true, true, true },	/* Upsteam IGMP tag control */
 	{ 6, 4, true, true, true },	/* Upstream IGMP rate */
-	{ 7, 24, true, true, false },	/* Dynamic access control table */
-	{ 8, 24, true, true, false },	/* static access control table */
-	{ 9, 4, true, false, false },	/* Lost groups list table */
+	{ 7, 24, true, true, false, true }, /* Dynamic access control table */
+	{ 8, 24, true, true, false, true }, /* static access control table */
+	{ 9, 10, true, false, false, true }, /* Lost groups list table */
 	{ 10, 1, true, true, true },	/* Robustness */
 	{ 11, 4, true, true, true },	/* Querier IP address */
 	{ 12, 4, true, true, true },	/* Query interval */
@@ -1060,8 +1070,8 @@ static const struct omci_me_attr_desc attrs_mcast_sub_cfg_info[] = {
 	{ 3, 2, true, true, true },	/* Max simultaneous groups */
 	{ 4, 4, true, true, true },	/* Max multicast bandwidth */
 	{ 5, 1, true, true, true },	/* Bandwidth enforcement */
-	{ 6, 20, true, true, false },	/* service package table */
-	{ 7, 22, true, true, false },	/* preview groups table */
+	{ 6, 20, true, true, false, true }, /* service package table */
+	{ 7, 22, true, true, false, true }, /* preview groups table */
 };
 
 static const struct omci_me_attr_desc attrs_mcast_sub_monitor[] = {
@@ -1069,8 +1079,8 @@ static const struct omci_me_attr_desc attrs_mcast_sub_monitor[] = {
 	{ 2, 4, true, false, false },	/* Current multicast bandwidth */
 	{ 3, 4, true, false, false },	/* Join messages counter */
 	{ 4, 4, true, false, false },	/* Bandwidth exceeded counter */
-	{ 5, 4, true, false, false },	/* IPv4 active group table */
-	{ 6, 4, true, false, false },	/* IPv6 active group table */
+	{ 5, 24, true, false, false, true }, /* IPv4 active group table */
+	{ 6, 58, true, false, false, true }, /* IPv6 active group table */
 };
 
 static const struct omci_me_attr_desc attrs_fec_pmhd[] = {
@@ -1158,13 +1168,13 @@ static const struct omci_me_attr_desc attrs_enh_security_ctrl[] = {
 	{ 8, 1, true, true, false },	/* OLT result status */
 	{ 9, 1, true, false, false },	/* ONU authentication state */
 	{ 10, 16, true, false, false },	/* master session key name */
-	{ 11, 18, true, true, false },	/* broadcast key table */
+	{ 11, 18, true, true, false, true }, /* broadcast key table */
 	{ 12, 2, true, false, false },	/* effective key length */
 };
 
 static const struct omci_me_attr_desc attrs_eth_frame_ext_pm[] = {
 	{ 1, 1, true, false, false },	/* interval end time */
-	{ 2, 16, true, false, false },	/* control block */
+	{ 2, 16, true, true, true },	/* control block */
 	{ 3, 4, true, false, false },	/* drop events */
 	{ 4, 4, true, false, false },	/* octets */
 	{ 5, 4, true, false, false },	/* frames */
@@ -1384,9 +1394,9 @@ static const struct omci_me_attr_desc attrs_ctc_ext_mcast[] = {
 	{ 4, 2, true, true, true },	/* Upstream IGMP TCI */
 	{ 5, 1, true, true, true },	/* Upstream IGMP tag control */
 	{ 6, 4, true, true, true },	/* Upstream IGMP rate */
-	{ 7, 30, true, true, false },	/* Dynamic ACL table */
-	{ 8, 30, true, true, false },	/* Static ACL table */
-	{ 9, 16, true, false, false },	/* Lost groups list table */
+	{ 7, 30, true, true, false, true }, /* Dynamic ACL table */
+	{ 8, 30, true, true, false, true }, /* Static ACL table */
+	{ 9, 16, true, false, false, true }, /* Lost groups list table */
 	{ 10, 1, true, true, true },	/* Robustness */
 	{ 11, 16, true, true, false },	/* Querier IP address */
 	{ 12, 4, true, true, true },	/* Querier interval */
@@ -1394,6 +1404,54 @@ static const struct omci_me_attr_desc attrs_ctc_ext_mcast[] = {
 	{ 14, 4, true, true, false },	/* Last member query interval */
 	{ 15, 1, true, true, false },	/* Unauthorized join request */
 	{ 16, 3, true, true, true },	/* Downstream IGMP TCI */
+};
+
+static const struct omci_me_attr_desc attrs_xgpon_ds_pmhd[] = {
+	{ 1, 1, true, false, false },	/* Interval end time */
+	{ 2, 2, true, true, true },	/* Threshold data 1/2 ID */
+	{ 3, 4, true, false, false },	/* PLOAM MIC error count */
+	{ 4, 4, true, false, false },	/* Downstream PLOAM messages count */
+	{ 5, 4, true, false, false },	/* Profile message received */
+	{ 6, 4, true, false, false },	/* Ranging time message received */
+	{ 7, 4, true, false, false },	/* Deactivate ONU-ID message received */
+	{ 8, 4, true, false, false },	/* Disable SN message received */
+	{ 9, 4, true, false, false },	/* Request registration message received */
+	{ 10, 4, true, false, false },	/* Assign alloc-ID message received */
+	{ 11, 4, true, false, false },	/* Key control message received */
+	{ 12, 4, true, false, false },	/* Sleep allow message received */
+	{ 13, 4, true, false, false },	/* Baseline OMCI messages received */
+	{ 14, 4, true, false, false },	/* Extended OMCI messages received */
+	{ 15, 4, true, false, false },	/* Assign ONU-ID message received */
+	{ 16, 4, true, false, false },	/* OMCI MIC error count */
+};
+
+static const struct omci_me_attr_desc attrs_xgpon_us_pmhd[] = {
+	{ 1, 1, true, false, false },	/* Interval end time */
+	{ 2, 2, true, true, true },	/* Threshold data 1/2 ID */
+	{ 3, 4, true, false, false },	/* Upstream PLOAM messages count */
+	{ 4, 4, true, false, false },	/* Serial number ONU message count */
+	{ 5, 4, true, false, false },	/* Registration message count */
+	{ 6, 4, true, false, false },	/* Key report message count */
+	{ 7, 4, true, false, false },	/* Acknowledge message count */
+	{ 8, 4, true, false, false },	/* Sleep request message count */
+};
+
+static const struct omci_me_attr_desc attrs_ipv6_host_cfg[] = {
+	{ 1, 1, true, true, false },	/* IP options */
+	{ 2, 6, true, false, false },	/* MAC address */
+	{ 3, 25, true, true, false },	/* ONU identifier */
+	{ 4, 16, true, false, false },	/* IPv6 link local address */
+	{ 5, 16, true, true, false },	/* IPv6 address */
+	{ 6, 16, true, true, false },	/* Default router */
+	{ 7, 16, true, true, false },	/* Primary DNS */
+	{ 8, 16, true, true, false },	/* Secondary DNS */
+	{ 9, 24, true, false, false, true }, /* Current address table */
+	{ 10, 16, true, false, false, true }, /* Current default router table */
+	{ 11, 16, true, false, false, true }, /* Current DNS table */
+	{ 12, 14, true, false, false },	/* DUID */
+	{ 13, 17, true, true, false, true }, /* On-link prefix */
+	{ 14, 17, true, false, false, true }, /* Current on-link prefix table */
+	{ 15, 2, true, true, false },	/* Relay agent options */
 };
 
 static const struct omci_me_class_desc omci_classes[] = {
@@ -1679,6 +1737,15 @@ static const struct omci_me_class_desc omci_classes[] = {
 	{ OMCI_ME_XGPON_TC_PMHD, "XGPON-TC-PMHD", 0,
 	  OMCI_ME_F_PM,
 	  ARRAY_SIZE(attrs_xgpon_tc_pmhd), attrs_xgpon_tc_pmhd },
+	{ OMCI_ME_XGPON_DS_PMHD, "XGPON-DS-PMHD", 0,
+	  OMCI_ME_F_PM,
+	  ARRAY_SIZE(attrs_xgpon_ds_pmhd), attrs_xgpon_ds_pmhd },
+	{ OMCI_ME_XGPON_US_PMHD, "XGPON-US-PMHD", 0,
+	  OMCI_ME_F_PM,
+	  ARRAY_SIZE(attrs_xgpon_us_pmhd), attrs_xgpon_us_pmhd },
+	{ OMCI_ME_IPV6_HOST_CFG, "IPv6-Host-Config", 0,
+	  0,
+	  ARRAY_SIZE(attrs_ipv6_host_cfg), attrs_ipv6_host_cfg },
 	{ OMCI_ME_MAC_BRIDGE_ICMPV6, "MAC-Bridge-ICMPv6", 0,
 	  0,
 	  ARRAY_SIZE(attrs_mac_bridge_icmpv6), attrs_mac_bridge_icmpv6 },
@@ -1787,4 +1854,29 @@ const struct omci_me_class_desc *omci_find_class_profile(u8 profile, u16 class_i
 		}
 	}
 	return common;
+}
+
+size_t omci_classes_list(u8 profile, u16 *out, size_t max_entries)
+{
+	size_t i, j, count = 0;
+
+	for (i = 0; i < ARRAY_SIZE(omci_classes) && count < max_entries; i++) {
+		const struct omci_me_class_desc *d = &omci_classes[i];
+		bool dup = false;
+
+		if (d->profile_mask &&
+		    (!profile || profile >= 32 ||
+		     !(d->profile_mask & OMCI_PROFILE_BIT(profile))))
+			continue;
+
+		for (j = 0; j < count; j++) {
+			if (out[j] == d->class_id) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup)
+			out[count++] = d->class_id;
+	}
+	return count;
 }
