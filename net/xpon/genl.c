@@ -11,6 +11,7 @@
 #include <linux/kernel.h>
 #include <linux/netlink.h>
 #include <linux/skbuff.h>
+#include <linux/time64.h>
 #include <net/genetlink.h>
 #include <net/netlink.h>
 
@@ -90,6 +91,14 @@ static const struct nla_policy xpon_genl_policy[XPON_ATTR_MAX + 1] = {
 	[XPON_ATTR_ATTR_DATA]		= { .type = NLA_BINARY, .len = 256 },
 	[XPON_ATTR_FALLBACK_KERNEL]	= { .type = NLA_U8 },
 	[XPON_ATTR_VEIP_SLOT]		= { .type = NLA_U8 },
+	[XPON_ATTR_TOD_SUPERFRAME]	= { .type = NLA_U32 },
+	[XPON_ATTR_TOD_SEC]		= { .type = NLA_U64 },
+	[XPON_ATTR_TOD_NSEC]		= { .type = NLA_U32 },
+	[XPON_ATTR_GPON_ALARMS]		= { .type = NLA_U32 },
+	[XPON_ATTR_REBOOT_IMAGE]	= { .type = NLA_U8 },
+	[XPON_ATTR_REBOOT_DEPTH]	= { .type = NLA_U8 },
+	[XPON_ATTR_REPORT_QUEUE_BITMAP]	= { .type = NLA_U8 },
+	[XPON_ATTR_REPORT_MODE]		= { .type = NLA_U8 },
 };
 
 static struct genl_family xpon_genl_family;
@@ -274,6 +283,34 @@ static int xpon_nl_mode_set(struct sk_buff *skb, struct genl_info *info)
 	return ret;
 }
 
+static int xpon_nl_tod_set(struct sk_buff *skb, struct genl_info *info)
+{
+	struct xpon_device *xpon = genl_resolve_dev(info->attrs);
+	struct xpon_tod tod = {};
+	int ret;
+
+	if (!xpon)
+		return -ENODEV;
+	if (!info->attrs[XPON_ATTR_TOD_SEC] ||
+	    !info->attrs[XPON_ATTR_TOD_NSEC]) {
+		xpon_device_put(xpon);
+		return -EINVAL;
+	}
+
+	if (info->attrs[XPON_ATTR_TOD_SUPERFRAME])
+		tod.superframe = nla_get_u32(info->attrs[XPON_ATTR_TOD_SUPERFRAME]);
+	tod.seconds = nla_get_u64(info->attrs[XPON_ATTR_TOD_SEC]);
+	tod.nanoseconds = nla_get_u32(info->attrs[XPON_ATTR_TOD_NSEC]);
+	if (tod.nanoseconds >= NSEC_PER_SEC) {
+		xpon_device_put(xpon);
+		return -EINVAL;
+	}
+
+	ret = xpon_set_tod(xpon, &tod);
+	xpon_device_put(xpon);
+	return ret;
+}
+
 static int xpon_nl_config_get(struct sk_buff *skb, struct genl_info *info)
 {
 	struct xpon_device *xpon = genl_resolve_dev(info->attrs);
@@ -344,11 +381,14 @@ static int fill_state_msg(struct sk_buff *msg, struct xpon_device *xpon,
 			  u32 portid, u32 seq, int flags, u8 cmd, u32 changed)
 {
 	struct xpon_state st;
+	u8 reboot_image, reboot_depth;
 	unsigned long irqflags;
 	void *hdr;
 
 	spin_lock_irqsave(&xpon->state_lock, irqflags);
 	st = xpon->state;
+	reboot_image = xpon->reboot_image;
+	reboot_depth = xpon->reboot_depth;
 	spin_unlock_irqrestore(&xpon->state_lock, irqflags);
 
 	hdr = genlmsg_put(msg, portid, seq, &xpon_genl_family, flags, cmd);
@@ -364,10 +404,16 @@ static int fill_state_msg(struct sk_buff *msg, struct xpon_device *xpon,
 	    nla_put_u8(msg, XPON_ATTR_ADMIN_UP, st.admin_up) ||
 	    nla_put_u8(msg, XPON_ATTR_CARRIER, st.carrier) ||
 	    nla_put_u8(msg, XPON_ATTR_SIGNAL_DETECT, st.signal_detect) ||
-	    nla_put_u8(msg, XPON_ATTR_LOS, st.los))
+	    nla_put_u8(msg, XPON_ATTR_LOS, st.los) ||
+	    nla_put_u8(msg, XPON_ATTR_ROGUE_ONU, st.rogue_onu) ||
+	    nla_put_u32(msg, XPON_ATTR_GPON_ALARMS, st.gpon_alarms))
 		goto err;
 
 	if (changed && nla_put_u32(msg, XPON_ATTR_CHANGED, changed))
+		goto err;
+	if ((changed & XPON_EVENT_REBOOT) &&
+	    (nla_put_u8(msg, XPON_ATTR_REBOOT_IMAGE, reboot_image) ||
+	     nla_put_u8(msg, XPON_ATTR_REBOOT_DEPTH, reboot_depth)))
 		goto err;
 
 	genlmsg_end(msg, hdr);
@@ -717,35 +763,49 @@ static int xpon_nl_link_dump(struct sk_buff *skb, struct netlink_callback *cb)
 	if (!xpon)
 		return 0;
 
-	mutex_lock(&xpon->prov_lock);
 	for (i = cb->args[0]; i < XPON_MAX_LLIDS_SW; i++) {
-		struct xpon_llid_info *l = &xpon->llids[i];
+		struct xpon_llid_info snap;
+		struct xpon_port_stats st = {};
 		void *hdr;
 
-		if (!l->link_id)
+		mutex_lock(&xpon->prov_lock);
+		snap = xpon->llids[i];
+		mutex_unlock(&xpon->prov_lock);
+
+		if (!snap.link_id)
 			continue;
 		hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
 				  cb->nlh->nlmsg_seq, &xpon_genl_family,
 				  NLM_F_MULTI, XPON_CMD_LINK_GET);
 		if (!hdr)
 			break;
+		if (xpon->ops->get_llid_stats)
+			xpon->ops->get_llid_stats(xpon, snap.link_id, &st);
 		if (put_dev_ident(skb, xpon) ||
-		    nla_put_u32(skb, XPON_ATTR_LINK_ID, l->link_id) ||
-		    nla_put_u16(skb, XPON_ATTR_WIRE_ID, l->llid) ||
-		    nla_put(skb, XPON_ATTR_MAC_ADDR, ETH_ALEN, l->mac_addr) ||
-		    nla_put_u8(skb, XPON_ATTR_LINK_STATE, l->state) ||
-		    nla_put_u8(skb, XPON_ATTR_ENABLED, l->admin_enabled) ||
-		    nla_put_u32(skb, XPON_ATTR_RTT_TQ, l->rtt_tq) ||
-		    nla_put_u32(skb, XPON_ATTR_TIME_DRIFT, l->time_drift) ||
-		    nla_put_u8(skb, XPON_ATTR_CRYPTO_STATE, l->crypto.status) ||
-		    nla_put_u8(skb, XPON_ATTR_CRYPTO_MODE, l->crypto.mode)) {
+		    nla_put_u32(skb, XPON_ATTR_LINK_ID, snap.link_id) ||
+		    nla_put_u16(skb, XPON_ATTR_WIRE_ID, snap.llid) ||
+		    nla_put(skb, XPON_ATTR_MAC_ADDR, ETH_ALEN, snap.mac_addr) ||
+		    nla_put_u8(skb, XPON_ATTR_LINK_STATE, snap.state) ||
+		    nla_put_u8(skb, XPON_ATTR_ENABLED, snap.admin_enabled) ||
+		    nla_put_u32(skb, XPON_ATTR_RTT_TQ, snap.rtt_tq) ||
+		    nla_put_u32(skb, XPON_ATTR_TIME_DRIFT, snap.time_drift) ||
+		    nla_put_u8(skb, XPON_ATTR_CRYPTO_STATE, snap.crypto.status) ||
+		    nla_put_u8(skb, XPON_ATTR_CRYPTO_MODE, snap.crypto.mode) ||
+		    (st.valid &&
+		     (nla_put_u64_64bit(skb, XPON_ATTR_RX_PACKETS,
+					st.rx_packets, XPON_ATTR_PAD) ||
+		      nla_put_u64_64bit(skb, XPON_ATTR_RX_BYTES,
+					st.rx_bytes, XPON_ATTR_PAD) ||
+		      nla_put_u64_64bit(skb, XPON_ATTR_TX_PACKETS,
+					st.tx_packets, XPON_ATTR_PAD) ||
+		      nla_put_u64_64bit(skb, XPON_ATTR_TX_BYTES,
+					st.tx_bytes, XPON_ATTR_PAD)))) {
 			genlmsg_cancel(skb, hdr);
 			break;
 		}
 		genlmsg_end(skb, hdr);
 		cb->args[0] = i + 1;
 	}
-	mutex_unlock(&xpon->prov_lock);
 	xpon_device_put(xpon);
 	return skb->len;
 }
@@ -808,7 +868,9 @@ static int xpon_nl_report_get(struct sk_buff *skb, struct genl_info *info)
 	    nla_put_u8(msg, XPON_ATTR_REPORT_SETS, cfg.sets) ||
 	    nla_put_u8(msg, XPON_ATTR_REPORT_SET, cfg.set) ||
 	    nla_put_u8(msg, XPON_ATTR_QUEUE, cfg.queue) ||
-	    nla_put_u32(msg, XPON_ATTR_THRESHOLD_TQ, cfg.threshold_tq)) {
+	    nla_put_u32(msg, XPON_ATTR_THRESHOLD_TQ, cfg.threshold_tq) ||
+	    nla_put_u8(msg, XPON_ATTR_REPORT_QUEUE_BITMAP, cfg.queue_bitmap) ||
+	    nla_put_u8(msg, XPON_ATTR_REPORT_MODE, cfg.report_mode)) {
 		nlmsg_free(msg);
 		xpon_device_put(xpon);
 		return -EMSGSIZE;
@@ -841,6 +903,15 @@ static int xpon_nl_report_set(struct sk_buff *skb, struct genl_info *info)
 		cfg.queue = nla_get_u8(info->attrs[XPON_ATTR_QUEUE]);
 	if (info->attrs[XPON_ATTR_THRESHOLD_TQ])
 		cfg.threshold_tq = nla_get_u32(info->attrs[XPON_ATTR_THRESHOLD_TQ]);
+	if (info->attrs[XPON_ATTR_REPORT_QUEUE_BITMAP])
+		cfg.queue_bitmap = nla_get_u8(info->attrs[XPON_ATTR_REPORT_QUEUE_BITMAP]);
+	if (info->attrs[XPON_ATTR_REPORT_MODE]) {
+		cfg.report_mode = nla_get_u8(info->attrs[XPON_ATTR_REPORT_MODE]);
+		if (cfg.report_mode > XPON_REPORT_MODE_QL_MULTI_SET) {
+			xpon_device_put(xpon);
+			return -EINVAL;
+		}
+	}
 
 	ret = xpon->ops->set_report(xpon, link_id, &cfg);
 	xpon_device_put(xpon);
@@ -1415,6 +1486,7 @@ static const struct genl_ops xpon_genl_ops[] = {
 	{ .cmd = XPON_CMD_MODE_SET, .doit = xpon_nl_mode_set, .flags = GENL_ADMIN_PERM },
 	{ .cmd = XPON_CMD_CONFIG_GET, .doit = xpon_nl_config_get },
 	{ .cmd = XPON_CMD_CONFIG_SET, .doit = xpon_nl_config_set, .flags = GENL_ADMIN_PERM },
+	{ .cmd = XPON_CMD_TOD_SET, .doit = xpon_nl_tod_set, .flags = GENL_ADMIN_PERM },
 	{ .cmd = XPON_CMD_STATE_GET, .doit = xpon_nl_state_get },
 	{ .cmd = XPON_CMD_HW_STATUS_GET, .doit = xpon_nl_hw_status_get },
 	{ .cmd = XPON_CMD_TELEMETRY_GET, .doit = xpon_nl_telemetry_get },

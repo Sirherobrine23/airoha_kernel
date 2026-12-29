@@ -234,6 +234,8 @@ struct xpon_device {
 	spinlock_t state_lock;
 	struct xpon_state state;
 	bool omci_operational;
+	u8 reboot_image;
+	u8 reboot_depth;
 	u32 active_rules;
 	u32 pending_events;
 	struct work_struct notify_work;
@@ -288,6 +290,9 @@ void xpon_refresh_optical_signal(struct xpon_device *xpon);
 void xpon_set_omci_operational(struct xpon_device *xpon, bool operational);
 void xpon_set_active_rules(struct xpon_device *xpon, u32 count);
 struct bob_device *xpon_active_bob(struct xpon_device *xpon);
+struct xpon_phy *xpon_get_phy_ref(struct xpon_device *xpon);
+struct bob_device *xpon_get_active_bob_ref(struct xpon_device *xpon);
+int xpon_clear_rogue_onu(struct xpon_device *xpon);
 bool xpon_mode_is_itu(struct xpon_device *xpon);
 bool xpon_mode_is_ieee(struct xpon_device *xpon);
 const char *xpon_readiness_name(enum xpon_hw_readiness r);
@@ -387,6 +392,7 @@ void xpon_ploam_cleanup(struct xpon_device *xpon);
 void xpon_ploam_start(struct xpon_device *xpon, bool is_xgs);
 void xpon_ploam_stop(struct xpon_device *xpon);
 void xpon_ploam_serial_set(struct xpon_device *xpon);
+void xpon_ploam_set_rogue(struct xpon_device *xpon, bool rogue);
 void xpon_ploam_get_status(struct xpon_device *xpon,
 			   struct xpon_ploam_status *st);
 

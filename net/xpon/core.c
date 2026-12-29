@@ -17,6 +17,7 @@
 #include <linux/property.h>
 #include <linux/rtnetlink.h>
 #include <linux/slab.h>
+#include <linux/time64.h>
 #include <net/xpon.h>
 #include <net/xpon/diag.h>
 
@@ -435,6 +436,51 @@ struct bob_device *xpon_active_bob(struct xpon_device *xpon)
 	return NULL;
 }
 
+struct xpon_phy *xpon_get_phy_ref(struct xpon_device *xpon)
+{
+	struct xpon_phy *phy;
+	unsigned long flags;
+
+	if (!xpon)
+		return NULL;
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	phy = xpon->phy ? xpon_phy_get(xpon->phy) : NULL;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+	return phy;
+}
+
+struct bob_device *xpon_get_active_bob_ref(struct xpon_device *xpon)
+{
+	struct bob_device *bob = NULL;
+	unsigned long flags;
+	u16 i;
+
+	if (!xpon)
+		return NULL;
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	if (xpon->bobs) {
+		for (i = 0; i < xpon->num_bobs; i++) {
+			if (xpon->bobs[i] && xpon->bobs[i]->active &&
+			    xpon->bobs[i]->bob) {
+				bob = bob_get(xpon->bobs[i]->bob);
+				break;
+			}
+		}
+		if (!bob) {
+			for (i = 0; i < xpon->num_bobs; i++) {
+				if (xpon->bobs[i] && xpon->bobs[i]->bob) {
+					bob = bob_get(xpon->bobs[i]->bob);
+					break;
+				}
+			}
+		}
+	}
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+	return bob;
+}
+
 /* Recompute effective modes = MAC ∩ PHY ∩ (union of ready BoBs). Caller holds mode_lock. */
 static void xpon_recompute_modes_locked(struct xpon_device *xpon)
 {
@@ -483,6 +529,8 @@ static enum xpon_hw_readiness xpon_compute_readiness_locked(struct xpon_device *
 	u16 i;
 	bool any_bob_attached = false, any_bob_ready = false;
 
+	if (READ_ONCE(xpon->state.rogue_onu))
+		return XPON_HW_FAULTED;
 	if (!xpon->netlink || !xpon->netlink->netdev)
 		return XPON_HW_WAIT_NETDEV;
 	if (xpon->phy_fwnode && !xpon->phy)
@@ -560,6 +608,8 @@ static int xpon_hw_start_locked(struct xpon_device *xpon)
 
 	if (xpon->hw_started)
 		return 0;
+	if (READ_ONCE(xpon->state.rogue_onu))
+		return -EPERM;
 
 	spin_lock_irqsave(&xpon->state_lock, flags);
 	mode = xpon->state.mode;
@@ -580,8 +630,10 @@ static int xpon_hw_start_locked(struct xpon_device *xpon)
 
 	/* 1. Select & configure BoB (if present) */
 	bob = xpon_optical_select_bob(xpon, &mode);
+	spin_lock_irqsave(&xpon->state_lock, flags);
 	for (i = 0; i < xpon->num_bobs; i++)
 		xpon->bobs[i]->active = (xpon->bobs[i]->bob == bob && bob != NULL);
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
 
 	if (bob) {
 		bob_tx_enable(bob, false);
@@ -696,8 +748,8 @@ static void xpon_reconcile_work(struct work_struct *work)
 	next_r = xpon_compute_readiness_locked(xpon);
 	want_up = xpon->netlink && xpon->netlink->admin_up;
 
-	if (next_r < XPON_HW_READY) {
-		/* A required dependency disappeared: stop gracefully without crashing */
+	if (next_r < XPON_HW_READY || next_r == XPON_HW_FAULTED) {
+		/* A required dependency disappeared or faulted: stop gracefully */
 		xpon_hw_stop_locked(xpon);
 	} else if (want_up && !xpon->hw_started) {
 		ret = xpon_hw_start_locked(xpon);
@@ -775,9 +827,10 @@ int xpon_set_mode(struct xpon_device *xpon, const struct xpon_link_mode *mode)
 	xpon->mode_selected = true;
 
 	next_r = xpon_compute_readiness_locked(xpon);
-	want_start = was_started ||
-		     (xpon->netlink && xpon->netlink->admin_up &&
-		      next_r >= XPON_HW_READY);
+	want_start = next_r != XPON_HW_FAULTED &&
+		     (was_started ||
+		      (xpon->netlink && xpon->netlink->admin_up &&
+		       next_r >= XPON_HW_READY));
 
 	if (want_start) {
 		ret = xpon_hw_start_locked(xpon);
@@ -807,6 +860,10 @@ int xpon_set_mode(struct xpon_device *xpon, const struct xpon_link_mode *mode)
 		spin_lock_irqsave(&xpon->state_lock, flags);
 		xpon->state.readiness = next_r;
 		spin_unlock_irqrestore(&xpon->state_lock, flags);
+	} else if (was_started) {
+		spin_lock_irqsave(&xpon->state_lock, flags);
+		xpon->state.readiness = next_r;
+		spin_unlock_irqrestore(&xpon->state_lock, flags);
 	}
 	mutex_unlock(&xpon->mode_lock);
 
@@ -821,7 +878,11 @@ static void xpon_phy_attached(void *priv, struct xpon_phy *phy)
 
 	mutex_lock(&xpon->mode_lock);
 	if (!READ_ONCE(xpon->unregistering)) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&xpon->state_lock, flags);
 		xpon->phy = xpon_phy_get(phy);
+		spin_unlock_irqrestore(&xpon->state_lock, flags);
 		xpon_sysfs_refresh_links(xpon);
 	}
 	mutex_unlock(&xpon->mode_lock);
@@ -883,7 +944,26 @@ void xpon_refresh_optical_signal(struct xpon_device *xpon)
 static void xpon_phy_event_cb(void *priv, struct xpon_phy *phy, u32 events,
 			      const struct xpon_phy_status *st)
 {
-	xpon_update_optical_signal(priv, st);
+	struct xpon_device *xpon = priv;
+	struct xpon_phy_status pst = {};
+
+	if (events & XPON_PHY_EVENT_ROGUE_ONU) {
+		bool rogue = false;
+
+		if (!st && !xpon_phy_get_status(phy, &pst))
+			st = &pst;
+		/*
+		 * Keep rogue unchanged (default false) on failed status reads:
+		 * never falsely latch rogue on an I/O error, nor clear an
+		 * active latch without hardware confirmation.
+		 */
+		if (st && (st->valid & XPON_PHY_STATUS_F_ROGUE_ONU)) {
+			rogue = st->rogue_onu;
+			xpon_report_rogue_onu(xpon, rogue);
+		}
+	}
+
+	xpon_update_optical_signal(xpon, st);
 }
 
 static void xpon_phy_detaching(void *priv, struct xpon_phy *phy)
@@ -893,9 +973,13 @@ static void xpon_phy_detaching(void *priv, struct xpon_phy *phy)
 
 	mutex_lock(&xpon->mode_lock);
 	if (xpon->phy == phy) {
+		unsigned long flags;
+
 		xpon_hw_stop_locked(xpon);
+		spin_lock_irqsave(&xpon->state_lock, flags);
 		old = xpon->phy;
 		xpon->phy = NULL;
+		spin_unlock_irqrestore(&xpon->state_lock, flags);
 		xpon_sysfs_refresh_links(xpon);
 	}
 	mutex_unlock(&xpon->mode_lock);
@@ -1185,6 +1269,12 @@ static void xpon_regwd_work(struct work_struct *work)
 	if (READ_ONCE(xpon->unregistering))
 		return;
 
+	if (!xpon_mode_is_itu(xpon) || READ_ONCE(xpon->state.rogue_onu)) {
+		xpon->regwd_stuck_s = 0;
+		xpon->regwd_retry = false;
+		goto again;
+	}
+
 	spin_lock_irqsave(&xpon->state_lock, flags);
 	reg = xpon->state.registration;
 	los = xpon->state.los;
@@ -1203,22 +1293,25 @@ static void xpon_regwd_work(struct work_struct *work)
 		xpon->regwd_stuck_s = 0;
 		xpon->regwd_limit_s = XPON_REGWD_MIN_S;
 	} else if (!READ_ONCE(xpon->hw_started) || los ||
-		   reg == XPON_REGISTRATION_EMERGENCY_STOP ||
-		   !xpon_mode_is_itu(xpon)) {
+		   reg == XPON_REGISTRATION_EMERGENCY_STOP) {
 		xpon->regwd_stuck_s = 0;
 	} else {
 		xpon->regwd_stuck_s += XPON_REGWD_POLL_S;
 	}
 
 	if (xpon->regwd_stuck_s >= xpon->regwd_limit_s) {
+		int ret;
+
 		mutex_lock(&xpon->mode_lock);
-		/* it may have registered or been stopped while we waited */
+		/* it may have registered, switched mode, faulted or stopped while we waited */
 		spin_lock_irqsave(&xpon->state_lock, flags);
 		reg = xpon->state.registration;
 		los = xpon->state.los;
 		spin_unlock_irqrestore(&xpon->state_lock, flags);
 		xpon->regwd_stuck_s = 0;
 		if (!xpon->hw_started || READ_ONCE(xpon->unregistering) || los ||
+		    !xpon_mode_is_itu(xpon) ||
+		    READ_ONCE(xpon->state.rogue_onu) ||
 		    reg == XPON_REGISTRATION_OPERATIONAL ||
 		    reg == XPON_REGISTRATION_EMERGENCY_STOP) {
 			mutex_unlock(&xpon->mode_lock);
@@ -1234,10 +1327,16 @@ static void xpon_regwd_work(struct work_struct *work)
 		xpon->regwd_restarts++;
 
 		xpon_hw_stop_locked(xpon);
-		if (xpon_hw_start_locked(xpon)) {
+		ret = xpon_hw_start_locked(xpon);
+		if (ret == -EPERM) {
+			dev_warn(xpon->parent,
+				 "xpon%u: PON restart blocked (%d), stopping retries\n",
+				 xpon->id, ret);
+			xpon->regwd_retry = false;
+		} else if (ret) {
 			dev_err(xpon->parent,
-				"xpon%u: PON restart failed, retrying every %u s\n",
-				xpon->id, XPON_REGWD_POLL_S);
+				"xpon%u: PON restart failed (%d), retrying every %u s\n",
+				xpon->id, ret, XPON_REGWD_POLL_S);
 			xpon->regwd_retry = true;
 		}
 		mutex_unlock(&xpon->mode_lock);
@@ -1290,6 +1389,232 @@ void xpon_report_dying_gasp(struct xpon_device *xpon)
 	queue_work(system_highpri_wq, &xpon->dying_gasp_work);
 }
 EXPORT_SYMBOL_GPL(xpon_report_dying_gasp);
+
+void xpon_report_alarms(struct xpon_device *xpon, u32 alarms, u32 mask)
+{
+	unsigned long flags;
+	u32 prev, next;
+
+	if (!xpon || READ_ONCE(xpon->unregistering))
+		return;
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	prev = xpon->state.gpon_alarms;
+	next = (prev & ~mask) | (alarms & mask);
+	xpon->state.gpon_alarms = next;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+	if (prev != next)
+		xpon_queue_event(xpon, XPON_EVENT_ALARM);
+}
+EXPORT_SYMBOL_GPL(xpon_report_alarms);
+
+void xpon_report_rogue_onu(struct xpon_device *xpon, bool rogue)
+{
+	struct xpon_phy *phy;
+	struct bob_device *bob;
+	unsigned long flags;
+	bool changed;
+
+	if (!xpon || READ_ONCE(xpon->unregistering))
+		return;
+
+	mutex_lock(&xpon->mode_lock);
+	phy = xpon_get_phy_ref(xpon);
+	bob = xpon_get_active_bob_ref(xpon);
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	changed = xpon->state.rogue_onu != rogue;
+	xpon->state.rogue_onu = rogue;
+	if (rogue) {
+		xpon->state.gpon_alarms |= XPON_GPON_ALARM_ROGUE;
+		xpon->state.readiness = XPON_HW_FAULTED;
+	} else {
+		xpon->state.gpon_alarms &= ~XPON_GPON_ALARM_ROGUE;
+	}
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+	/*
+	 * Notify PLOAM FSM before silencing PHY/BoB TX so GPON O5 can transmit
+	 * its PEE indication while the transmitter is still enabled.
+	 */
+	if (changed && xpon_mode_is_itu(xpon))
+		xpon_ploam_set_rogue(xpon, rogue);
+
+	if (rogue) {
+		if (phy)
+			xpon_phy_set_tx_enable(phy, false);
+		if (bob)
+			bob_tx_enable(bob, false);
+	}
+
+	xpon_phy_put(phy);
+	bob_put(bob);
+	mutex_unlock(&xpon->mode_lock);
+
+	if (rogue && changed)
+		dev_err(xpon->parent,
+			"xpon%u: rogue ONU detected, TX disabled and reactivation blocked\n",
+			xpon->id);
+
+	xpon_schedule_reconcile(xpon);
+	xpon_queue_event(xpon, XPON_EVENT_OPTICAL | XPON_EVENT_ALARM |
+			       XPON_EVENT_READINESS);
+}
+EXPORT_SYMBOL_GPL(xpon_report_rogue_onu);
+
+int xpon_clear_rogue_onu(struct xpon_device *xpon)
+{
+	struct bob_device *bob;
+	struct bob_state bs = {};
+	enum xpon_hw_readiness next_r;
+	unsigned long flags;
+	bool was_rogue;
+	int ret;
+
+	if (!xpon)
+		return -EINVAL;
+
+	mutex_lock(&xpon->mode_lock);
+	if (READ_ONCE(xpon->unregistering)) {
+		mutex_unlock(&xpon->mode_lock);
+		return -ENODEV;
+	}
+
+	was_rogue = READ_ONCE(xpon->state.rogue_onu);
+	if (was_rogue && xpon->hw_started)
+		xpon_hw_stop_locked(xpon);
+
+	bob = xpon_get_active_bob_ref(xpon);
+	if (bob) {
+		ret = bob_get_state(bob, &bs);
+		if (!ret && (bs.valid & BOB_STATE_F_ROGUE_ONU) && bs.rogue_onu) {
+			ret = bob_tx_rearm(bob);
+			if (ret && ret != -EOPNOTSUPP) {
+				bob_put(bob);
+				mutex_unlock(&xpon->mode_lock);
+				return ret;
+			}
+			memset(&bs, 0, sizeof(bs));
+			ret = bob_get_state(bob, &bs);
+			if (!ret && (bs.valid & BOB_STATE_F_ROGUE_ONU) &&
+			    bs.rogue_onu) {
+				bob_put(bob);
+				mutex_unlock(&xpon->mode_lock);
+				return -EBUSY;
+			}
+		}
+		bob_put(bob);
+	}
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	xpon->state.rogue_onu = false;
+	xpon->state.gpon_alarms &= ~XPON_GPON_ALARM_ROGUE;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+	next_r = xpon_compute_readiness_locked(xpon);
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	xpon->state.readiness = next_r;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+	xpon_ploam_set_rogue(xpon, false);
+	mutex_unlock(&xpon->mode_lock);
+
+	if (was_rogue)
+		dev_info(xpon->parent,
+			 "xpon%u: rogue ONU fault cleared, scheduling recovery\n",
+			 xpon->id);
+
+	xpon_schedule_reconcile(xpon);
+	xpon_queue_event(xpon, XPON_EVENT_OPTICAL | XPON_EVENT_ALARM |
+			       XPON_EVENT_READINESS);
+	return 0;
+}
+
+void xpon_report_reboot(struct xpon_device *xpon, u8 image, u8 depth)
+{
+	unsigned long flags;
+
+	if (!xpon || READ_ONCE(xpon->unregistering))
+		return;
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	xpon->reboot_image = image;
+	xpon->reboot_depth = depth;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+	xpon_queue_event(xpon, XPON_EVENT_REBOOT);
+}
+EXPORT_SYMBOL_GPL(xpon_report_reboot);
+
+int xpon_set_tod(struct xpon_device *xpon, const struct xpon_tod *tod)
+{
+	if (!xpon || !tod || tod->nanoseconds >= NSEC_PER_SEC)
+		return -EINVAL;
+	if (!xpon->ops->set_tod)
+		return -EOPNOTSUPP;
+
+	return xpon->ops->set_tod(xpon, tod);
+}
+EXPORT_SYMBOL_GPL(xpon_set_tod);
+
+int xpon_tcont_set_qos(struct xpon_device *xpon, const struct xpon_tcont_qos *qos)
+{
+	if (!xpon || !qos)
+		return -EINVAL;
+	if (xpon->ops->set_tcont_qos)
+		return xpon->ops->set_tcont_qos(xpon, qos);
+	if (xpon->netlink && xpon->netlink->ops->set_tcont_qos)
+		return xpon->netlink->ops->set_tcont_qos(xpon->netlink->netdev,
+							 qos);
+	return -EOPNOTSUPP;
+}
+EXPORT_SYMBOL_GPL(xpon_tcont_set_qos);
+
+int xpon_set_tcont_qos(struct xpon_device *xpon, const struct xpon_tcont_qos *qos)
+{
+	return xpon_tcont_set_qos(xpon, qos);
+}
+EXPORT_SYMBOL_GPL(xpon_set_tcont_qos);
+
+int xpon_set_tcont_trtcm(struct xpon_device *xpon,
+			 const struct xpon_tcont_trtcm *trtcm)
+{
+	if (!xpon || !trtcm)
+		return -EINVAL;
+	if (xpon->ops->set_tcont_trtcm)
+		return xpon->ops->set_tcont_trtcm(xpon, trtcm);
+	if (xpon->netlink && xpon->netlink->ops->set_tcont_trtcm)
+		return xpon->netlink->ops->set_tcont_trtcm(xpon->netlink->netdev,
+							   trtcm);
+	return -EOPNOTSUPP;
+}
+EXPORT_SYMBOL_GPL(xpon_set_tcont_trtcm);
+
+int xpon_set_broadcast_key(struct xpon_device *xpon, u8 key_index,
+			   const u8 *key, size_t len, bool valid)
+{
+	if (!xpon)
+		return -EINVAL;
+	if (!xpon->ops->set_broadcast_key)
+		return -EOPNOTSUPP;
+	return xpon->ops->set_broadcast_key(xpon, key_index, key, len, valid);
+}
+EXPORT_SYMBOL_GPL(xpon_set_broadcast_key);
+
+int xpon_queue_set_drop(struct xpon_device *xpon,
+			const struct xpon_queue_drop_cfg *cfg)
+{
+	if (!xpon || !cfg)
+		return -EINVAL;
+	if (xpon->ops->set_queue_drop)
+		return xpon->ops->set_queue_drop(xpon, cfg);
+	if (xpon->netlink && xpon->netlink->ops->set_queue_drop)
+		return xpon->netlink->ops->set_queue_drop(xpon->netlink->netdev,
+							  cfg);
+	return -EOPNOTSUPP;
+}
+EXPORT_SYMBOL_GPL(xpon_queue_set_drop);
 
 void xpon_report_event(struct xpon_device *xpon, u32 events)
 {
@@ -1442,8 +1767,14 @@ void xpon_device_unregister(struct xpon_device *xpon)
 	mutex_lock(&xpon->mode_lock);
 	xpon_hw_stop_locked(xpon);
 	if (xpon->phy) {
-		xpon_phy_put(xpon->phy);
+		struct xpon_phy *old;
+		unsigned long flags;
+
+		spin_lock_irqsave(&xpon->state_lock, flags);
+		old = xpon->phy;
 		xpon->phy = NULL;
+		spin_unlock_irqrestore(&xpon->state_lock, flags);
+		xpon_phy_put(old);
 	}
 	mutex_unlock(&xpon->mode_lock);
 

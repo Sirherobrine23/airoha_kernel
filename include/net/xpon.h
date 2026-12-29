@@ -38,6 +38,23 @@ struct xpon_ploam_hw_ops;
 #define XPON_EVENT_OMCI			BIT(11)
 #define XPON_EVENT_OAM			BIT(12)
 #define XPON_EVENT_CONFIG		BIT(13)
+#define XPON_EVENT_ALARM		BIT(14)
+#define XPON_EVENT_REBOOT		BIT(15)
+
+/* GPON / XGS-PON TC layer alarm flags (XPON_ATTR_GPON_ALARMS) */
+#define XPON_GPON_ALARM_LOS		BIT(0)
+#define XPON_GPON_ALARM_LOF		BIT(1)
+#define XPON_GPON_ALARM_LCDG		BIT(2)
+#define XPON_GPON_ALARM_SF		BIT(3)
+#define XPON_GPON_ALARM_SD		BIT(4)
+#define XPON_GPON_ALARM_RDI		BIT(5)
+#define XPON_GPON_ALARM_SUF		BIT(6)
+#define XPON_GPON_ALARM_MEM		BIT(7)
+#define XPON_GPON_ALARM_DACT		BIT(8)
+#define XPON_GPON_ALARM_DIS		BIT(9)
+#define XPON_GPON_ALARM_MIS		BIT(10)
+#define XPON_GPON_ALARM_PEE		BIT(11)
+#define XPON_GPON_ALARM_ROGUE		BIT(12)
 
 /* MAC capabilities */
 #define XPON_MAC_CAP_HW_MIC		BIT(0)
@@ -49,6 +66,11 @@ struct xpon_ploam_hw_ops;
 #define XPON_MAC_CAP_REPORT		BIT(6)
 #define XPON_MAC_CAP_LINK_ADMIN		BIT(7)
 #define XPON_MAC_CAP_SUPERFRAME		BIT(8)
+#define XPON_MAC_CAP_AES128		BIT(9)
+#define XPON_MAC_CAP_QOS_TRTCM		BIT(10)
+#define XPON_MAC_CAP_LOOPBACK		BIT(11)
+#define XPON_MAC_CAP_HOLDOVER		BIT(12)
+#define XPON_MAC_CAP_BC_KEY		BIT(13)
 
 /* Control frame flags */
 #define XPON_CTRL_F_MIC_PRESENT		BIT(0)
@@ -188,11 +210,59 @@ struct xpon_llid_info {
 	u64 tx_oam;
 };
 
+enum xpon_report_mode {
+	XPON_REPORT_MODE_DEFAULT = 0,
+	XPON_REPORT_MODE_QL_FIXED,
+	XPON_REPORT_MODE_QL_MULTI_SET,
+};
+
 struct xpon_report_config {
 	u32 threshold_tq;
 	u8 sets;
 	u8 set;
 	u8 queue;
+	u8 queue_bitmap;
+	u8 report_mode;		/* enum xpon_report_mode */
+};
+
+enum xpon_qos_sched_mode {
+	XPON_QOS_SCHED_SP = 0,
+	XPON_QOS_SCHED_WRR,
+	XPON_QOS_SCHED_SP_WRR,
+};
+
+struct xpon_tcont_qos {
+	u16 hw_slot;
+	u16 alloc_id;
+	u8 mode;		/* enum xpon_qos_sched_mode */
+	u8 sp_queues;		/* strict-priority queue count in SP_WRR */
+	u8 weights[8];		/* WRR weights per queue (0..7) */
+	u32 cir_kbps;		/* Committed Information Rate (0 = unlimited) */
+	u32 pir_kbps;		/* Peak Information Rate (0 = unlimited) */
+	u32 cbs_bytes;		/* Committed Burst Size */
+	u32 pbs_bytes;		/* Peak Burst Size */
+	u8 colour_mode;		/* 0 = colour-blind, 1 = colour-aware */
+};
+
+struct xpon_tcont_trtcm {
+	u16 hw_slot;
+	u16 alloc_id;
+	u32 cir_kbps;		/* Committed Information Rate (0 = unlimited) */
+	u32 pir_kbps;		/* Peak Information Rate (0 = unlimited) */
+	u32 cbs_bytes;		/* Committed Burst Size */
+	u32 pbs_bytes;		/* Peak Burst Size */
+	u8 colour_mode;		/* 0 = colour-blind, 1 = colour-aware */
+};
+
+struct xpon_queue_drop_cfg {
+	u16 hw_slot;
+	u8 queue;
+	bool enable;
+	u32 green_min_bytes;
+	u32 green_max_bytes;
+	u32 yellow_min_bytes;
+	u32 yellow_max_bytes;
+	u8 drop_prob;		/* 0..100% */
 };
 
 struct xpon_endpoint_config {
@@ -281,6 +351,8 @@ struct xpon_state {
 	bool dormant;
 	bool signal_detect;
 	bool los;
+	bool rogue_onu;
+	u32 gpon_alarms;
 };
 
 struct xpon_mac_limits {
@@ -312,19 +384,34 @@ struct xpon_mac_ops {
 			    const struct xpon_identity *id);
 	int (*set_tod)(struct xpon_device *xpon, const struct xpon_tod *tod);
 	int (*send_dying_gasp)(struct xpon_device *xpon);
+	int (*set_dying_gasp_hw)(struct xpon_device *xpon, bool enable);
 	int (*set_tx_pause)(struct xpon_device *xpon, bool pause);
+	int (*set_holdover)(struct xpon_device *xpon, bool enable, u32 time_ms);
+	int (*set_msk)(struct xpon_device *xpon, const u8 *msk, size_t len);
 
 	int (*set_tcont)(struct xpon_device *xpon, u16 hw_slot,
 			 u16 alloc_id, bool valid);
+	int (*set_tcont_qos)(struct xpon_device *xpon,
+			     const struct xpon_tcont_qos *qos);
+	int (*set_tcont_trtcm)(struct xpon_device *xpon,
+			       const struct xpon_tcont_trtcm *trtcm);
+	int (*set_queue_drop)(struct xpon_device *xpon,
+			      const struct xpon_queue_drop_cfg *cfg);
 	int (*set_gem)(struct xpon_device *xpon, const struct xpon_gem_info *gem,
 		       bool valid);
 	int (*set_omcc)(struct xpon_device *xpon, u16 gem_port_id, bool valid);
 
 	int (*set_llid_admin)(struct xpon_device *xpon, u16 link_id, bool enable);
+	int (*set_llid_mac)(struct xpon_device *xpon, u16 link_id,
+			    const u8 *mac_addr);
+	int (*set_llid_loopback)(struct xpon_device *xpon, u16 link_id,
+				 bool enable);
 	int (*set_llid_key)(struct xpon_device *xpon, u16 link_id, u8 index,
 			    const u8 *key, size_t len);
 	int (*get_llid_fec)(struct xpon_device *xpon, u16 link_id, bool *enable);
 	int (*set_llid_fec)(struct xpon_device *xpon, u16 link_id, bool enable);
+	int (*get_llid_stats)(struct xpon_device *xpon, u16 link_id,
+			      struct xpon_port_stats *stats);
 	int (*get_report)(struct xpon_device *xpon, u16 link_id,
 			  struct xpon_report_config *cfg);
 	int (*set_report)(struct xpon_device *xpon, u16 link_id,
@@ -332,6 +419,8 @@ struct xpon_mac_ops {
 
 	int (*set_port_crypto)(struct xpon_device *xpon,
 			       const struct xpon_crypto_port_info *cfg);
+	int (*set_broadcast_key)(struct xpon_device *xpon, u8 key_index,
+				 const u8 *key, size_t len, bool valid);
 
 	int (*resolve_endpoint)(struct xpon_device *xpon,
 				struct xpon_endpoint_config *ep);
@@ -365,6 +454,12 @@ struct xpon_netdev_ops {
 			const struct xpon_link_mode *mode);
 	int (*offload_rule)(struct net_device *netdev,
 			    const struct xpon_rule *rule, bool add);
+	int (*set_tcont_qos)(struct net_device *netdev,
+			     const struct xpon_tcont_qos *qos);
+	int (*set_tcont_trtcm)(struct net_device *netdev,
+			       const struct xpon_tcont_trtcm *trtcm);
+	int (*set_queue_drop)(struct net_device *netdev,
+			      const struct xpon_queue_drop_cfg *cfg);
 };
 
 #if IS_REACHABLE(CONFIG_XPON)
@@ -404,13 +499,27 @@ void xpon_report_port_crypto(struct xpon_device *xpon,
 void xpon_report_omcc(struct xpon_device *xpon, u16 onu_id,
 		      u16 gem_port_id, bool up);
 void xpon_report_dying_gasp(struct xpon_device *xpon);
+void xpon_report_alarms(struct xpon_device *xpon, u32 alarms, u32 mask);
+void xpon_report_rogue_onu(struct xpon_device *xpon, bool rogue);
+void xpon_report_reboot(struct xpon_device *xpon, u8 image, u8 depth);
 void xpon_report_event(struct xpon_device *xpon, u32 events);
 
 /* Provisioning primitives shared by OMCI, OAM, Netlink and Sysfs */
 int xpon_tcont_set(struct xpon_device *xpon, u16 alloc_id, u16 me_id,
 		   u8 policy, bool valid);
+int xpon_tcont_set_qos(struct xpon_device *xpon,
+		       const struct xpon_tcont_qos *qos);
+int xpon_set_tcont_qos(struct xpon_device *xpon,
+		       const struct xpon_tcont_qos *qos);
+int xpon_set_tcont_trtcm(struct xpon_device *xpon,
+			 const struct xpon_tcont_trtcm *trtcm);
+int xpon_set_broadcast_key(struct xpon_device *xpon, u8 key_index,
+			   const u8 *key, size_t len, bool valid);
+int xpon_queue_set_drop(struct xpon_device *xpon,
+			const struct xpon_queue_drop_cfg *cfg);
 int xpon_gem_set(struct xpon_device *xpon, const struct xpon_gem_info *gem,
 		 bool valid);
+int xpon_set_tod(struct xpon_device *xpon, const struct xpon_tod *tod);
 int xpon_rule_apply(struct xpon_device *xpon, const struct xpon_rule *rule);
 int xpon_rule_delete(struct xpon_device *xpon, u32 id);
 int xpon_uni_set_admin(struct xpon_device *xpon, u16 uni_id, bool enabled);

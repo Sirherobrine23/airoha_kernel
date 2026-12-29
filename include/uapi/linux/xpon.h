@@ -252,6 +252,8 @@ enum xpon_cmd {
 	XPON_CMD_OAM_TX,
 	XPON_CMD_OAM_RX,
 
+	XPON_CMD_TOD_SET,
+
 	__XPON_CMD_MAX,
 };
 #define XPON_CMD_MAX (__XPON_CMD_MAX - 1)
@@ -437,6 +439,11 @@ enum xpon_attr {
 	XPON_ATTR_FALLBACK_KERNEL,	/* u8: restore kernel owner on unbind */
 
 	XPON_ATTR_VEIP_SLOT,		/* u8: effective VEIP slot (0x00..0x7f) */
+	XPON_ATTR_GPON_ALARMS,		/* u32: XPON_GPON_ALARM_* bitmap */
+	XPON_ATTR_REBOOT_IMAGE,		/* u8: target image bank for Reboot_ONU */
+	XPON_ATTR_REBOOT_DEPTH,		/* u8: reboot depth for Reboot_ONU */
+	XPON_ATTR_REPORT_QUEUE_BITMAP,	/* u8: queue bitmap for EPON DBA report */
+	XPON_ATTR_REPORT_MODE,		/* u8: enum xpon_report_mode */
 
 	__XPON_ATTR_MAX,
 };

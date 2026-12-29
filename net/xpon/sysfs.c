@@ -629,12 +629,55 @@ static ssize_t los_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(los);
 
+static ssize_t rogue_onu_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct xpon_device *xpon = dev_to_xpon(dev);
+	unsigned long flags;
+	bool rogue;
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	rogue = xpon->state.rogue_onu;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+	return sysfs_emit(buf, "%u\n", rogue);
+}
+static ssize_t rogue_onu_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct xpon_device *xpon = dev_to_xpon(dev);
+	int ret;
+
+	if (!sysfs_streq(buf, "0") && !sysfs_streq(buf, "rearm"))
+		return -EINVAL;
+
+	ret = xpon_clear_rogue_onu(xpon);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(rogue_onu);
+
+static ssize_t gpon_alarms_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct xpon_device *xpon = dev_to_xpon(dev);
+	unsigned long flags;
+	u32 alarms;
+
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	alarms = xpon->state.gpon_alarms;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+	return sysfs_emit(buf, "0x%x\n", alarms);
+}
+static DEVICE_ATTR_RO(gpon_alarms);
+
 static struct attribute *xpon_state_attrs[] = {
 	&dev_attr_hw_readiness.attr,
 	&dev_attr_registration.attr,
 	&dev_attr_carrier.attr,
 	&dev_attr_signal_detect.attr,
 	&dev_attr_los.attr,
+	&dev_attr_rogue_onu.attr,
+	&dev_attr_gpon_alarms.attr,
 	NULL,
 };
 
@@ -685,7 +728,21 @@ static ssize_t tod_show(struct device *dev, struct device_attribute *attr,
 			  hw.tod_synced, hw.tod.superframe,
 			  hw.tod.seconds, hw.tod.nanoseconds);
 }
-static DEVICE_ATTR_RO(tod);
+
+static ssize_t tod_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct xpon_tod tod = {};
+	int ret;
+
+	if (sscanf(buf, "%u %llu %u", &tod.superframe, &tod.seconds,
+		   &tod.nanoseconds) != 3)
+		return -EINVAL;
+
+	ret = xpon_set_tod(dev_to_xpon(dev), &tod);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(tod);
 
 static ssize_t fec_show(struct device *dev, struct device_attribute *attr,
 			char *buf)
@@ -914,20 +971,28 @@ static ssize_t llids_show(struct device *dev, struct device_attribute *attr,
 	ssize_t len = 0;
 	int i;
 
-	mutex_lock(&xpon->prov_lock);
 	for (i = 0; i < XPON_MAX_LLIDS_SW; i++) {
-		struct xpon_llid_info *l = &xpon->llids[i];
+		struct xpon_llid_info snap;
+		struct xpon_port_stats st = {};
 
-		if (!l->link_id)
+		mutex_lock(&xpon->prov_lock);
+		snap = xpon->llids[i];
+		mutex_unlock(&xpon->prov_lock);
+
+		if (!snap.link_id)
 			continue;
+		if (xpon->ops->get_llid_stats)
+			xpon->ops->get_llid_stats(xpon, snap.link_id, &st);
 		len += sysfs_emit_at(buf, len,
-				     "link=%u llid=0x%04x mac=%pM state=%u admin=%u rtt=%u drift=%u crypto=%s rx_oam=%llu tx_oam=%llu\n",
-				     l->link_id, l->llid, l->mac_addr, l->state,
-				     l->admin_enabled, l->rtt_tq, l->time_drift,
-				     xpon_crypto_state_name(l->crypto.status),
-				     l->rx_oam, l->tx_oam);
+				     "link=%u llid=0x%04x mac=%pM state=%u admin=%u rtt=%u drift=%u crypto=%s rx_oam=%llu tx_oam=%llu rx_pkts=%llu rx_bytes=%llu tx_pkts=%llu tx_bytes=%llu\n",
+				     snap.link_id, snap.llid, snap.mac_addr,
+				     snap.state, snap.admin_enabled,
+				     snap.rtt_tq, snap.time_drift,
+				     xpon_crypto_state_name(snap.crypto.status),
+				     snap.rx_oam, snap.tx_oam,
+				     st.rx_packets, st.rx_bytes,
+				     st.tx_packets, st.tx_bytes);
 	}
-	mutex_unlock(&xpon->prov_lock);
 	return len;
 }
 static DEVICE_ATTR_RO(llids);
@@ -1313,6 +1378,11 @@ void xpon_sysfs_notify_state(struct xpon_device *xpon, u32 events)
 		sysfs_notify(&xpon->class_dev->kobj, "state", "hw_readiness");
 		sysfs_notify(&xpon->class_dev->kobj, "state", "registration");
 		sysfs_notify(&xpon->class_dev->kobj, "state", "carrier");
+	}
+	if (events & (XPON_EVENT_ALARM | XPON_EVENT_OPTICAL |
+		      XPON_EVENT_READINESS)) {
+		sysfs_notify(&xpon->class_dev->kobj, "state", "rogue_onu");
+		sysfs_notify(&xpon->class_dev->kobj, "state", "gpon_alarms");
 	}
 }
 

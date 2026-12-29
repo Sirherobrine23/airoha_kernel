@@ -298,8 +298,9 @@ enum xgspon_ploam_disable_mode {
 #define XGSPON_PLOAM_REG_ID_LEN		36
 #define XGSPON_PLOAM_KEY_FRAGMENT_LEN	32
 
-/* The recommended initial value of TO1, in milliseconds, Table C.12.2. */
+/* The recommended initial values of TO1 and TO2, in milliseconds, Table C.12.2. */
 #define XGSPON_PLOAM_TO1_MS		10000
+#define XGSPON_PLOAM_TO2_MS		100
 
 /* The key exchange timers, in milliseconds, G.9807.1 clause C.15.5.3.3. */
 #define XGSPON_PLOAM_TK4_MS		100
@@ -377,6 +378,7 @@ struct xpon_ploam_hw_ops {
 	void (*gpon_set_ber_interval)(struct xpon_device *xpon, u32 interval_ms);
 	void (*gpon_state_changed)(struct xpon_device *xpon, enum gpon_state state);
 	void (*gpon_deactivate)(struct xpon_device *xpon);
+	void (*gpon_set_rdi)(struct xpon_device *xpon, bool enable);
 
 	/* XGS-PON G.9807.1 callbacks */
 	int (*xgs_reset)(struct xpon_device *xpon);
@@ -390,6 +392,7 @@ struct xpon_ploam_hw_ops {
 	int (*xgs_key_report)(struct xpon_device *xpon,
 			      const struct xgspon_ploam_key_control *req,
 			      struct xgspon_ploam_key_report *rep);
+	int (*xgs_key_clear)(struct xpon_device *xpon, u8 key_index);
 	int (*xgs_reboot)(struct xpon_device *xpon,
 			  const struct xgspon_ploam_reboot *req);
 };
@@ -398,7 +401,10 @@ struct xpon_ploam_hw_ops {
 void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 			const struct gpon_ploam_msg *msg);
 void xpon_ploam_notify_signal(struct xpon_device *xpon, bool signal_ok);
+void xpon_ploam_notify_rogue(struct xpon_device *xpon, bool rogue);
+void xpon_ploam_notify_alarms(struct xpon_device *xpon, u32 alarms, u32 mask);
 void xpon_ploam_gpon_notify_los(struct xpon_device *xpon);
+void xpon_ploam_gpon_notify_lof(struct xpon_device *xpon, bool lof);
 void xpon_ploam_gpon_notify_ber(struct xpon_device *xpon, u32 bip_count);
 void xpon_ploam_gpon_notify_dying_gasp(struct xpon_device *xpon);
 

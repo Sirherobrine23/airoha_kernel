@@ -112,7 +112,11 @@ static void xpon_bob_attached(void *priv, struct bob_device *bob)
 
 	mutex_lock(&xpon->mode_lock);
 	if (!READ_ONCE(xpon->unregistering)) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&xpon->state_lock, flags);
 		path->bob = bob_get(bob);
+		spin_unlock_irqrestore(&xpon->state_lock, flags);
 		if (xpon->ops->set_tx_pause)
 			bob_set_tx_pause_cb(bob, xpon_bob_tx_pause, xpon);
 		xpon_optical_attach_hwmon(xpon, bob_get_provider(bob));
@@ -143,6 +147,13 @@ static void xpon_bob_event(void *priv, struct bob_device *bob, u32 events)
 	struct xpon_bob_path *path = priv;
 	struct xpon_device *xpon = path->xpon;
 
+	if (events & BOB_EVENT_ROGUE_ONU) {
+		struct bob_state bs = {};
+
+		if (!bob_get_state(bob, &bs) &&
+		    (bs.valid & BOB_STATE_F_ROGUE_ONU))
+			xpon_report_rogue_onu(xpon, bs.rogue_onu);
+	}
 	if (events & BOB_EVENT_LOS)
 		xpon_refresh_optical_signal(xpon);
 	if (events & (BOB_EVENT_LOS | BOB_EVENT_TX_FAULT | BOB_EVENT_ROGUE_ONU))
@@ -158,10 +169,14 @@ static void xpon_bob_detaching(void *priv, struct bob_device *bob)
 
 	mutex_lock(&xpon->mode_lock);
 	if (path->bob == bob) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&xpon->state_lock, flags);
 		old = path->bob;
 		path->bob = NULL;
 		path->ready = false;
 		path->active = false;
+		spin_unlock_irqrestore(&xpon->state_lock, flags);
 		xpon_optical_detach_hwmon(xpon);
 		xpon_sysfs_refresh_links(xpon);
 	}
@@ -244,7 +259,11 @@ int xpon_optical_init(struct xpon_device *xpon)
 		if (IS_ERR(path->sub))
 			path->sub = NULL;
 
+		unsigned long flags;
+
+		spin_lock_irqsave(&xpon->state_lock, flags);
 		xpon->bobs[xpon->num_bobs++] = path;
+		spin_unlock_irqrestore(&xpon->state_lock, flags);
 	}
 
 	return 0;
@@ -252,26 +271,38 @@ int xpon_optical_init(struct xpon_device *xpon)
 
 void xpon_optical_cleanup(struct xpon_device *xpon)
 {
-	u16 i;
+	struct xpon_bob_path **bobs;
+	unsigned long flags;
+	u16 num_bobs, i;
 
-	for (i = 0; i < xpon->num_bobs; i++) {
-		struct xpon_bob_path *path = xpon->bobs[i];
+	spin_lock_irqsave(&xpon->state_lock, flags);
+	bobs = xpon->bobs;
+	num_bobs = xpon->num_bobs;
+	xpon->bobs = NULL;
+	xpon->num_bobs = 0;
+	spin_unlock_irqrestore(&xpon->state_lock, flags);
+
+	for (i = 0; i < num_bobs; i++) {
+		struct xpon_bob_path *path = bobs[i];
+		struct bob_device *bob;
 
 		if (path->sub) {
 			bob_unsubscribe(path->sub);
 			path->sub = NULL;
 		}
-		if (path->bob) {
-			bob_set_tx_pause_cb(path->bob, NULL, NULL);
-			bob_put(path->bob);
-			path->bob = NULL;
+		spin_lock_irqsave(&xpon->state_lock, flags);
+		bob = path->bob;
+		path->bob = NULL;
+		path->active = false;
+		spin_unlock_irqrestore(&xpon->state_lock, flags);
+		if (bob) {
+			bob_set_tx_pause_cb(bob, NULL, NULL);
+			bob_put(bob);
 		}
 		fwnode_handle_put(path->fwnode);
 		kfree(path);
 	}
-	kfree(xpon->bobs);
-	xpon->bobs = NULL;
-	xpon->num_bobs = 0;
+	kfree(bobs);
 	xpon_optical_detach_hwmon(xpon);
 }
 

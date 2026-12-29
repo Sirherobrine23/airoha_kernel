@@ -58,6 +58,7 @@ int gpon_ploam_parse(const void *buf, size_t len, struct gpon_ploam_msg *msg);
 struct xgspon_ploam_sn {
 	u8 sn[XGSPON_PLOAM_SN_LEN];
 	u32 random_delay;
+	u8 rate_cap;
 };
 
 /**
