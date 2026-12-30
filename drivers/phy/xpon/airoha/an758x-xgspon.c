@@ -4173,7 +4173,7 @@ int airoha_an758x_xgspon_power_on(struct airoha_xpon_phy *priv)
 		airoha_xpon_phy_write(priv, AN758X_XEPON_RX_CTRL, 0x80810300);
 	} else {
 		airoha_xpon_phy_rmw(priv, AN758X_SFP_LEVEL, GENMASK(2, 0),
-				    !(priv->trans_invert & XPON_SETTING_RX_SD_INV) * BIT(0) |
+				    !!(priv->trans_invert & XPON_SETTING_RX_SD_INV) * BIT(0) |
 				    !!(priv->trans_invert & XPON_SETTING_TX_SD_INV) * BIT(1) |
 				    !!(priv->trans_invert & XPON_SETTING_TX_FAULT_INV) * BIT(2));
 	}
