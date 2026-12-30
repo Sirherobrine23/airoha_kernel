@@ -3648,10 +3648,16 @@ static bool an758x_ready(struct airoha_xpon_phy *priv)
 		return xgs->calibrated && !xgs->parked && !an758x_los(priv) &&
 			(airoha_xpon_phy_read(priv, AN758X_XEPON_SYNC) & BIT(31));
 
+	/*
+	 * On AN7581, AN758X_TX_PLL_STATUS (0x1fa8b420) stays 0 even when the
+	 * PLL is locked (matching an7581_power_on() and the vendor SDK
+	 * ready/sync check), so only gate readiness on it for other variants.
+	 */
 	return xgs->calibrated && !xgs->parked && !an758x_los(priv) &&
 		(airoha_xpon_phy_read(priv, AN758X_PHYA_READY) & BIT(0)) &&
 		(an758x_pma_read(priv, AN758X_RX_FREQ) & BIT(0)) &&
-		(an758x_pma_read(priv, AN758X_TX_PLL_STATUS) & BIT(16)) &&
+		(xgs->variant == AIROHA_AN7581 ||
+		 (an758x_pma_read(priv, AN758X_TX_PLL_STATUS) & BIT(16))) &&
 		(airoha_xpon_phy_read(priv, AN758X_PCS_SYNC) & BIT(1));
 }
 
