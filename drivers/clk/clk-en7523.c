@@ -182,6 +182,14 @@
 #define EN7580_CPU_PLL_PCW_RATE		12500000UL
 #define EN7580_CPU_PLL_SETTLE_US	80
 
+/* Add SLIC SCU Control */
+#define EN7528_CHIP_SCU_PCM_FNPLL_CTRL	0x0120
+#define EN7528_CHIP_SCU_PCM_CLK_SRC	0x012c
+#define EN7528_CHIP_SCU_PCM_CLK_CFG	0x0130
+#define EN7528_CHIP_SCU_PCM_CLK_EN_MASK	0x00230001u
+#define EN7528_CHIP_SCU_PCM_CLK_EN_VAL	0x00230001u
+#define EN7528_SLIC_CLK_RATE		24576000UL
+
 /* SCU PKG ID */
 #define AIROHA_NP_SCU_PDIDR		0x05c
 #define AIROHA_NP_SCU_HIR		0x064
@@ -2969,6 +2977,89 @@ static int econet_register_live_cpu_clocks(struct device *dev,
 	return 0;
 }
 
+struct econet_slic_clk {
+	struct clk_hw hw;
+	struct regmap *scu_chip;
+	u32 clk_cfg_mask;
+	u32 clk_cfg_val;
+};
+
+static int econet_slic_clk_prepare(struct clk_hw *hw)
+{
+	struct econet_slic_clk *sclk = container_of(hw, struct econet_slic_clk, hw);
+	int err;
+
+	/* Enable the EN751627/EN7528 chip-SCU PCM clock generator
+	 * (chip_scu 0x12c = 8, 0x130 enable bits), preserving the
+	 * 0x0c00 pinmux bits managed by the ISI/CSI driver.
+	 */
+	err = regmap_write(sclk->scu_chip, EN7528_CHIP_SCU_PCM_CLK_SRC, 8);
+	if (err)
+		return err;
+
+	return regmap_update_bits(sclk->scu_chip, EN7528_CHIP_SCU_PCM_CLK_CFG,
+				  sclk->clk_cfg_mask, sclk->clk_cfg_val);
+}
+
+static int econet_slic_clk_is_prepared(struct clk_hw *hw)
+{
+	struct econet_slic_clk *sclk = container_of(hw, struct econet_slic_clk, hw);
+	u32 val = 0;
+
+	if (regmap_read(sclk->scu_chip, EN7528_CHIP_SCU_PCM_CLK_CFG, &val))
+		return 0;
+
+	return !!(val & BIT(0));
+}
+
+static unsigned long econet_slic_clk_recalc_rate(struct clk_hw *hw,
+						 unsigned long parent_rate)
+{
+	return EN7528_SLIC_CLK_RATE;
+}
+
+static const struct clk_ops econet_slic_clk_ops = {
+	.prepare = econet_slic_clk_prepare,
+	.is_prepared = econet_slic_clk_is_prepared,
+	.recalc_rate = econet_slic_clk_recalc_rate,
+};
+
+static int econet_register_slic_clock(struct device *dev,
+				      struct airoha_clk_priv *priv,
+				      struct clk_hw_onecell_data *clk_data)
+{
+	struct clk_init_data init = {
+		.name = "slic",
+		.ops = &econet_slic_clk_ops,
+	};
+	struct econet_slic_clk *sclk;
+	int err;
+
+	if (!priv->scu_chip)
+		return 0;
+
+	sclk = devm_kzalloc(dev, sizeof(*sclk), GFP_KERNEL);
+	if (!sclk)
+		return -ENOMEM;
+
+	sclk->scu_chip = priv->scu_chip;
+	if (priv->soc_family == EN751627_PKG) {
+		sclk->clk_cfg_mask = 0x00a00301u;
+		sclk->clk_cfg_val = 0x00a00301u;
+	} else {
+		sclk->clk_cfg_mask = EN7528_CHIP_SCU_PCM_CLK_EN_MASK;
+		sclk->clk_cfg_val = EN7528_CHIP_SCU_PCM_CLK_EN_VAL;
+	}
+	sclk->hw.init = &init;
+
+	err = devm_clk_hw_register(dev, &sclk->hw);
+	if (err)
+		return err;
+
+	clk_data->hws[EN7523_CLK_SLIC] = &sclk->hw;
+	return 0;
+}
+
 static int econet_register_clocks(struct device *dev,
 				  struct airoha_clk_priv *priv,
 				  struct clk_hw_onecell_data *clk_data)
@@ -2980,6 +3071,12 @@ static int econet_register_clocks(struct device *dev,
 	err = en75xx_register_clocks(dev, priv, clk_data);
 	if (err)
 		return err;
+
+	if (priv->soc_family == EN751627_PKG || priv->soc_family == EN7528_PKG) {
+		err = econet_register_slic_clock(dev, priv, clk_data);
+		if (err)
+			return err;
+	}
 
 	/* BUS */
 	err = regmap_read(priv->scu_np, AIROHA_NP_SCU_SCREG_WR1, &val);
