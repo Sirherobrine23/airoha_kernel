@@ -203,15 +203,16 @@ void en7572_alarms(struct en7572_priv *priv)
 	}
 
 	en7572_rd(priv, EN7572_DEV_A2, EN7572_A2_STATUS_CTRL, &status, 1);
-	rx_los = !!(en7572_a2_byte(priv, EN7572_A2_LOS_STA) & BIT(0)) ||
-		 !!(status & BOB_SFF_STATUS_RX_LOS);
 	/*
 	 * EN7572 MD32 firmware does not follow standard SFF-8472 A2[0x6e]
-	 * TX_FAULT / Rogue ONU semantics (bit 5 is RS(1) and bit 2 can stay
-	 * asserted while BEN is idle). Match the Airoha SDK: only evaluate
-	 * hardware OCP (RG_OCP_CTRL 0x160[30] && RG_OCP_STATUS 0x3e4[8]) when
-	 * TX is enabled and hardware TX_DIS (0x3e0[8]) is not asserted.
+	 * semantics: RX_LOS (bit 1) can read 0xff even with strong RX power,
+	 * bit 5 is RS(1), and bit 2 can stay asserted while BEN is idle.
+	 * Match the Airoha SDK: read RX LOS only from A2[0xfa] (LOS_STA) and
+	 * evaluate TX fault solely via hardware OCP (RG_OCP_CTRL 0x160[30] &&
+	 * RG_OCP_STATUS 0x3e4[8]) when TX is enabled and hardware TX_DIS
+	 * (0x3e0[8]) is not asserted.
 	 */
+	rx_los = !!(en7572_a2_byte(priv, EN7572_A2_LOS_STA) & BIT(0));
 	hw_tx_dis = !!en7572_bit_rd(priv, EN7572_RG_TX_DIS, 8, 8);
 	ocp_en = !!en7572_bit_rd(priv, EN7572_RG_OCP_CTRL, 30, 30);
 	ocp_sts = ocp_en && !!en7572_bit_rd(priv, EN7572_RG_OCP_STATUS, 8, 8);
