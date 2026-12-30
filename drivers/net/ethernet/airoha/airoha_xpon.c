@@ -1189,11 +1189,19 @@ static void gpon_ploam_state_changed(struct xpon_device *xpon,
 	gpon_wr(p, GPON_ACTIVATION_ST, state);
 	p->gpon_o5 = (state == GPON_O5_OPERATION);
 
-	if (state == GPON_O2_STANDBY) {
-		u32 irq_mask = airoha_is(p->eth, 7581, 7583) ?
-			       (GPON_INT_DEFAULT_MASK & ~INT_CAL_GNT_SIZE_DONE) : GPON_INT_DEFAULT_MASK;
+	if (state == GPON_O1_INITIAL) {
+		p->gpon_from_o6 = false;
+		gpon_wr(p, GPON_DBG_PLOAMD_FILTER_IN_O5, 0);
+		gpon_wr(p, GPON_INT_ENABLE, 0);
+		gpon_wr(p, GPON_INT_STATUS, U32_MAX);
+	} else if (state == GPON_O2_STANDBY) {
+		u32 irq_mask = GPON_INT_DEFAULT_MASK;
 		int drain = 64;
 
+		if (airoha_is(p->eth, 7581, 7583))
+			irq_mask &= ~INT_CAL_GNT_SIZE_DONE;
+		if (airoha_is(p->eth, 7523, 7552, 7581, 7583))
+			irq_mask &= ~INT_TOD_UPDATE_DONE;
 		if (p->dying_gasp_irq > 0)
 			irq_mask &= ~INT_DYING_GASP;
 
