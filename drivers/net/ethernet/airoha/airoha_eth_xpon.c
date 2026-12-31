@@ -1102,7 +1102,12 @@ static int airoha_xpon_ndev_offload_rule(struct net_device *netdev,
 	if (ret)
 		return ret;
 
-	if (has_vlan_action) {
+	/*
+	 * Install pass-through rules in the VLAN table too so specific rules
+	 * compete by priority against lower-priority wildcard drops (e.g.
+	 * ME 171 priority 240) instead of being dropped before service lookup.
+	 */
+	if (has_vlan_action || rule->match.tag_count <= 2) {
 		vcfg.cookie = rule->id;
 		vcfg.port_id = rule->uni_id;
 		vcfg.wire_id = rule->wire_id;
@@ -1115,10 +1120,14 @@ static int airoha_xpon_ndev_offload_rule(struct net_device *netdev,
 						     &vcfg.downstream);
 		}
 		ret = airoha_eth_xpon_replace_vlan(netdev, &vcfg);
-		if (ret) {
+		if (ret && has_vlan_action) {
 			airoha_eth_xpon_del_service(netdev, rule->id, NULL);
 			return ret;
 		}
+		if (ret)
+			netdev_warn(netdev,
+				    "xpon: VLAN table skipped pass-through rule %u (prio %u, wire %u): %d\n",
+				    rule->id, rule->priority, rule->wire_id, ret);
 	}
 	return 0;
 }
