@@ -1170,10 +1170,12 @@ static ssize_t rules_show(struct device *dev, struct device_attribute *attr,
 	mutex_lock(&xpon->prov_lock);
 	xa_for_each(&xpon->rules, idx, r) {
 		len += sysfs_emit_at(buf, len,
-				     "id=%u origin=%u dir=%u prio=%u uni=%u wire=%u tcont=%u offloaded=%u match_vid=%u pop=%u push_vid=%u drop=%u\n",
+				     "id=%u origin=%u dir=%u prio=%u uni=%u ani=%u wire=%u tcont=%u meter=%u offloaded=%u hw_flags=0x%x match_tags=%u match_vid=%u pop=%u push_vid=%u drop=%u\n",
 				     r->id, r->origin, r->dir, r->priority,
-				     r->uni_id, r->wire_id, r->tcont_alloc_id,
-				     r->offloaded, r->match.outer_vid,
+				     r->uni_id, r->ani_id, r->wire_id,
+				     r->tcont_alloc_id, r->meter_id,
+				     r->offloaded, r->hw_flags,
+				     r->match.tag_count, r->match.outer_vid,
 				     r->action.pop_tags, r->action.new_outer_vid,
 				     r->action.drop);
 	}
@@ -1182,9 +1184,201 @@ static ssize_t rules_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(rules);
 
+static ssize_t vlan_cfg_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct xpon_device *xpon = dev_to_xpon(dev);
+	struct xpon_datapath_caps caps = {};
+	struct xpon_vlan_cfg *cfg;
+	ssize_t len = 0;
+	int ret, i;
+
+	cfg = kzalloc(sizeof(*cfg), GFP_KERNEL);
+	if (!cfg)
+		return -ENOMEM;
+
+	xpon_datapath_get_caps(xpon, &caps);
+	ret = xpon_vlan_get_cfg(xpon, cfg);
+	if (ret) {
+		kfree(cfg);
+		return ret == -ENOENT ? 0 : ret;
+	}
+
+	len += sysfs_emit_at(buf, len,
+			     "caps match=0x%llx act=0x%llx filter=0x%x\n",
+			     caps.rule_match_caps, caps.rule_action_caps,
+			     caps.filter_caps);
+	len += sysfs_emit_at(buf, len,
+			     "vlan_en=%u uni_flt_en=%u ani_map_en=%u ds_bcast_1n=%u pcp_mode=%u igmp_en=%u igmp_mode=%u igmp_tci=0x%04x\n",
+			     cfg->vlan_enable, cfg->uni_filter_enable,
+			     cfg->ani_map_enable, cfg->ds_bcast_1_to_n,
+			     cfg->pcp_mode, cfg->igmp.enable, cfg->igmp.mode,
+			     cfg->igmp.tci);
+	len += sysfs_emit_at(buf, len,
+			     "port=default in_tpid=0x%04x out_tpid=0x%04x ds_mode=%u ds_mask=0x%x ds_unmatch=%u def_rule=%u\n",
+			     cfg->default_port_cfg.input_tpid,
+			     cfg->default_port_cfg.output_tpid,
+			     cfg->default_port_cfg.ds_mode,
+			     cfg->default_port_cfg.ds_mode_mask,
+			     cfg->default_port_cfg.ds_unmatch,
+			     cfg->default_port_cfg.enable_default_rule);
+	for (i = 0; i < min_t(int, xpon->uni_count, XPON_DP_MAX_UNIS); i++) {
+		const struct xpon_vlan_port_cfg *p = &cfg->uni_port_cfg[i];
+
+		if (!p->input_tpid && !p->output_tpid && !p->ds_mode &&
+		    !p->ds_unmatch)
+			continue;
+		len += sysfs_emit_at(buf, len,
+				     "port=uni%d in_tpid=0x%04x out_tpid=0x%04x ds_mode=%u ds_mask=0x%x ds_unmatch=%u def_rule=%u\n",
+				     i + 1, p->input_tpid, p->output_tpid,
+				     p->ds_mode, p->ds_mode_mask,
+				     p->ds_unmatch, p->enable_default_rule);
+	}
+	len += sysfs_emit_at(buf, len, "dscp_map=");
+	for (i = 0; i < XPON_DSCP_MAP_SIZE; i++)
+		len += sysfs_emit_at(buf, len, "%u", cfg->dscp_map[i] & 0x7);
+	len += sysfs_emit_at(buf, len, "\n");
+	kfree(cfg);
+	return len;
+}
+static DEVICE_ATTR_RO(vlan_cfg);
+
+static ssize_t emit_vlan_filter_line(char *buf, ssize_t len, const char *type,
+				     const struct xpon_vlan_filter *flt)
+{
+	u8 i;
+
+	len += sysfs_emit_at(buf, len,
+			     "type=%s id=%u frame=0x%x untag=%u tag=%u hw=0x%x n=%u list=",
+			     type, flt->port_id, flt->frame_type,
+			     flt->untagged_action, flt->tagged_action,
+			     flt->hw_flags, flt->num_entries);
+	for (i = 0; i < flt->num_entries && i < XPON_VLAN_FILTER_MAX_LIST; i++)
+		len += sysfs_emit_at(buf, len, "%s0x%04x",
+				     i ? "," : "", flt->tci_list[i]);
+	return len + sysfs_emit_at(buf, len, "\n");
+}
+
+static ssize_t vlan_filters_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct xpon_device *xpon = dev_to_xpon(dev);
+	struct xpon_vlan_filter flt;
+	struct xpon_gem_info *g;
+	u16 gem_ids[64], seen_ani[32];
+	unsigned long idx;
+	ssize_t len = 0;
+	u16 id, max_uni = min_t(u16, max_t(u16, xpon->uni_count, 1), XPON_DP_MAX_UNIS);
+	int n_gems = 0, n_ani = 0, i, j, k;
+
+	for (id = 1; id <= max_uni; id++) {
+		if (!xpon_vlan_filter_get(xpon, id, XPON_VLAN_FILTER_PORT_UNI, &flt))
+			len = emit_vlan_filter_line(buf, len, "uni", &flt);
+	}
+
+	mutex_lock(&xpon->prov_lock);
+	xa_for_each(&xpon->gems, idx, g) {
+		if (n_gems >= ARRAY_SIZE(gem_ids))
+			break;
+		gem_ids[n_gems++] = g->gem_port_id;
+	}
+	mutex_unlock(&xpon->prov_lock);
+
+	for (i = 0; i < n_gems; i++) {
+		struct xpon_ani_map_entry amap = {};
+
+		if (xpon_ani_map_get(xpon, gem_ids[i], &amap))
+			continue;
+		for (j = 0; j < amap.ani_count && j < XPON_GEM_MAX_ANIS; j++) {
+			u16 aid = amap.ani_ids[j];
+			bool dup = false;
+
+			for (k = 0; k < n_ani; k++)
+				if (seen_ani[k] == aid)
+					dup = true;
+			if (dup || n_ani >= ARRAY_SIZE(seen_ani))
+				continue;
+			seen_ani[n_ani++] = aid;
+			if (!xpon_vlan_filter_get(xpon, aid,
+						  XPON_VLAN_FILTER_PORT_ANI,
+						  &flt))
+				len = emit_vlan_filter_line(buf, len, "ani",
+							    &flt);
+		}
+	}
+	return len;
+}
+static DEVICE_ATTR_RO(vlan_filters);
+
+static ssize_t mappings_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct xpon_device *xpon = dev_to_xpon(dev);
+	struct xpon_gem_info *g;
+	u16 gem_ids[64];
+	unsigned long idx;
+	ssize_t len = 0;
+	int n_gems = 0, i;
+
+	mutex_lock(&xpon->prov_lock);
+	xa_for_each(&xpon->gems, idx, g) {
+		if (n_gems >= ARRAY_SIZE(gem_ids))
+			break;
+		gem_ids[n_gems++] = g->gem_port_id;
+	}
+	mutex_unlock(&xpon->prov_lock);
+
+	for (i = 0; i < n_gems; i++) {
+		struct xpon_ani_map_entry amap = {};
+		struct xpon_queue_map_rule qmap = {};
+		struct xpon_ds_map_rule dmap = {};
+
+		if (!xpon_ani_map_get(xpon, gem_ids[i], &amap) && amap.ani_count)
+			len += sysfs_emit_at(buf, len,
+					     "ani_map gem=%u ani_cnt=%u\n",
+					     amap.gem_port_id, amap.ani_count);
+		if (!xpon_queue_map_get(xpon, gem_ids[i], &qmap))
+			len += sysfs_emit_at(buf, len,
+					     "pq_map gem=%u alloc=%u mode=%u q=%u shape=%u/%u\n",
+					     qmap.gem_port_id, qmap.alloc_id,
+					     qmap.pq_mode, qmap.queue,
+					     qmap.shaping_enable,
+					     qmap.shaping_channel);
+		if (!xpon_ds_map_get(xpon, gem_ids[i], &dmap))
+			len += sysfs_emit_at(buf, len,
+					     "ds_map gem=%u uni_mask=0x%x pq=%u q=%u meter=%u/%u\n",
+					     dmap.gem_port_id, dmap.uni_mask,
+					     dmap.pq_enable, dmap.queue,
+					     dmap.meter_enable, dmap.meter_id);
+	}
+	for (i = 1; i <= min_t(int, xpon->uni_count, XPON_DP_MAX_UNIS); i++) {
+		struct xpon_port_llid_map lmap = {};
+
+		if (!xpon_port_llid_map_get(xpon, i, &lmap) && lmap.enable)
+			len += sysfs_emit_at(buf, len,
+					     "llid_map uni=%d def=%u mask=0x%x\n",
+					     lmap.uni_id, lmap.default_llid,
+					     lmap.llid_mask);
+	}
+	for (i = 1; i <= XPON_MAX_LLIDS_SW; i++) {
+		struct xpon_llid_queue_cfg lq = {};
+
+		if (!xpon_llid_queue_get(xpon, i, &lq) && lq.num_queues)
+			len += sysfs_emit_at(buf, len,
+					     "llid_q link=%u mode=%u sp=%u n=%u\n",
+					     lq.link_id, lq.sched_mode,
+					     lq.sp_queues, lq.num_queues);
+	}
+	return len;
+}
+static DEVICE_ATTR_RO(mappings);
+
 static struct attribute *xpon_tables_attrs[] = {
 	&dev_attr_unis.attr,
 	&dev_attr_rules.attr,
+	&dev_attr_vlan_cfg.attr,
+	&dev_attr_vlan_filters.attr,
+	&dev_attr_mappings.attr,
 	NULL,
 };
 

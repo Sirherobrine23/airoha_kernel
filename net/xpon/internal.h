@@ -58,6 +58,7 @@ struct xpon_endpoint {
 struct xpon_netdev_link {
 	struct list_head list;
 	struct kref ref;
+	struct rcu_head rcu;
 	struct fwnode_handle *xpon_fwnode;
 	struct net_device *netdev;
 	const struct xpon_netdev_ops *ops;
@@ -225,6 +226,27 @@ struct xpon_device {
 	struct xpon_crypto_status crypto;
 	u32 next_rule_id;
 
+	/*
+	 * Generic datapath state tables (lazily initialized on first use via
+	 * xpon_datapath_ensure_init() under prov_lock; lock order:
+	 * mode_lock -> prov_lock -> dp_lock).
+	 */
+	bool dp_inited;
+	unsigned int dp_batch_depth;
+	spinlock_t dp_lock;
+	struct xpon_vlan_cfg vlan_cfg;
+	struct list_head vlan_filters;	/* struct xpon_vlan_filter RCU entries */
+	struct xarray ani_map;		/* key: gem_port_id -> xpon_ani_map_entry* */
+	struct list_head gem_maps;	/* struct xpon_gem_map_rule RCU entries */
+	struct xarray queue_maps;	/* key: gem_port_id -> xpon_queue_map_rule* */
+	struct xarray ds_maps;		/* key: gem_port_id -> xpon_ds_map_rule* */
+	struct list_head epon_cls;	/* struct xpon_epon_cls_rule RCU entries */
+	u32 next_epon_cls_id;
+	struct xarray port_llid_maps;	/* key: uni_id -> xpon_port_llid_map* */
+	struct xarray llid_queues;	/* key: link_id -> xpon_llid_queue_cfg* */
+	struct xarray meters;		/* key: meter_id -> xpon_meter_cfg* */
+	struct list_head us_policers;	/* struct xpon_us_vlan_policer RCU entries */
+
 	/* UNIs from DT (xpon-unis) */
 	u8 uni_count;
 	struct xpon_uni unis[XPON_MAX_UNIS];
@@ -307,6 +329,8 @@ const char *xpon_gem_type_name(u8 type);
 /* netdev.c */
 void xpon_netdev_bind_device(struct xpon_device *xpon);
 void xpon_netdev_unbind_device(struct xpon_device *xpon);
+struct xpon_netdev_link *xpon_netdev_get_link(struct xpon_device *xpon);
+void xpon_netdev_put_link(struct xpon_netdev_link *link);
 void xpon_netdev_update_carrier(struct xpon_device *xpon);
 int xpon_netdev_ctrl_xmit(struct xpon_device *xpon, struct sk_buff *skb,
 			  u16 port_id, u8 channel, u32 flags);
@@ -371,10 +395,23 @@ bool xpon_endpoint_deliver(struct xpon_device *xpon, u8 type, u16 wire_id,
 			   struct sk_buff *skb);
 
 /* rule.c */
+void xpon_datapath_ensure_init(struct xpon_device *xpon);
 void xpon_rules_cleanup(struct xpon_device *xpon);
 int xpon_rules_clear_origin(struct xpon_device *xpon, u8 origin);
 bool xpon_rule_has_duplicate(struct xpon_device *xpon,
 			     const struct xpon_rule *in);
+int xpon_dp_hw_program_filter(struct xpon_device *xpon,
+			      const struct xpon_vlan_filter *filter, bool add);
+int xpon_dp_hw_program_meter(struct xpon_device *xpon,
+			     const struct xpon_meter_cfg *meter, bool add);
+
+/* vlan.c */
+void xpon_vlan_init_locked(struct xpon_device *xpon);
+void xpon_vlan_cleanup(struct xpon_device *xpon);
+
+/* mapping.c */
+void xpon_mapping_init_locked(struct xpon_device *xpon);
+void xpon_mapping_cleanup(struct xpon_device *xpon);
 
 /* uni.c */
 int xpon_unis_init(struct xpon_device *xpon);

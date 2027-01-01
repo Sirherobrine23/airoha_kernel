@@ -8,6 +8,7 @@
 #include <linux/kconfig.h>
 #include <linux/netdevice.h>
 #include <linux/types.h>
+#include <net/xpon/datapath.h>
 #include <net/xpon/phy.h>
 #include <uapi/linux/xpon.h>
 
@@ -295,6 +296,13 @@ struct xpon_vlan_match {
 	u16 inner_vid;		/* 0xffff=any */
 	u8 inner_pcp;		/* 0xff=any */
 	__be16 ethertype;
+	/* Extended fields (zero-init safe for legacy callers) */
+	u8 outer_tpid_mode;	/* enum xpon_tpid_match_mode */
+	u8 inner_tpid_mode;	/* enum xpon_tpid_match_mode */
+	bool outer_dei_valid;
+	u8 outer_dei;		/* 0 or 1 when outer_dei_valid */
+	bool inner_dei_valid;
+	u8 inner_dei;		/* 0 or 1 when inner_dei_valid */
 };
 
 struct xpon_vlan_action {
@@ -308,6 +316,17 @@ struct xpon_vlan_action {
 	__be16 new_inner_tpid;
 	u16 new_inner_vid;
 	u8 new_inner_pcp;	/* 0xff=preserve */
+	/* Extended fields (zero-init safe for legacy callers) */
+	bool rewrite_outer;
+	bool rewrite_inner;
+	u8 new_outer_tpid_mode;	/* enum xpon_tpid_act_mode */
+	u8 new_inner_tpid_mode;	/* enum xpon_tpid_act_mode */
+	u8 new_outer_vid_mode;	/* enum xpon_vid_act_mode */
+	u8 new_inner_vid_mode;	/* enum xpon_vid_act_mode */
+	u8 new_outer_pcp_mode;	/* enum xpon_pcp_act_mode */
+	u8 new_inner_pcp_mode;	/* enum xpon_pcp_act_mode */
+	u8 new_outer_dei;	/* enum xpon_dei_act_mode */
+	u8 new_inner_dei;	/* enum xpon_dei_act_mode */
 };
 
 struct xpon_rule {
@@ -323,6 +342,12 @@ struct xpon_rule {
 	struct xpon_vlan_match match;
 	struct xpon_vlan_action action;
 	bool offloaded;
+	/* Extended datapath fields (zero-init safe) */
+	u32 hw_flags;		/* XPON_RULE_HW_* achieved by HW offload */
+	u16 ani_id;		/* 0=unset/any (treat 0 or XPON_ANI_ANY as any) */
+	u16 meter_id;		/* 1-based; 0 or XPON_METER_ID_NONE = unset */
+	u8 ext_match_count;
+	const struct xpon_match_entry *ext_match;
 };
 
 struct xpon_optical_telemetry {
@@ -363,6 +388,9 @@ struct xpon_mac_limits {
 	u8 max_queues;
 	u8 max_report_sets;
 	u32 capabilities;
+	u64 rule_match_caps;	/* XPON_RULE_MATCH_CAP_* */
+	u64 rule_action_caps;	/* XPON_RULE_ACT_CAP_* */
+	u32 filter_caps;	/* XPON_FILTER_CAP_* */
 };
 
 struct xpon_mac_desc {
@@ -427,6 +455,23 @@ struct xpon_mac_ops {
 	int (*offload_rule)(struct xpon_device *xpon,
 			    const struct xpon_rule *rule, bool add);
 
+	/* Optional granular datapath offload callbacks */
+	int (*check_rule)(struct xpon_device *xpon,
+			  const struct xpon_rule *rule,
+			  u32 *supported_hw_flags);
+	int (*program_rule)(struct xpon_device *xpon,
+			    const struct xpon_rule *rule, bool add,
+			    u32 *hw_flags);
+	int (*program_filter)(struct xpon_device *xpon,
+			      const struct xpon_vlan_filter *filter, bool add);
+	int (*program_meter)(struct xpon_device *xpon,
+			     const struct xpon_meter_cfg *meter, bool add);
+	void (*batch_begin)(struct xpon_device *xpon);
+	void (*batch_commit)(struct xpon_device *xpon);
+	int (*get_rule_stats)(struct xpon_device *xpon, u32 rule_id,
+			      struct xpon_rule_stats *stats);
+	int (*flush_rules)(struct xpon_device *xpon, u8 origin);
+
 	/* Live hardware status & counter reports */
 	int (*get_hw_status)(struct xpon_device *xpon,
 			     struct xpon_hw_status *status);
@@ -460,6 +505,25 @@ struct xpon_netdev_ops {
 			       const struct xpon_tcont_trtcm *trtcm);
 	int (*set_queue_drop)(struct net_device *netdev,
 			      const struct xpon_queue_drop_cfg *cfg);
+
+	/* Optional granular datapath offload callbacks */
+	int (*get_datapath_caps)(struct net_device *netdev,
+				 struct xpon_datapath_caps *caps);
+	int (*check_rule)(struct net_device *netdev,
+			  const struct xpon_rule *rule,
+			  u32 *supported_hw_flags);
+	int (*program_rule)(struct net_device *netdev,
+			    const struct xpon_rule *rule, bool add,
+			    u32 *hw_flags);
+	int (*program_filter)(struct net_device *netdev,
+			      const struct xpon_vlan_filter *filter, bool add);
+	int (*program_meter)(struct net_device *netdev,
+			     const struct xpon_meter_cfg *meter, bool add);
+	void (*batch_begin)(struct net_device *netdev);
+	void (*batch_commit)(struct net_device *netdev);
+	int (*get_rule_stats)(struct net_device *netdev, u32 rule_id,
+			      struct xpon_rule_stats *stats);
+	int (*flush_rules)(struct net_device *netdev, u8 origin);
 };
 
 #if IS_REACHABLE(CONFIG_XPON)
@@ -538,6 +602,10 @@ bool xpon_netdev_rx_ctrl(struct xpon_netdev_link *link, struct sk_buff *skb,
 			 u16 port_id, u8 channel, u32 flags);
 bool xpon_netdev_rx_data(struct xpon_netdev_link *link, struct sk_buff *skb,
 			 u16 wire_id, u8 channel);
+int xpon_netdev_sw_tx(struct xpon_netdev_link *link, struct sk_buff *skb,
+		      struct xpon_pkt_ctx *ctx, struct xpon_vlan_undo *undo);
+int xpon_netdev_sw_rx(struct xpon_netdev_link *link, struct sk_buff *skb,
+		      struct xpon_pkt_ctx *ctx);
 bool xpon_netdev_llid_registered(struct xpon_netdev_link *link, u8 channel);
 int xpon_endpoint_get_path(struct net_device *dev, struct net_device **lower,
 			   struct xpon_endpoint_config *config);
@@ -586,6 +654,21 @@ static inline bool xpon_netdev_rx_data(struct xpon_netdev_link *link,
 				       u8 channel)
 {
 	return false;
+}
+
+static inline int xpon_netdev_sw_tx(struct xpon_netdev_link *link,
+				    struct sk_buff *skb,
+				    struct xpon_pkt_ctx *ctx,
+				    struct xpon_vlan_undo *undo)
+{
+	return 0;
+}
+
+static inline int xpon_netdev_sw_rx(struct xpon_netdev_link *link,
+				    struct sk_buff *skb,
+				    struct xpon_pkt_ctx *ctx)
+{
+	return 0;
 }
 
 static inline int xpon_endpoint_get_path(struct net_device *dev,

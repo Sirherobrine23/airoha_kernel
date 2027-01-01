@@ -852,10 +852,15 @@ static int airoha_ppe_vlan_tx(struct airoha_gdm_dev *dev, bool tagged,
 
 	memset(treatment, 0, sizeof(*treatment));
 	spin_lock_bh(&dev->xpon_service_lock);
+	if (airoha_xpon_vlan_ppe_unsafe(&dev->xpon_vlans, tagged, proto, *tci,
+					wire_id, false)) {
+		spin_unlock_bh(&dev->xpon_service_lock);
+		return -EOPNOTSUPP;
+	}
 	ret = airoha_xpon_vlan_lookup_tags(&dev->xpon_vlans, &packet, wire_id,
 					   false, &config);
-	if (ret > 0 && config.upstream.drop)
-		ret = -EACCES;
+	if (ret > 0 && (config.ppe_unsafe || config.upstream.drop))
+		ret = config.ppe_unsafe ? -EOPNOTSUPP : -EACCES;
 	if (ret > 0) {
 		index = airoha_xpon_find_cookie(&dev->xpon_services, config.cookie);
 		if (index < 0 || dev->xpon_services.rules[index].gem_port_id !=
@@ -1392,10 +1397,19 @@ static bool airoha_ppe_xpon_logical_pop_match(struct airoha_ppe *ppe,
 		for (i = 0; i < 16; i++) {
 			u16 wire_tci = (tci & ~pbits) |
 				       (i << (VLAN_PRIO_SHIFT - 1));
+			if (airoha_xpon_vlan_ppe_unsafe(&port->xpon_vlans, true,
+							proto, wire_tci, gem,
+							true)) {
+				if (diag)
+					atomic_inc(&ppe->v1.pop_treatment);
+				valid = false;
+				break;
+			}
 			ret = airoha_xpon_vlan_lookup(&port->xpon_vlans, proto,
 					             wire_tci, gem, true, &config);
 			if (ret < 0 || (ret > 0 &&
-			    (config.downstream.drop || config.downstream.new_tpid ||
+			    (config.ppe_unsafe || config.downstream.drop ||
+			     config.downstream.new_tpid ||
 			     config.downstream.new_tci_mask))) {
 				if (diag)
 					atomic_inc(&ppe->v1.pop_treatment);
@@ -1470,10 +1484,16 @@ static bool airoha_ppe_vlan_match(struct airoha_ppe *ppe,
 		u16 input = (tci & ~pbits) | (i << (VLAN_PRIO_SHIFT - 1));
 		u16 logical = input;
 
+		if (airoha_xpon_vlan_ppe_unsafe(&port->xpon_vlans, true, proto,
+						input, gem, true))
+			goto mismatch;
+
 		if (airoha_xpon_vlan_lookup(&port->xpon_vlans, proto, input,
 					    gem, true, &config)) {
 			const struct xpon_vlan_rule *rule = &config.downstream;
 
+			if (config.ppe_unsafe)
+				goto mismatch;
 			logical = (input & ~rule->new_tci_mask) | rule->new_tci;
 			logical_proto = rule->new_tpid ?: proto;
 		}

@@ -4124,17 +4124,30 @@ static u16 econet_gdm_oversize_len(struct airoha_gdm_dev *port, int mtu)
 
 static int airoha_xpon_tx_vlan(struct airoha_gdm_dev *dev, struct sk_buff *skb,
 			       u16 wire_id, struct airoha_xpon_tx_info *info,
-			       struct airoha_xpon_vlan_undo *undo)
+			       bool *info_valid,
+			       struct airoha_xpon_tx_undo *undo)
 {
 	struct xpon_vlan_config config;
+	struct xpon_pkt_ctx ctx = {
+		.wire_id = wire_id,
+		.dir = XPON_UAPI_RULE_UPSTREAM,
+	};
+	enum xpon_tech mode;
 	int ret, index;
 
-	if (!test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) ||
-	    !airoha_xpon_mode_is_itu(READ_ONCE(dev->xpon_mode)))
+	memset(undo, 0, sizeof(*undo));
+	*info_valid = false;
+
+	if (!test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags))
 		return 0;
 
 	if (READ_ONCE(dev->xpon_tx_stopped))
 		return -ENETDOWN;
+
+	if (wire_id != U16_MAX)
+		ctx.flags |= XPON_PKT_CTX_F_WIRE_ID_VALID;
+
+	mode = READ_ONCE(dev->xpon_mode);
 
 	spin_lock_bh(&dev->xpon_service_lock);
 	ret = airoha_xpon_vlan_select(&dev->xpon_vlans, skb, wire_id, false, &config);
@@ -4142,10 +4155,8 @@ static int airoha_xpon_tx_vlan(struct airoha_gdm_dev *dev, struct sk_buff *skb,
 		ret = -EACCES;
 	if (ret > 0) {
 		index = airoha_xpon_find_cookie(&dev->xpon_services, config.cookie);
-		if (index < 0 || dev->xpon_services.rules[index].gem_port_id !=
-				 config.wire_id) {
-			ret = -ENOENT;
-		} else {
+		if (index >= 0 && dev->xpon_services.rules[index].gem_port_id ==
+				  config.wire_id) {
 			const struct airoha_xpon_service_cfg *service;
 
 			service = &dev->xpon_services.rules[index];
@@ -4154,14 +4165,44 @@ static int airoha_xpon_tx_vlan(struct airoha_gdm_dev *dev, struct sk_buff *skb,
 				.tcont = service->tcont,
 				.queue = service->queue,
 			};
+			*info_valid = true;
+			ctx.flags |= XPON_PKT_CTX_F_HW_CLASSIFY_DONE;
+		} else if (airoha_xpon_mode_is_itu(mode)) {
+			ret = -ENOENT;
 		}
 	}
 	spin_unlock_bh(&dev->xpon_service_lock);
-	if (ret <= 0)
+	if (ret < 0)
 		return ret;
 
-	ret = airoha_xpon_vlan_apply(skb, &config.upstream, undo);
-	if (!ret && skb_vlan_tag_present(skb)) {
+	if (ret > 0) {
+		ret = airoha_xpon_vlan_apply(skb, &config.upstream,
+					     &undo->hw_undo);
+		if (ret)
+			return ret;
+		undo->hw_applied = true;
+		ctx.flags |= XPON_PKT_CTX_F_HW_VLAN_DONE;
+	}
+
+	if (dev->xpon_netlink) {
+		ret = xpon_netdev_sw_tx(dev->xpon_netlink, skb, &ctx,
+					&undo->sw_undo);
+		if (ret < 0)
+			return ret;
+		if (ret > 0)
+			undo->sw_applied = true;
+		if (!*info_valid && wire_id != U16_MAX &&
+		    airoha_xpon_mode_is_itu(mode) &&
+		    (ctx.flags & XPON_PKT_CTX_F_WIRE_ID_VALID)) {
+			info->gem_port_id = ctx.wire_id;
+			if (ctx.flags & XPON_PKT_CTX_F_QUEUE_VALID)
+				info->queue = ctx.queue;
+			*info_valid = true;
+		}
+	}
+
+	if ((undo->hw_applied || undo->sw_applied) &&
+	    skb_vlan_tag_present(skb)) {
 		/* Materialize the existing tag: neither xPON TX format inserts it. */
 		skb_reset_mac_header(skb);
 		ret = __vlan_insert_tag(skb, skb->vlan_proto, skb_vlan_tag_get(skb));
@@ -4173,7 +4214,16 @@ static int airoha_xpon_tx_vlan(struct airoha_gdm_dev *dev, struct sk_buff *skb,
 			skb->ip_summed = CHECKSUM_NONE;
 	}
 
-	return ret ?: 1;
+	return (undo->hw_applied || undo->sw_applied || *info_valid) ? 1 : 0;
+}
+
+static void airoha_xpon_tx_undo(struct sk_buff *skb,
+				const struct airoha_xpon_tx_undo *undo)
+{
+	if (undo->sw_applied)
+		xpon_vlan_restore(skb, &undo->sw_undo);
+	if (undo->hw_applied)
+		airoha_xpon_vlan_restore(skb, &undo->hw_undo);
 }
 
 static bool airoha_xpon_skb_vlan(struct sk_buff *skb, u16 *vid, u8 *priority)
@@ -4381,6 +4431,11 @@ static bool airoha_xpon_receive_data(struct airoha_gdm_dev *dev,
 				     u16 wire_id)
 {
 	struct xpon_vlan_config config;
+	struct xpon_pkt_ctx ctx = {
+		.wire_id = wire_id,
+		.dir = XPON_UAPI_RULE_DOWNSTREAM,
+		.flags = XPON_PKT_CTX_F_WIRE_ID_VALID,
+	};
 	int ret = 0;
 
 	if (test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags)) {
@@ -4396,12 +4451,19 @@ static bool airoha_xpon_receive_data(struct airoha_gdm_dev *dev,
 				dev_kfree_skb_any(skb);
 				return true;
 			}
+			ctx.flags |= XPON_PKT_CTX_F_HW_VLAN_DONE;
 		}
 	}
 
-	if (dev->xpon_netlink)
+	if (dev->xpon_netlink) {
+		ret = xpon_netdev_sw_rx(dev->xpon_netlink, skb, &ctx);
+		if (ret < 0) {
+			dev_kfree_skb_any(skb);
+			return true;
+		}
 		return xpon_netdev_rx_data(dev->xpon_netlink, skb, wire_id,
 					   channel);
+	}
 	return false;
 }
 
@@ -6943,19 +7005,20 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
 				   struct net_device *netdev)
 {
 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
-	struct airoha_xpon_vlan_undo undo;
-	struct airoha_xpon_tx_info info;
+	struct airoha_xpon_tx_undo undo;
+	struct airoha_xpon_tx_info info = {};
+	bool info_valid = false;
 	netdev_tx_t ret;
 	int rewritten;
 
-	rewritten = airoha_xpon_tx_vlan(dev, skb, U16_MAX, &info, &undo);
+	rewritten = airoha_xpon_tx_vlan(dev, skb, U16_MAX, &info,
+					&info_valid, &undo);
 	if (rewritten < 0)
 		goto drop;
 
-	ret = __airoha_dev_xmit(skb, netdev, rewritten ? &info : NULL);
-	if (ret == NETDEV_TX_BUSY && rewritten &&
-	    airoha_xpon_vlan_restore(skb, &undo))
-		goto drop;
+	ret = __airoha_dev_xmit(skb, netdev, info_valid ? &info : NULL);
+	if (ret == NETDEV_TX_BUSY && (undo.hw_applied || undo.sw_applied))
+		airoha_xpon_tx_undo(skb, &undo);
 	return ret;
 
 drop:
@@ -6974,10 +7037,11 @@ netdev_tx_t airoha_eth_xmit_xpon_data(struct net_device *netdev,
 		.gem_port_id = gem_port_id,
 		.queue = queue,
 	};
-	struct airoha_xpon_vlan_undo undo;
+	struct airoha_xpon_tx_undo undo;
 	struct net_device *upper = skb->dev;
 	u16 old_queue = skb_get_queue_mapping(skb);
 	struct netdev_queue *txq;
+	bool info_valid = false;
 	netdev_tx_t ret;
 	int rewritten;
 
@@ -6988,7 +7052,8 @@ netdev_tx_t airoha_eth_xmit_xpon_data(struct net_device *netdev,
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
-	rewritten = airoha_xpon_tx_vlan(dev, skb, gem_port_id, &info, &undo);
+	rewritten = airoha_xpon_tx_vlan(dev, skb, gem_port_id, &info,
+					&info_valid, &undo);
 	if (rewritten < 0) {
 		dev_kfree_skb_any(skb);
 		netdev->stats.tx_dropped++;
@@ -7001,11 +7066,8 @@ netdev_tx_t airoha_eth_xmit_xpon_data(struct net_device *netdev,
 	ret = __airoha_dev_xmit(skb, netdev, &info);
 	__netif_tx_unlock_bh(txq);
 	if (ret == NETDEV_TX_BUSY) {
-		if (rewritten && airoha_xpon_vlan_restore(skb, &undo)) {
-			dev_kfree_skb_any(skb);
-			netdev->stats.tx_dropped++;
-			return NETDEV_TX_OK;
-		}
+		if (undo.hw_applied || undo.sw_applied)
+			airoha_xpon_tx_undo(skb, &undo);
 		skb->dev = upper;
 		skb_set_queue_mapping(skb, old_queue);
 	}

@@ -22,17 +22,18 @@ static void xpon_netlink_release(struct kref *ref)
 
 	fwnode_handle_put(link->xpon_fwnode);
 	dev_put(link->netdev);
-	kfree(link);
+	kfree_rcu(link, rcu);
 }
 
 static void xpon_netlink_bind_pair(struct xpon_device *xpon,
 				   struct xpon_netdev_link *link)
 {
 	mutex_lock(&xpon->mode_lock);
-	if (!READ_ONCE(xpon->unregistering) && !xpon->netlink && !link->xpon) {
+	if (!READ_ONCE(xpon->unregistering) && !rcu_access_pointer(xpon->netlink) &&
+	    !link->xpon) {
 		kref_get(&link->ref);
-		xpon->netlink = link;
-		link->xpon = xpon;
+		WRITE_ONCE(link->xpon, xpon);
+		rcu_assign_pointer(xpon->netlink, link);
 		xpon_sysfs_refresh_links(xpon);
 	}
 	mutex_unlock(&xpon->mode_lock);
@@ -72,19 +73,41 @@ void xpon_netdev_unbind_device(struct xpon_device *xpon)
 
 	mutex_lock(&xpon_netlinks_lock);
 	mutex_lock(&xpon->mode_lock);
-	link = xpon->netlink;
+	link = rcu_dereference_protected(xpon->netlink,
+					 lockdep_is_held(&xpon->mode_lock));
 	if (link) {
-		xpon->netlink = NULL;
-		link->xpon = NULL;
+		rcu_assign_pointer(xpon->netlink, NULL);
+		WRITE_ONCE(link->xpon, NULL);
 	}
 	mutex_unlock(&xpon->mode_lock);
 	mutex_unlock(&xpon_netlinks_lock);
 
 	if (link) {
+		synchronize_rcu();
 		netif_carrier_off(link->netdev);
 		netif_dormant_off(link->netdev);
 		kref_put(&link->ref, xpon_netlink_release);
 	}
+}
+
+struct xpon_netdev_link *xpon_netdev_get_link(struct xpon_device *xpon)
+{
+	struct xpon_netdev_link *link;
+
+	if (!xpon)
+		return NULL;
+	rcu_read_lock();
+	link = rcu_dereference(xpon->netlink);
+	if (link && !kref_get_unless_zero(&link->ref))
+		link = NULL;
+	rcu_read_unlock();
+	return link;
+}
+
+void xpon_netdev_put_link(struct xpon_netdev_link *link)
+{
+	if (link)
+		kref_put(&link->ref, xpon_netlink_release);
 }
 
 struct xpon_netdev_link *
@@ -191,12 +214,15 @@ EXPORT_SYMBOL_GPL(xpon_netdev_stop);
 
 void xpon_netdev_update_carrier(struct xpon_device *xpon)
 {
-	struct xpon_netdev_link *link = READ_ONCE(xpon->netlink);
+	struct xpon_netdev_link *link;
 	struct xpon_state st;
 	unsigned long flags;
 
-	if (!link || !link->netdev)
+	link = xpon_netdev_get_link(xpon);
+	if (!link || !link->netdev) {
+		xpon_netdev_put_link(link);
 		return;
+	}
 
 	spin_lock_irqsave(&xpon->state_lock, flags);
 	st = xpon->state;
@@ -209,6 +235,7 @@ void xpon_netdev_update_carrier(struct xpon_device *xpon)
 		netif_dormant_off(link->netdev);
 		netif_carrier_on(link->netdev);
 	}
+	xpon_netdev_put_link(link);
 }
 
 static unsigned int xpon_llid_limit(const struct xpon_device *xpon)
@@ -241,9 +268,11 @@ EXPORT_SYMBOL_GPL(xpon_netdev_llid_registered);
 int xpon_netdev_ctrl_xmit(struct xpon_device *xpon, struct sk_buff *skb,
 			  u16 port_id, u8 channel, u32 flags)
 {
-	struct xpon_netdev_link *link = READ_ONCE(xpon->netlink);
+	struct xpon_netdev_link *link = xpon_netdev_get_link(xpon);
+	int ret;
 
 	if (!link || !link->ops->ctrl_xmit) {
+		xpon_netdev_put_link(link);
 		dev_kfree_skb_any(skb);
 		return -ENODEV;
 	}
@@ -259,8 +288,11 @@ int xpon_netdev_ctrl_xmit(struct xpon_device *xpon, struct sk_buff *skb,
 		/* IEEE descriptors select the LLID by channel, not the GEM field. */
 		port_id = 0;
 	}
-	return link->ops->ctrl_xmit(link->netdev, skb, port_id, channel, flags);
+	ret = link->ops->ctrl_xmit(link->netdev, skb, port_id, channel, flags);
+	xpon_netdev_put_link(link);
+	return ret;
 bad_link:
+	xpon_netdev_put_link(link);
 	dev_kfree_skb_any(skb);
 	return -ENOLINK;
 }
@@ -345,6 +377,48 @@ bool xpon_netdev_rx_data(struct xpon_netdev_link *link, struct sk_buff *skb,
 	return xpon_endpoint_deliver(xpon, ep_type, wire_id, skb);
 }
 EXPORT_SYMBOL_GPL(xpon_netdev_rx_data);
+
+int xpon_netdev_sw_tx(struct xpon_netdev_link *link, struct sk_buff *skb,
+		      struct xpon_pkt_ctx *ctx, struct xpon_vlan_undo *undo)
+{
+	struct xpon_device *xpon;
+	int ret = 0;
+
+	if (IS_ERR_OR_NULL(link) || !skb || !ctx)
+		return 0;
+
+	rcu_read_lock();
+	xpon = READ_ONCE(link->xpon);
+	if (xpon && !READ_ONCE(xpon->unregistering)) {
+		if (!ctx->dir)
+			ctx->dir = XPON_UAPI_RULE_UPSTREAM;
+		ret = xpon_vlan_sw_tx(xpon, skb, ctx, undo);
+	}
+	rcu_read_unlock();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(xpon_netdev_sw_tx);
+
+int xpon_netdev_sw_rx(struct xpon_netdev_link *link, struct sk_buff *skb,
+		      struct xpon_pkt_ctx *ctx)
+{
+	struct xpon_device *xpon;
+	int ret = 0;
+
+	if (IS_ERR_OR_NULL(link) || !skb || !ctx)
+		return 0;
+
+	rcu_read_lock();
+	xpon = READ_ONCE(link->xpon);
+	if (xpon && !READ_ONCE(xpon->unregistering)) {
+		if (!ctx->dir)
+			ctx->dir = XPON_UAPI_RULE_DOWNSTREAM;
+		ret = xpon_vlan_sw_rx(xpon, skb, ctx);
+	}
+	rcu_read_unlock();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(xpon_netdev_sw_rx);
 
 int xpon_ethtool_get_link_ksettings(struct xpon_netdev_link *link,
 				    struct ethtool_link_ksettings *cmd)

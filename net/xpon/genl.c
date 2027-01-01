@@ -99,6 +99,24 @@ static const struct nla_policy xpon_genl_policy[XPON_ATTR_MAX + 1] = {
 	[XPON_ATTR_REBOOT_DEPTH]	= { .type = NLA_U8 },
 	[XPON_ATTR_REPORT_QUEUE_BITMAP]	= { .type = NLA_U8 },
 	[XPON_ATTR_REPORT_MODE]		= { .type = NLA_U8 },
+	[XPON_ATTR_RULE_HW_FLAGS]	= { .type = NLA_U32 },
+	[XPON_ATTR_RULE_MATCH_CAPS]	= { .type = NLA_U64 },
+	[XPON_ATTR_RULE_ACT_CAPS]	= { .type = NLA_U64 },
+	[XPON_ATTR_FILTER_CAPS]		= { .type = NLA_U32 },
+	[XPON_ATTR_MATCH_OUTER_DEI]	= { .type = NLA_U8 },
+	[XPON_ATTR_MATCH_INNER_DEI]	= { .type = NLA_U8 },
+	[XPON_ATTR_ACT_OUTER_DEI]	= { .type = NLA_U8 },
+	[XPON_ATTR_ACT_INNER_DEI]	= { .type = NLA_U8 },
+	[XPON_ATTR_ANI_ID]		= { .type = NLA_U16 },
+	[XPON_ATTR_METER_ID]		= { .type = NLA_U16 },
+	[XPON_ATTR_DSCP_MAP]		= { .type = NLA_BINARY, .len = XPON_DSCP_MAP_SIZE },
+	[XPON_ATTR_PCP_MODE]		= { .type = NLA_U8 },
+	[XPON_ATTR_IGMP_MODE]		= { .type = NLA_U8 },
+	[XPON_ATTR_IGMP_TCI]		= { .type = NLA_U16 },
+	[XPON_ATTR_DS_VLAN_MODE]	= { .type = NLA_U8 },
+	[XPON_ATTR_DS_UNMATCH_ACT]	= { .type = NLA_U8 },
+	[XPON_ATTR_RULE_HIT_PACKETS]	= { .type = NLA_U64 },
+	[XPON_ATTR_RULE_HIT_BYTES]	= { .type = NLA_U64 },
 };
 
 static struct genl_family xpon_genl_family;
@@ -130,6 +148,7 @@ static int put_dev_ident(struct sk_buff *msg, struct xpon_device *xpon)
 static int fill_dev_msg(struct sk_buff *msg, struct xpon_device *xpon,
 			u32 portid, u32 seq, int flags, u8 cmd)
 {
+	struct xpon_datapath_caps dp_caps = {};
 	void *hdr;
 	struct nlattr *modes_nest;
 	size_t i;
@@ -140,6 +159,8 @@ static int fill_dev_msg(struct sk_buff *msg, struct xpon_device *xpon,
 
 	if (put_dev_ident(msg, xpon))
 		goto err;
+
+	xpon_datapath_get_caps(xpon, &dp_caps);
 
 	mutex_lock(&xpon->mode_lock);
 	if (nla_put_u8(msg, XPON_ATTR_TECH, xpon->state.mode.tech) ||
@@ -154,7 +175,12 @@ static int fill_dev_msg(struct sk_buff *msg, struct xpon_device *xpon,
 	    nla_put_u8(msg, XPON_ATTR_MAX_QUEUES, xpon->limits.max_queues) ||
 	    nla_put_u8(msg, XPON_ATTR_MAX_REPORT_SETS, xpon->limits.max_report_sets) ||
 	    nla_put_u8(msg, XPON_ATTR_UNI_COUNT, xpon->uni_count) ||
-	    nla_put_u8(msg, XPON_ATTR_ONU_TYPE, xpon->cfg.onu_type)) {
+	    nla_put_u8(msg, XPON_ATTR_ONU_TYPE, xpon->cfg.onu_type) ||
+	    nla_put_u64_64bit(msg, XPON_ATTR_RULE_MATCH_CAPS,
+			      dp_caps.rule_match_caps, XPON_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, XPON_ATTR_RULE_ACT_CAPS,
+			      dp_caps.rule_action_caps, XPON_ATTR_PAD) ||
+	    nla_put_u32(msg, XPON_ATTR_FILTER_CAPS, dp_caps.filter_caps)) {
 		mutex_unlock(&xpon->mode_lock);
 		goto err;
 	}
@@ -1092,6 +1118,10 @@ static int xpon_nl_rule_new(struct sk_buff *skb, struct genl_info *info)
 		r.priority = nla_get_u16(info->attrs[XPON_ATTR_RULE_PRIORITY]);
 	if (info->attrs[XPON_ATTR_UNI_ID])
 		r.uni_id = nla_get_u16(info->attrs[XPON_ATTR_UNI_ID]);
+	if (info->attrs[XPON_ATTR_ANI_ID])
+		r.ani_id = nla_get_u16(info->attrs[XPON_ATTR_ANI_ID]);
+	if (info->attrs[XPON_ATTR_METER_ID])
+		r.meter_id = nla_get_u16(info->attrs[XPON_ATTR_METER_ID]);
 	if (info->attrs[XPON_ATTR_WIRE_ID])
 		r.wire_id = nla_get_u16(info->attrs[XPON_ATTR_WIRE_ID]);
 	if (info->attrs[XPON_ATTR_ALLOC_ID])
@@ -1107,12 +1137,20 @@ static int xpon_nl_rule_new(struct sk_buff *skb, struct genl_info *info)
 		r.match.outer_vid = nla_get_u16(info->attrs[XPON_ATTR_MATCH_OUTER_VID]);
 	if (info->attrs[XPON_ATTR_MATCH_OUTER_PCP])
 		r.match.outer_pcp = nla_get_u8(info->attrs[XPON_ATTR_MATCH_OUTER_PCP]);
+	if (info->attrs[XPON_ATTR_MATCH_OUTER_DEI]) {
+		r.match.outer_dei_valid = true;
+		r.match.outer_dei = !!nla_get_u8(info->attrs[XPON_ATTR_MATCH_OUTER_DEI]);
+	}
 	if (info->attrs[XPON_ATTR_MATCH_INNER_TPID])
 		r.match.inner_tpid = cpu_to_be16(nla_get_u16(info->attrs[XPON_ATTR_MATCH_INNER_TPID]));
 	if (info->attrs[XPON_ATTR_MATCH_INNER_VID])
 		r.match.inner_vid = nla_get_u16(info->attrs[XPON_ATTR_MATCH_INNER_VID]);
 	if (info->attrs[XPON_ATTR_MATCH_INNER_PCP])
 		r.match.inner_pcp = nla_get_u8(info->attrs[XPON_ATTR_MATCH_INNER_PCP]);
+	if (info->attrs[XPON_ATTR_MATCH_INNER_DEI]) {
+		r.match.inner_dei_valid = true;
+		r.match.inner_dei = !!nla_get_u8(info->attrs[XPON_ATTR_MATCH_INNER_DEI]);
+	}
 	if (info->attrs[XPON_ATTR_MATCH_ETHERTYPE])
 		r.match.ethertype = cpu_to_be16(nla_get_u16(info->attrs[XPON_ATTR_MATCH_ETHERTYPE]));
 
@@ -1128,6 +1166,8 @@ static int xpon_nl_rule_new(struct sk_buff *skb, struct genl_info *info)
 		r.action.new_outer_vid = nla_get_u16(info->attrs[XPON_ATTR_ACT_OUTER_VID]);
 	if (info->attrs[XPON_ATTR_ACT_OUTER_PCP])
 		r.action.new_outer_pcp = nla_get_u8(info->attrs[XPON_ATTR_ACT_OUTER_PCP]);
+	if (info->attrs[XPON_ATTR_ACT_OUTER_DEI])
+		r.action.new_outer_dei = nla_get_u8(info->attrs[XPON_ATTR_ACT_OUTER_DEI]);
 	if (info->attrs[XPON_ATTR_ACT_PUSH_INNER])
 		r.action.push_inner = !!nla_get_u8(info->attrs[XPON_ATTR_ACT_PUSH_INNER]);
 	if (info->attrs[XPON_ATTR_ACT_INNER_TPID])
@@ -1136,6 +1176,8 @@ static int xpon_nl_rule_new(struct sk_buff *skb, struct genl_info *info)
 		r.action.new_inner_vid = nla_get_u16(info->attrs[XPON_ATTR_ACT_INNER_VID]);
 	if (info->attrs[XPON_ATTR_ACT_INNER_PCP])
 		r.action.new_inner_pcp = nla_get_u8(info->attrs[XPON_ATTR_ACT_INNER_PCP]);
+	if (info->attrs[XPON_ATTR_ACT_INNER_DEI])
+		r.action.new_inner_dei = nla_get_u8(info->attrs[XPON_ATTR_ACT_INNER_DEI]);
 
 	ret = xpon_rule_apply(xpon, &r);
 	xpon_device_put(xpon);
@@ -1161,42 +1203,92 @@ static int xpon_nl_rule_del(struct sk_buff *skb, struct genl_info *info)
 static int xpon_nl_rule_dump(struct sk_buff *skb, struct netlink_callback *cb)
 {
 	struct xpon_device *xpon = xpon_find_by_id(0);
-	struct xpon_rule *r;
+	struct xpon_rule *r, snap;
+	struct xpon_rule_stats rst;
 	unsigned long idx = cb->args[0];
 
 	if (!xpon)
 		return 0;
 
-	mutex_lock(&xpon->prov_lock);
-	xa_for_each_start(&xpon->rules, idx, r, idx) {
-		void *hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
-					cb->nlh->nlmsg_seq, &xpon_genl_family,
-					NLM_F_MULTI, XPON_CMD_RULE_GET);
+	for (;;) {
+		void *hdr;
+		bool found = false;
+
+		mutex_lock(&xpon->prov_lock);
+		r = xa_find(&xpon->rules, &idx, ULONG_MAX, XA_PRESENT);
+		if (r) {
+			snap = *r;
+			found = true;
+		}
+		mutex_unlock(&xpon->prov_lock);
+		if (!found)
+			break;
+
+		memset(&rst, 0, sizeof(rst));
+		if (snap.hw_flags & XPON_RULE_HW_STATS)
+			xpon_rule_get_stats(xpon, snap.id, &rst);
+
+		hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
+				  cb->nlh->nlmsg_seq, &xpon_genl_family,
+				  NLM_F_MULTI, XPON_CMD_RULE_GET);
 		if (!hdr)
 			break;
 		if (put_dev_ident(skb, xpon) ||
-		    nla_put_u32(skb, XPON_ATTR_ID, r->id) ||
-		    nla_put_u8(skb, XPON_ATTR_RULE_ORIGIN, r->origin) ||
-		    nla_put_u8(skb, XPON_ATTR_RULE_DIR, r->dir) ||
-		    nla_put_u16(skb, XPON_ATTR_RULE_PRIORITY, r->priority) ||
-		    nla_put_u16(skb, XPON_ATTR_UNI_ID, r->uni_id) ||
-		    nla_put_u16(skb, XPON_ATTR_WIRE_ID, r->wire_id) ||
-		    nla_put_u16(skb, XPON_ATTR_ALLOC_ID, r->tcont_alloc_id) ||
-		    nla_put_u8(skb, XPON_ATTR_QUEUE, r->queue) ||
-		    nla_put_u8(skb, XPON_ATTR_OFFLOADED, r->offloaded) ||
-		    nla_put_u8(skb, XPON_ATTR_MATCH_TAG_COUNT, r->match.tag_count) ||
-		    nla_put_u16(skb, XPON_ATTR_MATCH_OUTER_VID, r->match.outer_vid) ||
-		    nla_put_u8(skb, XPON_ATTR_ACT_DROP, r->action.drop) ||
-		    nla_put_u8(skb, XPON_ATTR_ACT_POP_TAGS, r->action.pop_tags) ||
-		    nla_put_u8(skb, XPON_ATTR_ACT_PUSH_OUTER, r->action.push_outer) ||
-		    nla_put_u16(skb, XPON_ATTR_ACT_OUTER_VID, r->action.new_outer_vid)) {
+		    nla_put_u32(skb, XPON_ATTR_ID, snap.id) ||
+		    nla_put_u8(skb, XPON_ATTR_RULE_ORIGIN, snap.origin) ||
+		    nla_put_u8(skb, XPON_ATTR_RULE_DIR, snap.dir) ||
+		    nla_put_u16(skb, XPON_ATTR_RULE_PRIORITY, snap.priority) ||
+		    nla_put_u16(skb, XPON_ATTR_UNI_ID, snap.uni_id) ||
+		    nla_put_u16(skb, XPON_ATTR_ANI_ID, snap.ani_id) ||
+		    nla_put_u16(skb, XPON_ATTR_METER_ID, snap.meter_id) ||
+		    nla_put_u16(skb, XPON_ATTR_WIRE_ID, snap.wire_id) ||
+		    nla_put_u16(skb, XPON_ATTR_ALLOC_ID, snap.tcont_alloc_id) ||
+		    nla_put_u8(skb, XPON_ATTR_QUEUE, snap.queue) ||
+		    nla_put_u8(skb, XPON_ATTR_OFFLOADED, snap.offloaded) ||
+		    nla_put_u32(skb, XPON_ATTR_RULE_HW_FLAGS, snap.hw_flags) ||
+		    nla_put_u8(skb, XPON_ATTR_MATCH_TAG_COUNT, snap.match.tag_count) ||
+		    nla_put_u16(skb, XPON_ATTR_MATCH_OUTER_TPID,
+				be16_to_cpu(snap.match.outer_tpid)) ||
+		    nla_put_u16(skb, XPON_ATTR_MATCH_OUTER_VID, snap.match.outer_vid) ||
+		    nla_put_u8(skb, XPON_ATTR_MATCH_OUTER_PCP, snap.match.outer_pcp) ||
+		    (snap.match.outer_dei_valid &&
+		     nla_put_u8(skb, XPON_ATTR_MATCH_OUTER_DEI, snap.match.outer_dei)) ||
+		    nla_put_u16(skb, XPON_ATTR_MATCH_INNER_TPID,
+				be16_to_cpu(snap.match.inner_tpid)) ||
+		    nla_put_u16(skb, XPON_ATTR_MATCH_INNER_VID, snap.match.inner_vid) ||
+		    nla_put_u8(skb, XPON_ATTR_MATCH_INNER_PCP, snap.match.inner_pcp) ||
+		    (snap.match.inner_dei_valid &&
+		     nla_put_u8(skb, XPON_ATTR_MATCH_INNER_DEI, snap.match.inner_dei)) ||
+		    nla_put_u16(skb, XPON_ATTR_MATCH_ETHERTYPE,
+				be16_to_cpu(snap.match.ethertype)) ||
+		    nla_put_u8(skb, XPON_ATTR_ACT_DROP, snap.action.drop) ||
+		    nla_put_u8(skb, XPON_ATTR_ACT_POP_TAGS, snap.action.pop_tags) ||
+		    nla_put_u8(skb, XPON_ATTR_ACT_PUSH_OUTER, snap.action.push_outer) ||
+		    nla_put_u16(skb, XPON_ATTR_ACT_OUTER_TPID,
+				be16_to_cpu(snap.action.new_outer_tpid)) ||
+		    nla_put_u16(skb, XPON_ATTR_ACT_OUTER_VID, snap.action.new_outer_vid) ||
+		    nla_put_u8(skb, XPON_ATTR_ACT_OUTER_PCP, snap.action.new_outer_pcp) ||
+		    nla_put_u8(skb, XPON_ATTR_ACT_OUTER_DEI, snap.action.new_outer_dei) ||
+		    nla_put_u8(skb, XPON_ATTR_ACT_PUSH_INNER, snap.action.push_inner) ||
+		    nla_put_u16(skb, XPON_ATTR_ACT_INNER_TPID,
+				be16_to_cpu(snap.action.new_inner_tpid)) ||
+		    nla_put_u16(skb, XPON_ATTR_ACT_INNER_VID, snap.action.new_inner_vid) ||
+		    nla_put_u8(skb, XPON_ATTR_ACT_INNER_PCP, snap.action.new_inner_pcp) ||
+		    nla_put_u8(skb, XPON_ATTR_ACT_INNER_DEI, snap.action.new_inner_dei) ||
+		    (rst.valid &&
+		     (nla_put_u64_64bit(skb, XPON_ATTR_RULE_HIT_PACKETS,
+					rst.packets, XPON_ATTR_PAD) ||
+		      nla_put_u64_64bit(skb, XPON_ATTR_RULE_HIT_BYTES,
+					rst.bytes, XPON_ATTR_PAD)))) {
 			genlmsg_cancel(skb, hdr);
 			break;
 		}
 		genlmsg_end(skb, hdr);
-		cb->args[0] = idx + 1;
+		if (idx == ULONG_MAX)
+			break;
+		idx++;
+		cb->args[0] = idx;
 	}
-	mutex_unlock(&xpon->prov_lock);
 	xpon_device_put(xpon);
 	return skb->len;
 }

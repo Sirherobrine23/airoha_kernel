@@ -959,13 +959,16 @@ static void airoha_xpon_fill_vlan_rule(struct xpon_vlan_rule *dst,
 	dst->drop = action->drop;
 	dst->pop_tags = action->pop_tags;
 	dst->push_outer = action->push_outer;
-	if (action->push_outer) {
+	if (action->push_outer ||
+	    (action->rewrite_outer && !action->pop_tags && !action->push_inner)) {
 		dst->new_tpid = action->new_outer_tpid;
-		if (action->new_outer_vid < 4096) {
+		if (action->new_outer_vid_mode == XPON_VID_ACT_VALUE &&
+		    action->new_outer_vid < 4096) {
 			dst->new_tci |= action->new_outer_vid & VLAN_VID_MASK;
 			dst->new_tci_mask |= VLAN_VID_MASK;
 		}
-		if (action->new_outer_pcp < 8) {
+		if (action->new_outer_pcp_mode == XPON_PCP_ACT_VALUE &&
+		    action->new_outer_pcp < 8) {
 			dst->new_tci |= FIELD_PREP(VLAN_PRIO_MASK,
 						   action->new_outer_pcp);
 			dst->new_tci_mask |= VLAN_PRIO_MASK;
@@ -974,11 +977,13 @@ static void airoha_xpon_fill_vlan_rule(struct xpon_vlan_rule *dst,
 	dst->push_inner = action->push_inner;
 	if (action->push_inner) {
 		dst->new_inner_tpid = action->new_inner_tpid;
-		if (action->new_inner_vid < 4096) {
+		if (action->new_inner_vid_mode == XPON_VID_ACT_VALUE &&
+		    action->new_inner_vid < 4096) {
 			dst->new_inner_tci |= action->new_inner_vid & VLAN_VID_MASK;
 			dst->new_inner_tci_mask |= VLAN_VID_MASK;
 		}
-		if (action->new_inner_pcp < 8) {
+		if (action->new_inner_pcp_mode == XPON_PCP_ACT_VALUE &&
+		    action->new_inner_pcp < 8) {
 			dst->new_inner_tci |= FIELD_PREP(VLAN_PRIO_MASK,
 							 action->new_inner_pcp);
 			dst->new_inner_tci_mask |= VLAN_PRIO_MASK;
@@ -986,62 +991,144 @@ static void airoha_xpon_fill_vlan_rule(struct xpon_vlan_rule *dst,
 	}
 }
 
-static void airoha_xpon_invert_vlan_rule(const struct xpon_vlan_rule *up,
+static void airoha_xpon_invert_vlan_rule(const struct xpon_rule *up_rule,
 					 struct xpon_vlan_rule *down)
 {
-	unsigned int in_tags = up->tag_mode == XPON_VLAN_UNTAGGED ? 0 :
-			       (up->tag_mode == XPON_VLAN_DOUBLE_TAG ? 2 : 1);
-	unsigned int out_tags = in_tags - up->pop_tags +
-				!!up->push_inner + !!up->push_outer;
+	struct xpon_vlan_port_cfg pcfg = {
+		.ds_mode = XPON_DS_MODE_INVERSE,
+		.ds_mode_mask = XPON_DS_MASK_ALL,
+	};
+	struct xpon_rule ds_rule = {};
+
+	if (!xpon_vlan_invert_rule(up_rule, &pcfg, &ds_rule)) {
+		memset(down, 0, sizeof(*down));
+		airoha_xpon_fill_vlan_rule(down, &ds_rule.match, &ds_rule.action);
+		return;
+	}
 
 	memset(down, 0, sizeof(*down));
-	down->tag_mode = out_tags == 0 ? XPON_VLAN_UNTAGGED :
-			 (out_tags >= 2 ? XPON_VLAN_DOUBLE_TAG :
-					  XPON_VLAN_SINGLE_TAG);
-
-	if (up->push_outer) {
-		down->tpid = up->new_tpid ?: up->tpid;
-		down->tci = (up->tci & ~up->new_tci_mask) | up->new_tci;
-		down->tci_mask = up->tci_mask | up->new_tci_mask;
-	} else {
-		down->tpid = up->tpid;
-		down->tci = up->tci;
-		down->tci_mask = up->tci_mask;
-	}
-	if (up->push_inner) {
-		down->inner_tpid = up->new_inner_tpid ?: up->inner_tpid;
-		down->inner_tci = (up->inner_tci & ~up->new_inner_tci_mask) |
-				  up->new_inner_tci;
-		down->inner_tci_mask = up->inner_tci_mask | up->new_inner_tci_mask;
-	} else {
-		down->inner_tpid = up->inner_tpid;
-		down->inner_tci = up->inner_tci;
-		down->inner_tci_mask = up->inner_tci_mask;
-	}
-
-	down->pop_tags = (up->push_outer ? 1 : 0) + (up->push_inner ? 1 : 0);
-	if (up->pop_tags >= 1) {
-		down->push_outer = true;
-		down->new_tpid = up->tpid;
-		down->new_tci = up->tci;
-		down->new_tci_mask = up->tci_mask;
-	}
-	if (up->pop_tags >= 2) {
-		down->push_inner = true;
-		down->new_inner_tpid = up->inner_tpid;
-		down->new_inner_tci = up->inner_tci;
-		down->new_inner_tci_mask = up->inner_tci_mask;
-	}
+	airoha_xpon_fill_vlan_rule(down, &up_rule->match, &up_rule->action);
+	down->drop = false;
+	down->pop_tags = 0;
+	down->push_outer = false;
+	down->push_inner = false;
 }
 
-static int airoha_xpon_ndev_offload_rule(struct net_device *netdev,
-					 const struct xpon_rule *rule,
-					 bool add)
+static u32 airoha_xpon_rule_hw_flags(struct airoha_gdm_dev *dev,
+				     const struct xpon_rule *rule,
+				     bool *ppe_unsafe)
 {
-	struct xpon_vlan_config vcfg = {};
+	const struct xpon_vlan_match *m = &rule->match;
+	const struct xpon_vlan_action *a = &rule->action;
+	bool has_vlan_action = a->drop || a->pop_tags || a->push_outer ||
+			       a->push_inner || a->rewrite_outer ||
+			       a->rewrite_inner;
+	bool sw_match, sw_action;
+	enum xpon_tech mode;
+	u32 flags = 0;
+
+	sw_match = rule->ext_match_count > 0 ||
+		   rule->wire_id == XPON_WIRE_ID_ANY ||
+		   m->ethertype != 0 ||
+		   m->outer_dei_valid || m->inner_dei_valid ||
+		   m->outer_tpid_mode == XPON_TPID_MATCH_CUSTOM ||
+		   m->inner_tpid_mode == XPON_TPID_MATCH_CUSTOM ||
+		   m->tag_count == XPON_TAG_COUNT_ANY ||
+		   m->tag_count >= 2 ||
+		   (m->outer_tpid && m->outer_tpid != htons(ETH_P_8021Q)) ||
+		   m->inner_tpid != 0 ||
+		   (rule->ani_id && rule->ani_id != XPON_ANI_ANY);
+
+	sw_action = a->pop_tags > 1 ||
+		    a->push_inner || a->rewrite_inner ||
+		    (a->new_outer_tpid && a->new_outer_tpid != htons(ETH_P_8021Q)) ||
+		    (a->new_outer_tpid_mode != XPON_TPID_ACT_DEFAULT &&
+		     a->new_outer_tpid_mode != XPON_TPID_ACT_8100) ||
+		    (a->new_outer_vid_mode != XPON_VID_ACT_VALUE &&
+		     a->new_outer_vid_mode != XPON_VID_ACT_PRESERVE) ||
+		    (a->new_outer_pcp_mode != XPON_PCP_ACT_VALUE &&
+		     a->new_outer_pcp_mode != XPON_PCP_ACT_PRESERVE) ||
+		    a->new_outer_dei != XPON_DEI_ACT_PRESERVE ||
+		    a->new_inner_tpid_mode != XPON_TPID_ACT_DEFAULT ||
+		    (a->new_inner_vid_mode != XPON_VID_ACT_VALUE &&
+		     a->new_inner_vid_mode != XPON_VID_ACT_PRESERVE) ||
+		    (a->new_inner_pcp_mode != XPON_PCP_ACT_VALUE &&
+		     a->new_inner_pcp_mode != XPON_PCP_ACT_PRESERVE) ||
+		    a->new_inner_dei != XPON_DEI_ACT_PRESERVE;
+
+	*ppe_unsafe = sw_match || sw_action;
+	mode = READ_ONCE(dev->xpon_mode);
+
+	if (!sw_match && !a->drop && rule->dir != XPON_UAPI_RULE_DOWNSTREAM &&
+	    airoha_xpon_mode_is_itu(mode) &&
+	    (rule->wire_id || rule->tcont_alloc_id))
+		flags |= XPON_RULE_HW_CLASSIFY;
+
+	if (!sw_match && !sw_action && has_vlan_action) {
+		if (rule->dir != XPON_UAPI_RULE_DOWNSTREAM)
+			flags |= XPON_RULE_HW_VLAN_TX;
+		if (rule->dir != XPON_UAPI_RULE_UPSTREAM)
+			flags |= XPON_RULE_HW_VLAN_RX;
+	}
+
+	return flags;
+}
+
+static int airoha_xpon_ndev_get_datapath_caps(struct net_device *netdev,
+					      struct xpon_datapath_caps *caps)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+
+	caps->rule_match_caps =
+		XPON_RULE_MATCH_CAP_TAG_COUNT |
+		XPON_RULE_MATCH_CAP_OUTER_TPID |
+		XPON_RULE_MATCH_CAP_OUTER_VID |
+		XPON_RULE_MATCH_CAP_OUTER_PCP |
+		XPON_RULE_MATCH_CAP_UNI_ID |
+		XPON_RULE_MATCH_CAP_WIRE_ID |
+		XPON_RULE_MATCH_CAP_WILDCARD;
+
+	caps->rule_action_caps =
+		XPON_RULE_ACT_CAP_DROP |
+		XPON_RULE_ACT_CAP_POP_1 |
+		XPON_RULE_ACT_CAP_PUSH_OUTER |
+		XPON_RULE_ACT_CAP_REWRITE_OUTER |
+		XPON_RULE_ACT_CAP_CLASSIFY_Q |
+		XPON_RULE_ACT_CAP_CLASSIFY_WIRE |
+		XPON_RULE_ACT_CAP_CLASSIFY_TC |
+		XPON_RULE_ACT_CAP_DS_INVERSE;
+
+	if (!airoha_is_econet(dev->eth))
+		caps->rule_action_caps |= XPON_RULE_ACT_CAP_METER;
+
+	caps->filter_caps = 0;
+	return 0;
+}
+
+static int airoha_xpon_ndev_check_rule(struct net_device *netdev,
+				       const struct xpon_rule *rule,
+				       u32 *supported_hw_flags)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+	bool ppe_unsafe = false;
+
+	*supported_hw_flags = airoha_xpon_rule_hw_flags(dev, rule, &ppe_unsafe);
+	return 0;
+}
+
+static int airoha_xpon_ndev_program_rule(struct net_device *netdev,
+					 const struct xpon_rule *rule,
+					 bool add, u32 *hw_flags)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
 	struct airoha_xpon_service_cfg scfg = {};
-	bool has_vlan_action;
+	struct xpon_vlan_config vcfg = {};
+	bool has_vlan_action, ppe_unsafe = false;
+	u32 achieved = 0, capable;
 	int ret;
+
+	if (hw_flags)
+		*hw_flags = 0;
 
 	if (!add) {
 		airoha_eth_xpon_delete_vlan(netdev, rule->id);
@@ -1049,8 +1136,52 @@ static int airoha_xpon_ndev_offload_rule(struct net_device *netdev,
 		return 0;
 	}
 
+	capable = airoha_xpon_rule_hw_flags(dev, rule, &ppe_unsafe);
 	has_vlan_action = rule->action.drop || rule->action.pop_tags ||
-			  rule->action.push_outer || rule->action.push_inner;
+			  rule->action.push_outer || rule->action.push_inner ||
+			  rule->action.rewrite_outer || rule->action.rewrite_inner;
+
+	/*
+	 * Install a PPE safety guard when a rule uses features PPE cannot
+	 * match/rewrite accurately (DEI, EtherType, multi-tag, DSCP->PBIT,
+	 * copy tags, ext_match). net/xpon executes the full rule in SW.
+	 */
+	if (ppe_unsafe) {
+		vcfg.cookie = rule->id;
+		vcfg.port_id = rule->uni_id;
+		vcfg.wire_id = rule->wire_id;
+		vcfg.priority = rule->priority;
+		vcfg.origin = rule->origin;
+		vcfg.ppe_unsafe = true;
+		vcfg.sw_only = true;
+		vcfg.downstream_only = (rule->dir == XPON_UAPI_RULE_DOWNSTREAM);
+		vcfg.downstream_valid = (rule->dir != XPON_UAPI_RULE_UPSTREAM);
+		ret = airoha_eth_xpon_replace_vlan(netdev, &vcfg);
+		if (ret)
+			netdev_warn(netdev,
+				    "xpon: failed to install PPE guard for SW-only rule %u (wire %u): %d\n",
+				    rule->id, rule->wire_id, ret);
+
+		if (capable & XPON_RULE_HW_CLASSIFY) {
+			scfg.cookie = rule->id;
+			scfg.origin = rule->origin;
+			scfg.gem_port_id = rule->wire_id;
+			scfg.tcont = rule->tcont_hw_slot & 0x1f;
+			scfg.queue = rule->queue;
+			scfg.vlan_valid = (rule->match.outer_vid < 4096);
+			scfg.vlan_id = scfg.vlan_valid ? rule->match.outer_vid : 0;
+			scfg.pcp_valid = (rule->match.outer_pcp < 8);
+			scfg.pcp = scfg.pcp_valid ? rule->match.outer_pcp : 0;
+			scfg.default_service = !scfg.vlan_valid && !scfg.pcp_valid;
+			scfg.valid = true;
+			if (!airoha_eth_xpon_add_service(netdev, &scfg))
+				achieved |= XPON_RULE_HW_CLASSIFY;
+		}
+
+		if (hw_flags)
+			*hw_flags = achieved;
+		return 0;
+	}
 
 	/*
 	 * Downstream-only rules (e.g. Multicast GEM IWTP for IPTV or
@@ -1066,11 +1197,17 @@ static int airoha_xpon_ndev_offload_rule(struct net_device *netdev,
 		vcfg.port_id = rule->uni_id;
 		vcfg.wire_id = rule->wire_id;
 		vcfg.priority = rule->priority;
+		vcfg.origin = rule->origin;
 		vcfg.downstream_only = true;
 		vcfg.downstream_valid = true;
 		airoha_xpon_fill_vlan_rule(&vcfg.downstream, &rule->match,
 					   &rule->action);
-		return airoha_eth_xpon_replace_vlan(netdev, &vcfg);
+		ret = airoha_eth_xpon_replace_vlan(netdev, &vcfg);
+		if (ret == -EOPNOTSUPP || ret == -ENOSPC)
+			return 0;
+		if (!ret && hw_flags)
+			*hw_flags = XPON_RULE_HW_VLAN_RX;
+		return ret;
 	}
 
 	/*
@@ -1082,25 +1219,35 @@ static int airoha_xpon_ndev_offload_rule(struct net_device *netdev,
 		vcfg.port_id = rule->uni_id;
 		vcfg.wire_id = rule->wire_id;
 		vcfg.priority = rule->priority;
+		vcfg.origin = rule->origin;
 		airoha_xpon_fill_vlan_rule(&vcfg.upstream, &rule->match,
 					   &rule->action);
-		return airoha_eth_xpon_replace_vlan(netdev, &vcfg);
+		ret = airoha_eth_xpon_replace_vlan(netdev, &vcfg);
+		if (ret == -EOPNOTSUPP || ret == -ENOSPC)
+			return 0;
+		if (!ret && hw_flags)
+			*hw_flags = XPON_RULE_HW_VLAN_TX;
+		return ret;
 	}
 
-	scfg.cookie = rule->id;
-	scfg.gem_port_id = rule->wire_id;
-	scfg.tcont = rule->tcont_hw_slot & 0x1f;
-	scfg.queue = rule->queue;
-	scfg.vlan_valid = (rule->match.outer_vid < 4096);
-	scfg.vlan_id = scfg.vlan_valid ? rule->match.outer_vid : 0;
-	scfg.pcp_valid = (rule->match.outer_pcp < 8);
-	scfg.pcp = scfg.pcp_valid ? rule->match.outer_pcp : 0;
-	scfg.default_service = !scfg.vlan_valid && !scfg.pcp_valid;
-	scfg.valid = true;
+	if (capable & XPON_RULE_HW_CLASSIFY) {
+		scfg.cookie = rule->id;
+		scfg.origin = rule->origin;
+		scfg.gem_port_id = rule->wire_id;
+		scfg.tcont = rule->tcont_hw_slot & 0x1f;
+		scfg.queue = rule->queue;
+		scfg.vlan_valid = (rule->match.outer_vid < 4096);
+		scfg.vlan_id = scfg.vlan_valid ? rule->match.outer_vid : 0;
+		scfg.pcp_valid = (rule->match.outer_pcp < 8);
+		scfg.pcp = scfg.pcp_valid ? rule->match.outer_pcp : 0;
+		scfg.default_service = !scfg.vlan_valid && !scfg.pcp_valid;
+		scfg.valid = true;
 
-	ret = airoha_eth_xpon_add_service(netdev, &scfg);
-	if (ret)
-		return ret;
+		ret = airoha_eth_xpon_add_service(netdev, &scfg);
+		if (ret)
+			return ret;
+		achieved |= XPON_RULE_HW_CLASSIFY;
+	}
 
 	/*
 	 * Install pass-through rules in the VLAN table too so specific rules
@@ -1112,34 +1259,172 @@ static int airoha_xpon_ndev_offload_rule(struct net_device *netdev,
 		vcfg.port_id = rule->uni_id;
 		vcfg.wire_id = rule->wire_id;
 		vcfg.priority = rule->priority;
+		vcfg.origin = rule->origin;
 		airoha_xpon_fill_vlan_rule(&vcfg.upstream, &rule->match,
 					   &rule->action);
 		if (rule->dir != XPON_UAPI_RULE_UPSTREAM) {
 			vcfg.downstream_valid = true;
-			airoha_xpon_invert_vlan_rule(&vcfg.upstream,
-						     &vcfg.downstream);
+			airoha_xpon_invert_vlan_rule(rule, &vcfg.downstream);
 		}
 		ret = airoha_eth_xpon_replace_vlan(netdev, &vcfg);
-		if (ret && has_vlan_action) {
-			airoha_eth_xpon_del_service(netdev, rule->id, NULL);
+		if (!ret) {
+			achieved |= capable & (XPON_RULE_HW_VLAN_TX |
+					       XPON_RULE_HW_VLAN_RX);
+		} else if (has_vlan_action &&
+			   ret != -EOPNOTSUPP && ret != -ENOSPC) {
+			if (achieved & XPON_RULE_HW_CLASSIFY)
+				airoha_eth_xpon_del_service(netdev, rule->id, NULL);
 			return ret;
-		}
-		if (ret)
+		} else if (ret) {
 			netdev_warn(netdev,
-				    "xpon: VLAN table skipped pass-through rule %u (prio %u, wire %u): %d\n",
+				    "xpon: VLAN table skipped rule %u (prio %u, wire %u): %d (SW fallback)\n",
 				    rule->id, rule->priority, rule->wire_id, ret);
+		}
 	}
+
+	if (hw_flags)
+		*hw_flags = achieved;
+	return 0;
+}
+
+static int airoha_xpon_ndev_offload_rule(struct net_device *netdev,
+					 const struct xpon_rule *rule,
+					 bool add)
+{
+	u32 hw_flags = 0;
+
+	return airoha_xpon_ndev_program_rule(netdev, rule, add, &hw_flags);
+}
+
+static int airoha_xpon_ndev_program_filter(struct net_device *netdev,
+					   const struct xpon_vlan_filter *filter,
+					   bool add)
+{
+	/* ME 84 g/h/j VLAN filters run in net/xpon SW fallback. */
+	return -EOPNOTSUPP;
+}
+
+static int airoha_xpon_ndev_program_meter(struct net_device *netdev,
+					  const struct xpon_meter_cfg *meter,
+					  bool add)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+	struct xpon_tcont_trtcm trtcm = {};
+
+	if (airoha_is_econet(dev->eth) || !meter)
+		return -EOPNOTSUPP;
+	if (meter->dir == XPON_UAPI_RULE_DOWNSTREAM || meter->hw_chan >= 32)
+		return -EOPNOTSUPP;
+
+	trtcm.hw_slot = meter->hw_chan;
+	if (add) {
+		trtcm.cir_kbps = meter->cir_kbps;
+		trtcm.pir_kbps = meter->pir_kbps;
+		trtcm.cbs_bytes = meter->cbs_bytes;
+		trtcm.pbs_bytes = meter->pbs_bytes;
+		trtcm.colour_mode = meter->colour_mode;
+	}
+
+	return airoha_qdma_set_xpon_tcont_trtcm(netdev, &trtcm);
+}
+
+static void airoha_xpon_ndev_batch_begin(struct net_device *netdev)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+
+	mutex_lock(&flow_offload_mutex);
+	if (dev->xpon_vlan_batch_depth++ == 0)
+		airoha_ppe_xpon_vlan_update(dev->eth, true);
+	mutex_unlock(&flow_offload_mutex);
+}
+
+static void airoha_xpon_ndev_batch_commit(struct net_device *netdev)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+
+	mutex_lock(&flow_offload_mutex);
+	if (dev->xpon_vlan_batch_depth && --dev->xpon_vlan_batch_depth == 0)
+		airoha_ppe_xpon_vlan_update(dev->eth, false);
+	mutex_unlock(&flow_offload_mutex);
+}
+
+static int airoha_xpon_ndev_get_rule_stats(struct net_device *netdev,
+					   u32 rule_id,
+					   struct xpon_rule_stats *stats)
+{
+	return -EOPNOTSUPP;
+}
+
+static int airoha_xpon_ndev_flush_rules(struct net_device *netdev, u8 origin)
+{
+	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+	int i, j;
+
+	if (origin == XPON_RULE_ORIGIN_ALL) {
+		airoha_eth_xpon_flush_services(netdev);
+		return 0;
+	}
+
+	mutex_lock(&flow_offload_mutex);
+	if (!dev->xpon_vlan_batch_depth)
+		airoha_ppe_xpon_vlan_update(dev->eth, true);
+
+	spin_lock_bh(&dev->xpon_service_lock);
+	for (i = 0; i < dev->xpon_vlans.count; ) {
+		if (dev->xpon_vlans.rules[i].origin == origin) {
+			dev->xpon_vlans.count--;
+			memmove(&dev->xpon_vlans.rules[i],
+				&dev->xpon_vlans.rules[i + 1],
+				(dev->xpon_vlans.count - i) *
+				sizeof(dev->xpon_vlans.rules[0]));
+			memset(&dev->xpon_vlans.rules[dev->xpon_vlans.count], 0,
+			       sizeof(dev->xpon_vlans.rules[0]));
+		} else {
+			i++;
+		}
+	}
+	for (i = 0; i < AIROHA_XPON_MAX_SERVICES; i++) {
+		bool tagged;
+
+		if (!dev->xpon_services.rules[i].valid ||
+		    dev->xpon_services.rules[i].origin != origin)
+			continue;
+		tagged = dev->xpon_services.rules[i].tag_untagged;
+		for (j = dev->xpon_services.ncookies[i] - 1; j >= 0; j--) {
+			u32 cookie = dev->xpon_services.cookies[i][j];
+
+			airoha_xpon_forget_cookie(&dev->xpon_services, cookie);
+		}
+		if (tagged && !dev->xpon_services.rules[i].valid) {
+			dev->xpon_tag_tci = 0;
+			WRITE_ONCE(dev->xpon_strip_vid, 0);
+		}
+	}
+	spin_unlock_bh(&dev->xpon_service_lock);
+
+	if (!dev->xpon_vlan_batch_depth)
+		airoha_ppe_xpon_vlan_update(dev->eth, false);
+	mutex_unlock(&flow_offload_mutex);
 	return 0;
 }
 
 static const struct xpon_netdev_ops airoha_xpon_netdev_ops = {
-	.ctrl_xmit	= airoha_xpon_ndev_ctrl_xmit,
-	.data_xmit	= airoha_xpon_ndev_data_xmit,
-	.set_mode	= airoha_xpon_ndev_set_mode,
-	.offload_rule	= airoha_xpon_ndev_offload_rule,
-	.set_tcont_qos	= airoha_qdma_set_xpon_tcont_qos,
-	.set_tcont_trtcm = airoha_qdma_set_xpon_tcont_trtcm,
-	.set_queue_drop	= airoha_qdma_set_xpon_queue_drop,
+	.ctrl_xmit		= airoha_xpon_ndev_ctrl_xmit,
+	.data_xmit		= airoha_xpon_ndev_data_xmit,
+	.set_mode		= airoha_xpon_ndev_set_mode,
+	.offload_rule		= airoha_xpon_ndev_offload_rule,
+	.set_tcont_qos		= airoha_qdma_set_xpon_tcont_qos,
+	.set_tcont_trtcm	= airoha_qdma_set_xpon_tcont_trtcm,
+	.set_queue_drop		= airoha_qdma_set_xpon_queue_drop,
+	.get_datapath_caps	= airoha_xpon_ndev_get_datapath_caps,
+	.check_rule		= airoha_xpon_ndev_check_rule,
+	.program_rule		= airoha_xpon_ndev_program_rule,
+	.program_filter		= airoha_xpon_ndev_program_filter,
+	.program_meter		= airoha_xpon_ndev_program_meter,
+	.batch_begin		= airoha_xpon_ndev_batch_begin,
+	.batch_commit		= airoha_xpon_ndev_batch_commit,
+	.get_rule_stats		= airoha_xpon_ndev_get_rule_stats,
+	.flush_rules		= airoha_xpon_ndev_flush_rules,
 };
 
 int airoha_eth_attach_xpon(struct airoha_eth *eth,
@@ -2394,8 +2679,7 @@ static int airoha_xpon_vlan_port(struct net_device *netdev,
 		return -EOPNOTSUPP;
 
 	*dev = netdev_priv(netdev);
-	if (!test_bit(AIROHA_DEV_F_XPON_MANAGED, &(*dev)->flags) ||
-	    !airoha_xpon_mode_is_itu(READ_ONCE((*dev)->xpon_mode)))
+	if (!test_bit(AIROHA_DEV_F_XPON_MANAGED, &(*dev)->flags))
 		return -EOPNOTSUPP;
 
 	return 0;
@@ -2438,7 +2722,9 @@ int airoha_eth_xpon_replace_vlan(struct net_device *netdev,
 	*next = dev->xpon_vlans;
 
 	i = airoha_xpon_find_cookie(&dev->xpon_services, config->cookie);
-	if (!config->downstream_only && !config->upstream.drop &&
+	if (!config->sw_only && !config->downstream_only &&
+	    !config->upstream.drop &&
+	    airoha_xpon_mode_is_itu(READ_ONCE(dev->xpon_mode)) &&
 	    (i < 0 || dev->xpon_services.rules[i].gem_port_id != config->wire_id))
 		ret = -ENOENT;
 
@@ -2465,11 +2751,13 @@ int airoha_eth_xpon_replace_vlan(struct net_device *netdev,
 		goto out;
 
 	/* Retire old xPON actions before publishing the new treatment. */
-	airoha_ppe_xpon_vlan_update(dev->eth, true);
+	if (!dev->xpon_vlan_batch_depth)
+		airoha_ppe_xpon_vlan_update(dev->eth, true);
 	spin_lock_bh(&dev->xpon_service_lock);
 	dev->xpon_vlans = *next;
 	spin_unlock_bh(&dev->xpon_service_lock);
-	airoha_ppe_xpon_vlan_update(dev->eth, false);
+	if (!dev->xpon_vlan_batch_depth)
+		airoha_ppe_xpon_vlan_update(dev->eth, false);
 out:
 	mutex_unlock(&flow_offload_mutex);
 	kvfree(next);
@@ -2488,7 +2776,8 @@ int airoha_eth_xpon_delete_vlan(struct net_device *netdev, u32 cookie)
 
 	mutex_lock(&flow_offload_mutex);
 
-	airoha_ppe_xpon_vlan_update(dev->eth, true);
+	if (!dev->xpon_vlan_batch_depth)
+		airoha_ppe_xpon_vlan_update(dev->eth, true);
 	spin_lock_bh(&dev->xpon_service_lock);
 
 	for (i = 0; i < dev->xpon_vlans.count; i++)
@@ -2506,7 +2795,8 @@ int airoha_eth_xpon_delete_vlan(struct net_device *netdev, u32 cookie)
 	}
 	spin_unlock_bh(&dev->xpon_service_lock);
 
-	airoha_ppe_xpon_vlan_update(dev->eth, false);
+	if (!dev->xpon_vlan_batch_depth)
+		airoha_ppe_xpon_vlan_update(dev->eth, false);
 	mutex_unlock(&flow_offload_mutex);
 	return ret;
 }
@@ -2553,14 +2843,16 @@ void airoha_eth_xpon_flush_services(struct net_device *netdev)
 	dev = netdev_priv(netdev);
 
 	mutex_lock(&flow_offload_mutex);
-	airoha_ppe_xpon_vlan_update(dev->eth, true);
+	if (!dev->xpon_vlan_batch_depth)
+		airoha_ppe_xpon_vlan_update(dev->eth, true);
 
 	spin_lock_bh(&dev->xpon_service_lock);
 	memset(&dev->xpon_vlans, 0, sizeof(dev->xpon_vlans));
 	spin_unlock_bh(&dev->xpon_service_lock);
 
 	ops->flush_services(netdev);
-	airoha_ppe_xpon_vlan_update(dev->eth, false);
+	if (!dev->xpon_vlan_batch_depth)
+		airoha_ppe_xpon_vlan_update(dev->eth, false);
 
 	mutex_unlock(&flow_offload_mutex);
 }

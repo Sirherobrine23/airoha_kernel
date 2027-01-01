@@ -445,6 +445,26 @@ enum xpon_attr {
 	XPON_ATTR_REPORT_QUEUE_BITMAP,	/* u8: queue bitmap for EPON DBA report */
 	XPON_ATTR_REPORT_MODE,		/* u8: enum xpon_report_mode */
 
+	/* Extended datapath offload capabilities, rule fields & VLAN config */
+	XPON_ATTR_RULE_HW_FLAGS,	/* u32: XPON_RULE_HW_* bitmask */
+	XPON_ATTR_RULE_MATCH_CAPS,	/* u64: XPON_RULE_MATCH_CAP_* bitmask */
+	XPON_ATTR_RULE_ACT_CAPS,	/* u64: XPON_RULE_ACT_CAP_* bitmask */
+	XPON_ATTR_FILTER_CAPS,		/* u32: XPON_FILTER_CAP_* bitmask */
+	XPON_ATTR_MATCH_OUTER_DEI,	/* u8 */
+	XPON_ATTR_MATCH_INNER_DEI,	/* u8 */
+	XPON_ATTR_ACT_OUTER_DEI,	/* u8: enum xpon_dei_act_mode */
+	XPON_ATTR_ACT_INNER_DEI,	/* u8: enum xpon_dei_act_mode */
+	XPON_ATTR_ANI_ID,		/* u16 */
+	XPON_ATTR_METER_ID,		/* u16 */
+	XPON_ATTR_DSCP_MAP,		/* binary: 64-entry DSCP->PCP map */
+	XPON_ATTR_PCP_MODE,		/* u8: enum xpon_pcp_mode */
+	XPON_ATTR_IGMP_MODE,		/* u8: enum xpon_igmp_tag_mode */
+	XPON_ATTR_IGMP_TCI,		/* u16 */
+	XPON_ATTR_DS_VLAN_MODE,		/* u8: enum xpon_ds_vlan_mode */
+	XPON_ATTR_DS_UNMATCH_ACT,	/* u8: enum xpon_ds_unmatch_act */
+	XPON_ATTR_RULE_HIT_PACKETS,	/* u64 */
+	XPON_ATTR_RULE_HIT_BYTES,	/* u64 */
+
 	__XPON_ATTR_MAX,
 };
 #define XPON_ATTR_MAX (__XPON_ATTR_MAX - 1)

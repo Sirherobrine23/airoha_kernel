@@ -995,6 +995,7 @@ enum omci_vf_mode {
 struct omci_vlan_filter {
 	enum omci_vf_mode mode;
 	bool allow_untagged;
+	u8 fwd_op;
 	u8 count;
 	u16 tci[12];
 };
@@ -1029,6 +1030,7 @@ static void omci_vlan_filter_read(struct xpon_omci_ctx *ctx, u16 port_id,
 	have_fwd_op = (omci_mib_read_attr(obj, 1, &fwd_op, 1) == 1);
 	if (!have_fwd_op)
 		fwd_op = vf->count ? 0x10 : 0x00;
+	vf->fwd_op = fwd_op;
 
 	switch (fwd_op) {
 	case 0x00:
@@ -1329,40 +1331,362 @@ static __be16 omci_ext_vlan_ethertype(u8 code)
 	}
 }
 
-static __be16 omci_ext_vlan_match_tpid(u8 code, u16 input_tpid)
+static void omci_decode_dscp_map(const u8 raw[24],
+				 u8 out[XPON_DSCP_MAP_SIZE])
 {
-	switch (code) {
-	case 4:
-		return cpu_to_be16(ETH_P_8021Q);
-	case 5:
-	case 6:
-	case 7:
-		return cpu_to_be16(input_tpid);
-	default:
-		return 0;
+	unsigned int i;
+
+	for (i = 0; i < XPON_DSCP_MAP_SIZE; i++) {
+		unsigned int bit = i * 3;
+		unsigned int byte = bit >> 3;
+		unsigned int shift = bit & 7;
+		u16 word = (u16)raw[byte] << 8;
+
+		if (byte + 1 < 24)
+			word |= raw[byte + 1];
+		out[i] = (word >> (13 - shift)) & 0x7;
 	}
 }
 
-static __be16 omci_ext_vlan_treat_tpid(u8 code, u16 output_tpid,
-				       __be16 inner_tpid, __be16 outer_tpid)
+static void omci_sync_vlan_filter(struct xpon_omci_ctx *ctx, u16 me_port_id,
+				  u8 port_type, u16 dp_port_id,
+				  const struct omci_vlan_filter *vf)
+{
+	struct xpon_vlan_filter flt = {};
+	u8 i;
+
+	if (!me_port_id || !omci_mib_find(ctx, OMCI_ME_VLAN_TAG_FILTER, me_port_id))
+		return;
+
+	flt.port_id = dp_port_id;
+	flt.port_type = port_type;
+	flt.frame_type = XPON_VLAN_FILTER_BOTH;
+	flt.untagged_action = vf->allow_untagged ?
+			      XPON_VLAN_FILTER_ACT_BRIDGE :
+			      XPON_VLAN_FILTER_ACT_DISCARD;
+
+	switch (vf->mode) {
+	case OMCI_VF_NONE:
+		flt.tagged_action = XPON_VLAN_FILTER_ACT_BRIDGE;
+		break;
+	case OMCI_VF_DISCARD_TAGGED:
+		flt.tagged_action = XPON_VLAN_FILTER_ACT_DISCARD;
+		break;
+	case OMCI_VF_POSITIVE_VID:
+		flt.tagged_action = (vf->fwd_op >= 0x1c) ?
+				    XPON_VLAN_FILTER_ACT_J_VID :
+				    XPON_VLAN_FILTER_ACT_G_VID;
+		break;
+	case OMCI_VF_NEGATIVE_VID:
+		flt.tagged_action = XPON_VLAN_FILTER_ACT_H_VID;
+		break;
+	case OMCI_VF_POSITIVE_PBIT:
+		flt.tagged_action = (vf->fwd_op >= 0x1c) ?
+				    XPON_VLAN_FILTER_ACT_J_PBIT :
+				    XPON_VLAN_FILTER_ACT_G_PBIT;
+		break;
+	case OMCI_VF_NEGATIVE_PBIT:
+		flt.tagged_action = XPON_VLAN_FILTER_ACT_H_PBIT;
+		break;
+	case OMCI_VF_POSITIVE_TCI:
+		flt.tagged_action = (vf->fwd_op >= 0x1c) ?
+				    XPON_VLAN_FILTER_ACT_J_TCI :
+				    XPON_VLAN_FILTER_ACT_G_TCI;
+		break;
+	case OMCI_VF_NEGATIVE_TCI:
+		flt.tagged_action = XPON_VLAN_FILTER_ACT_H_TCI;
+		break;
+	}
+
+	flt.num_entries = min_t(u8, vf->count, XPON_VLAN_FILTER_MAX_LIST);
+	for (i = 0; i < flt.num_entries; i++)
+		flt.tci_list[i] = vf->tci[i];
+
+	xpon_vlan_filter_set(ctx->xpon, &flt);
+}
+
+static void omci_ext_vlan_match_tpid_dei(u8 code, u16 input_tpid,
+					 u8 *tpid_mode, __be16 *tpid,
+					 bool *dei_valid, u8 *dei)
+{
+	*dei_valid = false;
+	*dei = 0;
+	switch (code) {
+	case 4:
+		*tpid_mode = XPON_TPID_MATCH_8100;
+		*tpid = cpu_to_be16(ETH_P_8021Q);
+		break;
+	case 5:
+		*tpid_mode = XPON_TPID_MATCH_INPUT;
+		*tpid = cpu_to_be16(input_tpid);
+		break;
+	case 6:
+		*tpid_mode = XPON_TPID_MATCH_INPUT;
+		*tpid = cpu_to_be16(input_tpid);
+		*dei_valid = true;
+		*dei = 0;
+		break;
+	case 7:
+		*tpid_mode = XPON_TPID_MATCH_INPUT;
+		*tpid = cpu_to_be16(input_tpid);
+		*dei_valid = true;
+		*dei = 1;
+		break;
+	default:
+		*tpid_mode = XPON_TPID_MATCH_ANY;
+		*tpid = 0;
+		break;
+	}
+}
+
+static void omci_ext_vlan_treat_tpid_dei(u8 code, u16 output_tpid,
+					 __be16 inner_tpid, __be16 outer_tpid,
+					 u8 *tpid_mode, __be16 *tpid,
+					 u8 *dei_mode)
 {
 	/* G.988 §9.3.13 Treatment TPID/DEI */
 	switch (code) {
-	case 0: /* Copy TPID (and DEI) from inner tag */
-		return inner_tpid ? inner_tpid : cpu_to_be16(ETH_P_8021Q);
-	case 1: /* Copy TPID (and DEI) from outer tag */
-		return outer_tpid ? outer_tpid : cpu_to_be16(ETH_P_8021Q);
+	case 0: /* Copy TPID and DEI from inner tag */
+		*tpid_mode = XPON_TPID_ACT_COPY_INNER;
+		*tpid = inner_tpid ? inner_tpid : cpu_to_be16(ETH_P_8021Q);
+		*dei_mode = XPON_DEI_ACT_COPY_INNER;
+		break;
+	case 1: /* Copy TPID and DEI from outer tag */
+		*tpid_mode = XPON_TPID_ACT_COPY_OUTER;
+		*tpid = outer_tpid ? outer_tpid : cpu_to_be16(ETH_P_8021Q);
+		*dei_mode = XPON_DEI_ACT_COPY_OUTER;
+		break;
 	case 2: /* Set TPID = output TPID, copy DEI from inner tag */
+		*tpid_mode = XPON_TPID_ACT_OUTPUT;
+		*tpid = cpu_to_be16(output_tpid);
+		*dei_mode = XPON_DEI_ACT_COPY_INNER;
+		break;
 	case 3: /* Set TPID = output TPID, copy DEI from outer tag */
-	case 6: /* Set TPID = output TPID, DEI = 0 */
-	case 7: /* Set TPID = output TPID, DEI = 1 */
-		return cpu_to_be16(output_tpid);
+		*tpid_mode = XPON_TPID_ACT_OUTPUT;
+		*tpid = cpu_to_be16(output_tpid);
+		*dei_mode = XPON_DEI_ACT_COPY_OUTER;
+		break;
 	case 4: /* Set TPID = 0x8100, DEI = 0 */
-		return cpu_to_be16(ETH_P_8021Q);
+		*tpid_mode = XPON_TPID_ACT_8100;
+		*tpid = cpu_to_be16(ETH_P_8021Q);
+		*dei_mode = XPON_DEI_ACT_SET_0;
+		break;
+	case 6: /* Set TPID = output TPID, DEI = 0 */
+		*tpid_mode = XPON_TPID_ACT_OUTPUT;
+		*tpid = cpu_to_be16(output_tpid);
+		*dei_mode = XPON_DEI_ACT_SET_0;
+		break;
+	case 7: /* Set TPID = output TPID, DEI = 1 */
+		*tpid_mode = XPON_TPID_ACT_OUTPUT;
+		*tpid = cpu_to_be16(output_tpid);
+		*dei_mode = XPON_DEI_ACT_SET_1;
+		break;
 	case 5: /* Reserved */
 	default:
-		return 0;
+		*tpid_mode = XPON_TPID_ACT_DEFAULT;
+		*tpid = cpu_to_be16(ETH_P_8021Q);
+		*dei_mode = XPON_DEI_ACT_PRESERVE;
+		break;
 	}
+}
+
+static void omci_ext_vlan_vid_act(u16 treat_vid, u16 f_in_vid, u16 f_out_vid,
+				  u8 *vid_mode, u16 *vid)
+{
+	if (treat_vid < 4095) {
+		*vid_mode = XPON_VID_ACT_VALUE;
+		*vid = treat_vid;
+	} else if (treat_vid == 4096) {
+		*vid_mode = XPON_VID_ACT_COPY_INNER;
+		*vid = (f_in_vid < 4095) ? f_in_vid : XPON_VID_ANY;
+	} else if (treat_vid == 4097) {
+		*vid_mode = XPON_VID_ACT_COPY_OUTER;
+		*vid = (f_out_vid < 4095) ? f_out_vid : XPON_VID_ANY;
+	} else {
+		*vid_mode = XPON_VID_ACT_PRESERVE;
+		*vid = XPON_VID_ANY;
+	}
+}
+
+static void omci_ext_vlan_pcp_act(u8 treat_p, u8 f_in_p, u8 f_out_p,
+				  u8 *pcp_mode, u8 *pcp)
+{
+	if (treat_p < 8) {
+		*pcp_mode = XPON_PCP_ACT_VALUE;
+		*pcp = treat_p;
+	} else if (treat_p == 8) {
+		*pcp_mode = XPON_PCP_ACT_COPY_INNER;
+		*pcp = (f_in_p < 8) ? f_in_p : XPON_PCP_PRESERVE;
+	} else if (treat_p == 9) {
+		*pcp_mode = XPON_PCP_ACT_COPY_OUTER;
+		*pcp = (f_out_p < 8) ? f_out_p : XPON_PCP_PRESERVE;
+	} else if (treat_p == 10) {
+		*pcp_mode = XPON_PCP_ACT_FROM_DSCP;
+		*pcp = XPON_PCP_PRESERVE;
+	} else {
+		*pcp_mode = XPON_PCP_ACT_PRESERVE;
+		*pcp = XPON_PCP_PRESERVE;
+	}
+}
+
+static u16 omci_ext_vlan_priority(u8 f_out_p, u16 f_out_vid, u8 f_out_tpid,
+				  u8 f_in_p, u16 f_in_vid, u8 f_in_tpid,
+				  u8 f_eth)
+{
+	u16 spec = 0;
+
+	if (f_out_p < 14) {
+		if (f_out_p < 8)
+			spec++;
+		if (f_out_vid < 4095)
+			spec++;
+		if (f_out_tpid)
+			spec++;
+		if (f_in_p < 8)
+			spec++;
+		if (f_in_vid < 4095)
+			spec++;
+		if (f_in_tpid)
+			spec++;
+		if (f_eth)
+			spec += 2;
+		return 40 - spec;
+	}
+	if (f_out_p == 15 && f_in_p < 14) {
+		if (f_in_p < 8)
+			spec++;
+		if (f_in_vid < 4095)
+			spec++;
+		if (f_in_tpid)
+			spec++;
+		if (f_eth)
+			spec += 2;
+		return 80 - spec;
+	}
+	if (f_out_p == 15 && f_in_p == 15)
+		return f_eth ? 110 : 120;
+	if (f_out_p == 14 && f_in_p == 14)
+		return 160;
+	if (f_out_p == 15 && f_in_p == 14)
+		return 180;
+	return 240;
+}
+
+static void omci_ext_vlan_ds_cfg(u8 ds_mode, u16 input_tpid, u16 output_tpid,
+				 struct xpon_vlan_port_cfg *pcfg)
+{
+	memset(pcfg, 0, sizeof(*pcfg));
+	pcfg->input_tpid = input_tpid;
+	pcfg->output_tpid = output_tpid;
+	pcfg->enable_default_rule = true;
+
+	switch (ds_mode) {
+	case 0:
+		pcfg->ds_mode = XPON_DS_MODE_INVERSE;
+		pcfg->ds_mode_mask = XPON_DS_MASK_ALL;
+		pcfg->ds_unmatch = XPON_DS_UNMATCH_DISCARD;
+		break;
+	case 1:
+		pcfg->ds_mode = XPON_DS_MODE_TRANSPARENT;
+		pcfg->ds_mode_mask = 0;
+		pcfg->ds_unmatch = XPON_DS_UNMATCH_FORWARD;
+		break;
+	case 2:
+		pcfg->ds_mode = XPON_DS_MODE_INVERSE;
+		pcfg->ds_mode_mask = XPON_DS_MASK_VID | XPON_DS_MASK_PCP;
+		pcfg->ds_unmatch = XPON_DS_UNMATCH_DISCARD;
+		break;
+	case 3:
+		pcfg->ds_mode = XPON_DS_MODE_INVERSE;
+		pcfg->ds_mode_mask = XPON_DS_MASK_VID;
+		pcfg->ds_unmatch = XPON_DS_UNMATCH_DISCARD;
+		break;
+	case 4:
+		pcfg->ds_mode = XPON_DS_MODE_INVERSE;
+		pcfg->ds_mode_mask = XPON_DS_MASK_PCP;
+		pcfg->ds_unmatch = XPON_DS_UNMATCH_DISCARD;
+		break;
+	case 5:
+		pcfg->ds_mode = XPON_DS_MODE_INVERSE;
+		pcfg->ds_mode_mask = XPON_DS_MASK_VID | XPON_DS_MASK_PCP;
+		pcfg->ds_unmatch = XPON_DS_UNMATCH_FORWARD;
+		break;
+	case 6:
+		pcfg->ds_mode = XPON_DS_MODE_INVERSE;
+		pcfg->ds_mode_mask = XPON_DS_MASK_VID;
+		pcfg->ds_unmatch = XPON_DS_UNMATCH_FORWARD;
+		break;
+	case 7:
+		pcfg->ds_mode = XPON_DS_MODE_INVERSE;
+		pcfg->ds_mode_mask = XPON_DS_MASK_PCP;
+		pcfg->ds_unmatch = XPON_DS_UNMATCH_FORWARD;
+		break;
+	case 8:
+		pcfg->ds_mode = XPON_DS_MODE_DISCARD_ALL;
+		pcfg->ds_mode_mask = 0;
+		pcfg->ds_unmatch = XPON_DS_UNMATCH_DISCARD;
+		break;
+	default:
+		pcfg->ds_mode = XPON_DS_MODE_INVERSE;
+		pcfg->ds_mode_mask = XPON_DS_MASK_ALL;
+		pcfg->ds_unmatch = XPON_DS_UNMATCH_FORWARD;
+		break;
+	}
+}
+
+static u8 omci_resolve_gem_ds_queue(struct xpon_omci_ctx *ctx, u16 gem_port_id)
+{
+	struct omci_me_obj *ctp, *pq;
+	unsigned long idx;
+
+	xa_for_each(&ctx->mib, idx, ctp) {
+		u16 port = 0, pq_ptr = 0;
+		__be32 rel = 0;
+
+		if (ctp->class_id != OMCI_ME_GEM_PORT_CTP)
+			continue;
+		if (!omci_read_be16(ctp, 0, &port) || port != gem_port_id)
+			continue;
+		if (!omci_read_be16(ctp, 6, &pq_ptr) || !pq_ptr ||
+		    pq_ptr == 0xffff)
+			return XPON_QUEUE_ANY;
+		pq = omci_mib_find(ctx, OMCI_ME_PRIORITY_QUEUE, pq_ptr);
+		if (pq && omci_mib_read_attr(pq, 5, &rel, 4) == 4)
+			return (u8)min_t(u32, be32_to_cpu(rel) & 0xffff, 7);
+		return XPON_QUEUE_ANY;
+	}
+	return XPON_QUEUE_ANY;
+}
+
+static void omci_sync_gem_mappings(struct xpon_omci_ctx *ctx, u16 wan_port_id,
+				   u16 uni_id, u16 gem_port_id, u16 alloc_id,
+				   u8 pcp, u8 gem_queue)
+{
+	struct xpon_queue_map_rule qmap = {};
+	struct xpon_ds_map_rule dmap = {};
+	u8 ds_queue;
+
+	if (wan_port_id)
+		xpon_ani_map_add(ctx->xpon, gem_port_id, wan_port_id);
+
+	qmap.gem_port_id = gem_port_id;
+	qmap.alloc_id = alloc_id;
+	qmap.gem_type = XPON_UAPI_GEM_UNICAST;
+	qmap.pq_mode = (pcp < 8) ? XPON_PQ_MODE_PCP : XPON_PQ_MODE_DIRECT;
+	qmap.queue = gem_queue;
+	xpon_queue_map_set(ctx->xpon, &qmap);
+
+	ds_queue = omci_resolve_gem_ds_queue(ctx, gem_port_id);
+	dmap.gem_port_id = gem_port_id;
+	if (uni_id && uni_id <= XPON_DP_MAX_UNIS) {
+		dmap.uni_mask = BIT(uni_id - 1);
+		dmap.uni_ids[0] = uni_id;
+		dmap.uni_count = 1;
+	}
+	dmap.pq_enable = (ds_queue != XPON_QUEUE_ANY);
+	dmap.queue = ds_queue;
+	dmap.meter_id = XPON_METER_ID_NONE;
+	xpon_ds_map_set(ctx->xpon, &dmap);
 }
 
 static u16 omci_ext_vlan_resolve_vid(u16 treat_vid, u16 f_in_vid, u16 f_out_vid)
@@ -1416,6 +1740,14 @@ static bool omci_stage_path_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 	omci_vlan_filter_read(ctx, wan_port_id, &wan_flt);
 	omci_vlan_filter_read(ctx, lan_port_id, &lan_flt);
 
+	/* Sync ME 84 filters into net/xpon generic filter table for UNI & ANI */
+	omci_sync_vlan_filter(ctx, lan_port_id, XPON_VLAN_FILTER_PORT_UNI,
+			      uni_id & 0xff, &lan_flt);
+	omci_sync_vlan_filter(ctx, wan_port_id, XPON_VLAN_FILTER_PORT_ANI,
+			      wan_port_id, &wan_flt);
+	omci_sync_gem_mappings(ctx, wan_port_id, uni_id & 0xff,
+			       gem_port_id, alloc_id, pcp, gem_queue);
+
 	/*
 	 * 1. Extended VLAN Tagging Operation (ME 171) evaluated FIRST and
 	 * intersected with WAN/LAN ME 84 filters (series semantics per G.988)
@@ -1424,9 +1756,10 @@ static bool omci_stage_path_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 	 */
 	xa_for_each(&ctx->mib, idx, obj) {
 		struct omci_table_attr *tbl;
+		struct xpon_vlan_port_cfg pcfg;
 		bool is_wan_ev = false, have_dscp;
 		u16 input_tpid = ETH_P_8021Q, output_tpid = ETH_P_8021Q;
-		u8 ds_mode = 0, dscp_map[24] = {};
+		u8 ds_mode = 0, dscp_raw[24] = {}, dscp_dec[XPON_DSCP_MAP_SIZE];
 		u8 dscp0_pbit, rule_dir;
 		u16 i;
 
@@ -1447,35 +1780,44 @@ static bool omci_stage_path_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 		if (!output_tpid)
 			output_tpid = ETH_P_8021Q;
 		omci_mib_read_attr(obj, 4, &ds_mode, 1);
-		have_dscp = (omci_mib_read_attr(obj, 7, dscp_map, 24) == 24);
-		dscp0_pbit = omci_ext_vlan_dscp0_pbit(dscp_map, have_dscp);
+		have_dscp = (obj->present_mask & BIT(15 - 7)) &&
+			    (omci_mib_read_attr(obj, 7, dscp_raw, 24) == 24);
+		if (have_dscp) {
+			omci_decode_dscp_map(dscp_raw, dscp_dec);
+			xpon_vlan_set_dscp_map(ctx->xpon, dscp_dec);
+		}
+		dscp0_pbit = omci_ext_vlan_dscp0_pbit(dscp_raw, have_dscp);
+
+		omci_ext_vlan_ds_cfg(ds_mode, input_tpid, output_tpid, &pcfg);
+		if (!is_wan_ev && (uni_id & 0xff))
+			xpon_vlan_set_port_cfg(ctx->xpon, uni_id & 0xff, &pcfg);
+		else if (is_wan_ev)
+			xpon_vlan_set_port_cfg(ctx->xpon, XPON_UNI_ANY, &pcfg);
+
 		if (ds_mode == 1 || ds_mode == 8)
 			rule_dir = XPON_UAPI_RULE_UPSTREAM;
 		else
 			rule_dir = XPON_UAPI_RULE_BIDIR;
 
 		if (ds_mode == 8) {
-			u8 tc;
-
 			/* G.988 §9.3.13 ds_mode=8: discard all DS frames */
-			for (tc = 0; tc <= 2; tc++) {
-				struct xpon_rule ds_drop = {};
+			struct xpon_rule ds_drop = {};
 
-				ds_drop.origin = XPON_UAPI_RULE_OMCI;
-				ds_drop.dir = XPON_UAPI_RULE_DOWNSTREAM;
-				ds_drop.priority = 250;
-				ds_drop.uni_id = uni_id & 0xff;
-				ds_drop.wire_id = gem_port_id;
-				ds_drop.tcont_alloc_id = alloc_id;
-				ds_drop.queue = gem_queue;
-				ds_drop.match.tag_count = tc;
-				ds_drop.match.outer_vid = 0xffff;
-				ds_drop.match.outer_pcp = 0xff;
-				ds_drop.match.inner_vid = 0xffff;
-				ds_drop.match.inner_pcp = 0xff;
-				ds_drop.action.drop = true;
-				omci_apply_rule_raw(ctx, rule_seq, &ds_drop);
-			}
+			ds_drop.origin = XPON_UAPI_RULE_OMCI;
+			ds_drop.dir = XPON_UAPI_RULE_DOWNSTREAM;
+			ds_drop.priority = 250;
+			ds_drop.uni_id = uni_id & 0xff;
+			ds_drop.ani_id = wan_port_id;
+			ds_drop.wire_id = gem_port_id;
+			ds_drop.tcont_alloc_id = alloc_id;
+			ds_drop.queue = gem_queue;
+			ds_drop.match.tag_count = XPON_TAG_COUNT_ANY;
+			ds_drop.match.outer_vid = XPON_VID_ANY;
+			ds_drop.match.outer_pcp = XPON_PCP_ANY;
+			ds_drop.match.inner_vid = XPON_VID_ANY;
+			ds_drop.match.inner_pcp = XPON_PCP_ANY;
+			ds_drop.action.drop = true;
+			omci_apply_rule_raw(ctx, rule_seq, &ds_drop);
 		}
 
 		for (i = 0; i < tbl->count; i++) {
@@ -1499,8 +1841,23 @@ static bool omci_stage_path_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 			u16 t_in_vid = (w3 >> 3) & 0x1fff;
 			u8 t_in_tpid = w3 & 0x7;
 			__be16 ethertype = omci_ext_vlan_ethertype(f_eth);
-			__be16 m_out_tpid = omci_ext_vlan_match_tpid(f_out_tpid, input_tpid);
-			__be16 m_in_tpid = omci_ext_vlan_match_tpid(f_in_tpid, input_tpid);
+			u8 m_out_tpid_mode, m_in_tpid_mode;
+			__be16 m_out_tpid, m_in_tpid;
+			bool m_out_dei_v, m_in_dei_v;
+			u8 m_out_dei, m_in_dei;
+			u16 prio = omci_ext_vlan_priority(f_out_p, f_out_vid,
+							  f_out_tpid, f_in_p,
+							  f_in_vid, f_in_tpid,
+							  f_eth);
+
+			omci_ext_vlan_match_tpid_dei(f_out_tpid, input_tpid,
+						     &m_out_tpid_mode,
+						     &m_out_tpid,
+						     &m_out_dei_v, &m_out_dei);
+			omci_ext_vlan_match_tpid_dei(f_in_tpid, input_tpid,
+						     &m_in_tpid_mode,
+						     &m_in_tpid,
+						     &m_in_dei_v, &m_in_dei);
 
 			if (rm == 3) {
 				struct xpon_rule drop_rule = {};
@@ -1513,78 +1870,108 @@ static bool omci_stage_path_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 							  f_in_vid);
 				drop_rule.origin = XPON_UAPI_RULE_OMCI;
 				drop_rule.dir = rule_dir;
-				drop_rule.priority = 50;
+				drop_rule.priority = prio;
 				drop_rule.uni_id = uni_id & 0xff;
+				drop_rule.ani_id = wan_port_id;
 				drop_rule.wire_id = gem_port_id;
 				drop_rule.tcont_alloc_id = alloc_id;
 				drop_rule.queue = gem_queue;
 				drop_rule.match.ethertype = ethertype;
-				drop_rule.match.outer_vid = 0xffff;
-				drop_rule.match.outer_pcp = 0xff;
-				drop_rule.match.inner_vid = 0xffff;
-				drop_rule.match.inner_pcp = 0xff;
+				drop_rule.match.outer_vid = XPON_VID_ANY;
+				drop_rule.match.outer_pcp = XPON_PCP_ANY;
+				drop_rule.match.inner_vid = XPON_VID_ANY;
+				drop_rule.match.inner_pcp = XPON_PCP_ANY;
 				drop_rule.action.drop = true;
 				if (f_out_p < 14) {
 					drop_rule.match.tag_count = 2;
+					drop_rule.match.outer_tpid_mode = m_out_tpid_mode;
 					drop_rule.match.outer_tpid = m_out_tpid;
+					drop_rule.match.outer_dei_valid = m_out_dei_v;
+					drop_rule.match.outer_dei = m_out_dei;
 					drop_rule.match.outer_vid =
-						(f_out_vid < 4095) ? f_out_vid : 0xffff;
+						(f_out_vid < 4095) ? f_out_vid : XPON_VID_ANY;
 					drop_rule.match.outer_pcp =
-						(f_out_p < 8) ? f_out_p : 0xff;
+						(f_out_p < 8) ? f_out_p : XPON_PCP_ANY;
+					drop_rule.match.inner_tpid_mode = m_in_tpid_mode;
 					drop_rule.match.inner_tpid = m_in_tpid;
+					drop_rule.match.inner_dei_valid = m_in_dei_v;
+					drop_rule.match.inner_dei = m_in_dei;
 					drop_rule.match.inner_vid =
-						(f_in_vid < 4095) ? f_in_vid : 0xffff;
+						(f_in_vid < 4095) ? f_in_vid : XPON_VID_ANY;
 					drop_rule.match.inner_pcp =
-						(f_in_p < 8) ? f_in_p : 0xff;
-					omci_apply_rule_raw(ctx, rule_seq, &drop_rule);
-				} else if (f_in_p < 14) {
+						(f_in_p < 8) ? f_in_p : XPON_PCP_ANY;
+				} else if (f_out_p == 15 && f_in_p < 14) {
 					drop_rule.match.tag_count = 1;
+					drop_rule.match.outer_tpid_mode = m_in_tpid_mode;
 					drop_rule.match.outer_tpid = m_in_tpid;
+					drop_rule.match.outer_dei_valid = m_in_dei_v;
+					drop_rule.match.outer_dei = m_in_dei;
 					drop_rule.match.outer_vid =
-						(f_in_vid < 4095) ? f_in_vid : 0xffff;
+						(f_in_vid < 4095) ? f_in_vid : XPON_VID_ANY;
 					drop_rule.match.outer_pcp =
-						(f_in_p < 8) ? f_in_p : 0xff;
-					omci_apply_rule_raw(ctx, rule_seq, &drop_rule);
+						(f_in_p < 8) ? f_in_p : XPON_PCP_ANY;
 				} else if (f_out_p == 15 && f_in_p == 15) {
-					drop_rule.priority = ethertype ? 50 : 240;
 					drop_rule.match.tag_count = 0;
-					omci_apply_rule_raw(ctx, rule_seq, &drop_rule);
 				} else if (f_out_p == 15 && f_in_p == 14) {
-					drop_rule.priority = ethertype ? 50 : 240;
 					drop_rule.match.tag_count = 1;
-					omci_apply_rule_raw(ctx, rule_seq, &drop_rule);
+				} else if (f_out_p == 14 && f_in_p == 14) {
+					drop_rule.match.tag_count = 2;
 				} else {
-					u8 tc;
-
-					/*
-					 * Wildcard/default drop (f_out_p==14):
-					 * emit explicit tag_count 0/1/2 rules
-					 * at low priority so specific rules win.
-					 */
-					drop_rule.priority = 240;
-					for (tc = 0; tc <= 2; tc++) {
-						drop_rule.match.tag_count = tc;
-						omci_apply_rule_raw(ctx, rule_seq, &drop_rule);
-					}
+					drop_rule.match.tag_count = XPON_TAG_COUNT_ANY;
 				}
+				omci_apply_rule_raw(ctx, rule_seq, &drop_rule);
 				continue;
 			}
 
-			/* Double-tag / QinQ match, default double-tag, or double-tag push/pop */
-			if (f_out_p < 14 || (f_out_p == 14 && f_in_p == 14) ||
-			    t_out_p < 15 || rm == 2) {
+			/* Full G.988 EVTOCD match/treatment rule translation */
+			{
 				struct xpon_rule qrule = {};
 				u16 out_vid = omci_ext_vlan_resolve_vid(t_out_vid, f_in_vid, f_out_vid);
 				u16 in_vid = omci_ext_vlan_resolve_vid(t_in_vid, f_in_vid, f_out_vid);
-				u16 check_vid = (t_out_p < 15 && out_vid < 4095) ?
-						out_vid :
-						((f_out_vid < 4095) ? f_out_vid :
-						 ((t_in_p < 15 && in_vid < 4095) ? in_vid : f_in_vid));
+				u16 check_vid;
 				u8 out_pcp = omci_ext_vlan_resolve_pbit(t_out_p, f_in_p, f_out_p, dscp0_pbit);
+				u8 in_pcp = omci_ext_vlan_resolve_pbit(t_in_p, f_in_p, f_out_p, dscp0_pbit);
+				u8 eff_pcp = (t_out_p < 15) ? out_pcp :
+					     ((t_in_p < 15) ? in_pcp :
+					      ((f_in_p < 8) ? f_in_p : 0xff));
+				bool single_strip = (f_out_p == 15 && f_in_vid < 4095 &&
+						     rm == 1 && t_in_p == 15 && t_out_p == 15);
+				bool is_untagged_nop = (f_out_p == 15 && f_in_p == 15 &&
+							rm == 0 && t_in_p == 15 && t_out_p == 15);
+
+				if (is_untagged_nop) {
+					if (ctx->profile_quirks &
+					    OMCI_OLT_QUIRK_ZTE_VLAN_TAG_MODE) {
+						if (!wan_flt.allow_untagged ||
+						    !lan_flt.allow_untagged)
+							continue;
+						if (omci_install_rule(ctx, rule_seq,
+								      uni_id & 0xff,
+								      gem_port_id, alloc_id,
+								      XPON_VID_ANY, pcp,
+								      false, XPON_VID_ANY,
+								      XPON_PCP_PRESERVE,
+								      false))
+							installed = true;
+					}
+					continue;
+				}
+
+				check_vid = (t_out_p < 15 && out_vid < 4095) ? out_vid :
+					    ((t_in_p < 15 && in_vid < 4095) ? in_vid :
+					     ((f_out_vid < 4095) ? f_out_vid : f_in_vid));
 
 				saw_evtocd_specific = true;
-				if (check_vid < 4095) {
-					if (!omci_vf_allows_tagged(&wan_flt, check_vid, out_pcp))
+				if (single_strip) {
+					if (!wan_flt.allow_untagged ||
+					    !lan_flt.allow_untagged)
+						continue;
+				} else if (check_vid < 4095) {
+					if (!omci_vf_allows_tagged(&wan_flt, check_vid, eff_pcp))
+						continue;
+					if (!is_wan_ev &&
+					    f_out_p == 15 && f_in_p == 15 &&
+					    !omci_vf_allows_tagged(&lan_flt, check_vid, eff_pcp))
 						continue;
 					if (!omci_vf_is_positive_vid(&wan_flt) &&
 					    omci_bridge_other_wan_claims_vid(ctx, bridge_id,
@@ -1592,71 +1979,99 @@ static bool omci_stage_path_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 									     check_vid))
 						continue;
 				}
-				if (pcp < 8 && out_pcp < 8 && out_pcp != pcp)
+				if (pcp < 8 && eff_pcp < 8 && eff_pcp != pcp)
 					continue;
 
 				qrule.origin = XPON_UAPI_RULE_OMCI;
 				qrule.dir = rule_dir;
-				qrule.priority = (f_out_p == 14 && f_in_p == 14) ? 180 : 80;
+				qrule.priority = prio;
 				qrule.uni_id = uni_id & 0xff;
+				qrule.ani_id = wan_port_id;
 				qrule.wire_id = gem_port_id;
 				qrule.tcont_alloc_id = alloc_id;
 				qrule.queue = gem_queue;
 				qrule.match.ethertype = ethertype;
-				qrule.match.outer_vid = 0xffff;
-				qrule.match.outer_pcp = 0xff;
-				qrule.match.inner_vid = 0xffff;
-				qrule.match.inner_pcp = 0xff;
+				qrule.match.outer_vid = XPON_VID_ANY;
+				qrule.match.outer_pcp = XPON_PCP_ANY;
+				qrule.match.inner_vid = XPON_VID_ANY;
+				qrule.match.inner_pcp = XPON_PCP_ANY;
+
 				if (f_out_p < 14 || (f_out_p == 14 && f_in_p == 14)) {
 					qrule.match.tag_count = 2;
+					qrule.match.outer_tpid_mode = m_out_tpid_mode;
 					qrule.match.outer_tpid = m_out_tpid;
+					qrule.match.outer_dei_valid = m_out_dei_v;
+					qrule.match.outer_dei = m_out_dei;
 					qrule.match.outer_vid =
-						(f_out_vid < 4095) ? f_out_vid : 0xffff;
+						(f_out_vid < 4095) ? f_out_vid : XPON_VID_ANY;
 					qrule.match.outer_pcp =
-						(f_out_p < 8) ? f_out_p : 0xff;
+						(f_out_p < 8) ? f_out_p : XPON_PCP_ANY;
+					qrule.match.inner_tpid_mode = m_in_tpid_mode;
 					qrule.match.inner_tpid = m_in_tpid;
+					qrule.match.inner_dei_valid = m_in_dei_v;
+					qrule.match.inner_dei = m_in_dei;
 					qrule.match.inner_vid =
-						(f_in_vid < 4095) ? f_in_vid : 0xffff;
+						(f_in_vid < 4095) ? f_in_vid : XPON_VID_ANY;
 					qrule.match.inner_pcp =
-						(f_in_p < 8) ? f_in_p : 0xff;
-				} else if (f_in_p < 14) {
+						(f_in_p < 8) ? f_in_p : XPON_PCP_ANY;
+				} else if (f_out_p == 15 && (f_in_p < 14 || f_in_p == 14)) {
 					qrule.match.tag_count = 1;
+					qrule.match.outer_tpid_mode = m_in_tpid_mode;
 					qrule.match.outer_tpid = m_in_tpid;
+					qrule.match.outer_dei_valid = m_in_dei_v;
+					qrule.match.outer_dei = m_in_dei;
 					qrule.match.outer_vid =
-						(f_in_vid < 4095) ? f_in_vid : 0xffff;
+						(f_in_vid < 4095) ? f_in_vid : XPON_VID_ANY;
 					qrule.match.outer_pcp =
-						(f_in_p < 8) ? f_in_p : 0xff;
-				} else {
+						(f_in_p < 8) ? f_in_p : XPON_PCP_ANY;
+				} else if (f_out_p == 15 && f_in_p == 15) {
 					qrule.match.tag_count = 0;
+				} else {
+					qrule.match.tag_count = XPON_TAG_COUNT_ANY;
 				}
 
 				qrule.action.pop_tags = rm;
 				if (t_out_p < 15) {
 					qrule.action.push_outer = true;
-					qrule.action.new_outer_tpid =
-						omci_ext_vlan_treat_tpid(t_out_tpid, output_tpid,
-									 m_in_tpid, m_out_tpid);
-					qrule.action.new_outer_vid = out_vid;
-					qrule.action.new_outer_pcp = out_pcp;
+					omci_ext_vlan_treat_tpid_dei(t_out_tpid, output_tpid,
+								     m_in_tpid, m_out_tpid,
+								     &qrule.action.new_outer_tpid_mode,
+								     &qrule.action.new_outer_tpid,
+								     &qrule.action.new_outer_dei);
+					omci_ext_vlan_vid_act(t_out_vid, f_in_vid, f_out_vid,
+							      &qrule.action.new_outer_vid_mode,
+							      &qrule.action.new_outer_vid);
+					omci_ext_vlan_pcp_act(t_out_p, f_in_p, f_out_p,
+							      &qrule.action.new_outer_pcp_mode,
+							      &qrule.action.new_outer_pcp);
 				}
 				if (t_in_p < 15) {
-					u8 in_tp = omci_ext_vlan_resolve_pbit(t_in_p, f_in_p,
-									      f_out_p, dscp0_pbit);
-
 					if (qrule.action.push_outer) {
 						qrule.action.push_inner = true;
-						qrule.action.new_inner_tpid =
-							omci_ext_vlan_treat_tpid(t_in_tpid, output_tpid,
-										 m_in_tpid, m_out_tpid);
-						qrule.action.new_inner_vid = in_vid;
-						qrule.action.new_inner_pcp = in_tp;
+						omci_ext_vlan_treat_tpid_dei(t_in_tpid, output_tpid,
+									     m_in_tpid, m_out_tpid,
+									     &qrule.action.new_inner_tpid_mode,
+									     &qrule.action.new_inner_tpid,
+									     &qrule.action.new_inner_dei);
+						omci_ext_vlan_vid_act(t_in_vid, f_in_vid, f_out_vid,
+								      &qrule.action.new_inner_vid_mode,
+								      &qrule.action.new_inner_vid);
+						omci_ext_vlan_pcp_act(t_in_p, f_in_p, f_out_p,
+								      &qrule.action.new_inner_pcp_mode,
+								      &qrule.action.new_inner_pcp);
 					} else {
 						qrule.action.push_outer = true;
-						qrule.action.new_outer_tpid =
-							omci_ext_vlan_treat_tpid(t_in_tpid, output_tpid,
-										 m_in_tpid, m_out_tpid);
-						qrule.action.new_outer_vid = in_vid;
-						qrule.action.new_outer_pcp = in_tp;
+						omci_ext_vlan_treat_tpid_dei(t_in_tpid, output_tpid,
+									     m_in_tpid, m_out_tpid,
+									     &qrule.action.new_outer_tpid_mode,
+									     &qrule.action.new_outer_tpid,
+									     &qrule.action.new_outer_dei);
+						omci_ext_vlan_vid_act(t_in_vid, f_in_vid, f_out_vid,
+								      &qrule.action.new_outer_vid_mode,
+								      &qrule.action.new_outer_vid);
+						omci_ext_vlan_pcp_act(t_in_p, f_in_p, f_out_p,
+								      &qrule.action.new_outer_pcp_mode,
+								      &qrule.action.new_outer_pcp);
 					}
 				}
 				if (omci_apply_rule_raw(ctx, rule_seq, &qrule)) {
@@ -1666,157 +2081,6 @@ static bool omci_stage_path_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 								  &n_covered,
 								  ARRAY_SIZE(covered_vids),
 								  check_vid);
-				}
-				continue;
-			}
-
-			if (f_out_p == 15 && f_in_p == 15) {
-				/* Untagged -> push tag: expose network VID for pon0.<VID> */
-				if (t_in_p < 15 && t_in_vid < 4095) {
-					u8 out_pcp = (t_in_p < 8) ? t_in_p :
-						     (t_in_p == 10 ? dscp0_pbit : 0xff);
-					struct xpon_rule urule = {};
-
-					saw_evtocd_specific = true;
-					if (!omci_vf_allows_tagged(&wan_flt, t_in_vid, out_pcp) ||
-					    !omci_vf_allows_tagged(&lan_flt, t_in_vid, out_pcp))
-						continue;
-					if (!omci_vf_is_positive_vid(&wan_flt) &&
-					    omci_bridge_other_wan_claims_vid(ctx, bridge_id,
-									     wan_port_id,
-									     t_in_vid))
-						continue;
-					if (pcp < 8 && out_pcp < 8 && out_pcp != pcp)
-						continue;
-
-					urule.origin = XPON_UAPI_RULE_OMCI;
-					urule.dir = rule_dir;
-					urule.priority = 100;
-					urule.uni_id = uni_id & 0xff;
-					urule.wire_id = gem_port_id;
-					urule.tcont_alloc_id = alloc_id;
-					urule.queue = gem_queue;
-					urule.match.tag_count = 1;
-					urule.match.outer_tpid =
-						omci_ext_vlan_treat_tpid(t_in_tpid, output_tpid,
-									 m_in_tpid, m_out_tpid);
-					urule.match.outer_vid = t_in_vid;
-					urule.match.outer_pcp = (pcp < 8) ? pcp : 0xff;
-					urule.match.inner_vid = 0xffff;
-					urule.match.inner_pcp = 0xff;
-					urule.match.ethertype = ethertype;
-					if (omci_apply_rule_raw(ctx, rule_seq, &urule)) {
-						installed = true;
-						omci_vid_list_add(covered_vids,
-								  &n_covered,
-								  ARRAY_SIZE(covered_vids),
-								  t_in_vid);
-					}
-				} else if ((ctx->profile_quirks &
-					    OMCI_OLT_QUIRK_ZTE_VLAN_TAG_MODE) &&
-					   rm == 0) {
-					if (!wan_flt.allow_untagged ||
-					    !lan_flt.allow_untagged)
-						continue;
-					if (omci_install_rule(ctx, rule_seq,
-							      uni_id & 0xff,
-							      gem_port_id, alloc_id,
-							      0xffff, pcp, false,
-							      0xffff, 0xff, false))
-						installed = true;
-				}
-			} else if (f_in_vid < 4095) {
-				bool rw = (rm == 1 && t_in_p < 15 &&
-					   t_in_vid < 4095 &&
-					   t_in_vid != f_in_vid);
-				u16 bridge_vid = (rw && !is_wan_ev) ?
-						 t_in_vid : f_in_vid;
-				u8 in_pcp = (f_in_p < 8) ? f_in_p : 0xff;
-				u8 out_pcp = (t_in_p < 8) ? t_in_p :
-					     (t_in_p == 10 ? dscp0_pbit : in_pcp);
-				u8 mpcp = (f_in_p < 8) ? f_in_p : pcp;
-				struct xpon_rule srule = {};
-
-				saw_evtocd_specific = true;
-				if (rm == 1 && t_in_p == 15) {
-					/* Tag stripped -> untagged on bridge */
-					if (!wan_flt.allow_untagged ||
-					    !lan_flt.allow_untagged)
-						continue;
-				} else {
-					if (!omci_vf_allows_tagged(&wan_flt, bridge_vid, out_pcp))
-						continue;
-					if (!omci_vf_allows_tagged(&lan_flt, bridge_vid, out_pcp) &&
-					    !(rw && omci_vf_allows_tagged(&lan_flt, f_in_vid, in_pcp)))
-						continue;
-					if (!omci_vf_is_positive_vid(&wan_flt) &&
-					    omci_bridge_other_wan_claims_vid(ctx, bridge_id,
-									     wan_port_id,
-									     bridge_vid))
-						continue;
-				}
-				if (pcp < 8 && out_pcp < 8 && out_pcp != pcp)
-					continue;
-
-				srule.origin = XPON_UAPI_RULE_OMCI;
-				srule.dir = rule_dir;
-				srule.priority = 100;
-				srule.uni_id = uni_id & 0xff;
-				srule.wire_id = gem_port_id;
-				srule.tcont_alloc_id = alloc_id;
-				srule.queue = gem_queue;
-				srule.match.tag_count = 1;
-				srule.match.outer_tpid =
-					omci_ext_vlan_match_tpid(f_in_tpid, input_tpid);
-				srule.match.outer_vid = f_in_vid;
-				srule.match.outer_pcp = (mpcp < 8) ? mpcp : 0xff;
-				srule.match.inner_vid = 0xffff;
-				srule.match.inner_pcp = 0xff;
-				srule.match.ethertype = ethertype;
-				if (rm == 1 && t_in_p == 15) {
-					srule.action.pop_tags = 1;
-				} else if (rw) {
-					srule.action.pop_tags = 1;
-					srule.action.push_outer = true;
-					srule.action.new_outer_tpid =
-						omci_ext_vlan_treat_tpid(t_in_tpid, output_tpid,
-									 m_in_tpid, m_out_tpid);
-					srule.action.new_outer_vid = t_in_vid;
-					srule.action.new_outer_pcp = out_pcp;
-				}
-				if (omci_apply_rule_raw(ctx, rule_seq, &srule)) {
-					installed = true;
-					omci_vid_list_add(covered_vids,
-							  &n_covered,
-							  ARRAY_SIZE(covered_vids),
-							  bridge_vid);
-				}
-			} else if (t_in_p < 15 && t_in_vid < 4095) {
-				u8 out_pcp = (t_in_p < 8) ? t_in_p :
-					     (t_in_p == 10 ? dscp0_pbit :
-					      ((f_in_p < 8) ? f_in_p : 0xff));
-
-				saw_evtocd_specific = true;
-				if (!omci_vf_allows_tagged(&wan_flt, t_in_vid, out_pcp) ||
-				    !omci_vf_allows_tagged(&lan_flt, t_in_vid, out_pcp))
-					continue;
-				if (!omci_vf_is_positive_vid(&wan_flt) &&
-				    omci_bridge_other_wan_claims_vid(ctx, bridge_id,
-								     wan_port_id,
-								     t_in_vid))
-					continue;
-				if (pcp < 8 && out_pcp < 8 && out_pcp != pcp)
-					continue;
-
-				if (omci_install_rule(ctx, rule_seq, uni_id & 0xff,
-						      gem_port_id, alloc_id,
-						      t_in_vid, pcp, false,
-						      0xffff, 0xff, false)) {
-					installed = true;
-					omci_vid_list_add(covered_vids,
-							  &n_covered,
-							  ARRAY_SIZE(covered_vids),
-							  t_in_vid);
 				}
 			}
 		}
@@ -1953,10 +2217,17 @@ static void omci_stage_mapper_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 				    struct omci_me_obj *mapper,
 				    bool *any_installed)
 {
+	u8 dscp_raw[24] = {}, dscp_dec[XPON_DSCP_MAP_SIZE];
 	u16 iwtps[8] = {};
 	u16 unique_iwtp = 0;
 	bool all_same = true;
 	int p;
+
+	if ((mapper->present_mask & BIT(15 - 10)) &&
+	    omci_mib_read_attr(mapper, 10, dscp_raw, sizeof(dscp_raw)) == 24) {
+		omci_decode_dscp_map(dscp_raw, dscp_dec);
+		xpon_vlan_set_dscp_map(ctx->xpon, dscp_dec);
+	}
 
 	for (p = 0; p < 8; p++) {
 		u16 ptr = 0;
@@ -1978,6 +2249,16 @@ static void omci_stage_mapper_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 		u16 gem = 0, alloc = 0;
 
 		if (omci_resolve_iwtp(ctx, unique_iwtp, false, &gem, &alloc)) {
+			struct xpon_gem_map_rule gmap = {
+				.match_flags = XPON_GEM_MAP_F_GEM_PORT |
+					       ((uni_id & 0xff) ? XPON_GEM_MAP_F_UNI_ID : 0) |
+					       (wan_port_id ? XPON_GEM_MAP_F_ANI_ID : 0),
+				.uni_id = uni_id & 0xff,
+				.ani_id = wan_port_id ? wan_port_id : XPON_ANI_ANY,
+				.gem_port_id = gem,
+			};
+
+			xpon_gem_map_add(ctx->xpon, &gmap);
 			if (omci_stage_path_rules(ctx, rule_seq, bridge_id,
 						  lan_port_id, wan_port_id,
 						  uni_id, uni_tp_type,
@@ -1994,6 +2275,18 @@ static void omci_stage_mapper_rules(struct xpon_omci_ctx *ctx, u32 *rule_seq,
 		if (!iwtps[p])
 			continue;
 		if (omci_resolve_iwtp(ctx, iwtps[p], false, &gem, &alloc)) {
+			struct xpon_gem_map_rule gmap = {
+				.match_flags = XPON_GEM_MAP_F_PCP |
+					       XPON_GEM_MAP_F_GEM_PORT |
+					       ((uni_id & 0xff) ? XPON_GEM_MAP_F_UNI_ID : 0) |
+					       (wan_port_id ? XPON_GEM_MAP_F_ANI_ID : 0),
+				.uni_id = uni_id & 0xff,
+				.ani_id = wan_port_id ? wan_port_id : XPON_ANI_ANY,
+				.pcp = (u8)p,
+				.gem_port_id = gem,
+			};
+
+			xpon_gem_map_add(ctx->xpon, &gmap);
 			if (omci_stage_path_rules(ctx, rule_seq, bridge_id,
 						  lan_port_id, wan_port_id,
 						  uni_id, uni_tp_type,
@@ -2011,7 +2304,13 @@ static void omci_mib_reconcile_services(struct xpon_omci_ctx *ctx)
 	u32 rule_seq = 0;
 	bool any = false;
 
+	xpon_rule_batch_begin(ctx->xpon);
 	xpon_rules_clear_origin(ctx->xpon, XPON_UAPI_RULE_OMCI);
+	xpon_vlan_filter_clear(ctx->xpon);
+	xpon_ani_map_clear(ctx->xpon);
+	xpon_gem_map_clear(ctx->xpon);
+	xpon_queue_map_clear(ctx->xpon);
+	xpon_ds_map_clear(ctx->xpon);
 
 	/* Pass 1: MAC Bridge Port (ME 47) unicast graphs */
 	xa_for_each(&ctx->mib, idx1, lan_port) {
@@ -2266,6 +2565,8 @@ static void omci_mib_reconcile_services(struct xpon_omci_ctx *ctx)
 			omci_install_mcast_rule_ex(ctx, &rule_seq, gem, 0xffff,
 						   ds_ctrl, ds_tci_val);
 	}
+
+	xpon_rule_batch_commit(ctx->xpon);
 }
 
 static void omci_mib_apply_gem_ctp(struct xpon_omci_ctx *ctx,
@@ -3993,7 +4294,11 @@ void xpon_omci_mib_reset(struct xpon_device *xpon)
 	 * Clear OMCI-provisioned forwarding rules without wiping PLOAM-owned
 	 * T-CONTs, OMCC GEM, or GEM encryption state.
 	 */
+	xpon_rule_batch_begin(xpon);
 	xpon_rules_clear_origin(xpon, XPON_UAPI_RULE_OMCI);
+	xpon_vlan_filter_clear(xpon);
+	xpon_mapping_reset(xpon);
+	xpon_rule_batch_commit(xpon);
 
 	mutex_lock(&ctx->lock);
 	omci_tid_cache_invalidate(ctx);

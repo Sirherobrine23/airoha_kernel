@@ -65,6 +65,7 @@ static const u8 ctc_oui[3] = { 0x11, 0x11, 0x11 };
 #define CTC_LEAF_ETH_US_POLICING	0x0013
 #define CTC_LEAF_ETH_DS_RATELIMIT	0x0016
 #define CTC_LEAF_VLAN			0x0021
+#define CTC_LEAF_CLASS_MARKING		0x0031
 #define CTC_LEAF_ADD_DEL_MC_VLAN	0x0041
 #define CTC_LEAF_MC_TAG_OPER		0x0042
 #define CTC_LEAF_MC_SWITCH		0x0043
@@ -382,6 +383,181 @@ static void ctc_decode_tag(u32 tag, __be16 *tpid, u16 *vid, u8 *pcp)
 	*vid = tag & 0xfff;
 }
 
+static void ctc_fill_match_tag(struct xpon_vlan_match *m, u32 tag,
+			       bool match_pcp)
+{
+	__be16 tpid;
+	u16 vid;
+	u8 pcp;
+
+	ctc_decode_tag(tag, &tpid, &vid, &pcp);
+	memset(m, 0, sizeof(*m));
+	m->tag_count = 1;
+	m->outer_tpid_mode = (tpid == cpu_to_be16(ETH_P_8021Q)) ?
+			     XPON_TPID_MATCH_8100 : XPON_TPID_MATCH_CUSTOM;
+	m->outer_tpid = tpid;
+	m->outer_vid = vid;
+	m->outer_pcp = match_pcp ? pcp : XPON_PCP_ANY;
+	m->inner_vid = XPON_VID_ANY;
+	m->inner_pcp = XPON_PCP_ANY;
+}
+
+static void ctc_fill_action_push(struct xpon_vlan_action *a, u32 tag,
+				 u8 pop_tags)
+{
+	__be16 tpid;
+	u16 vid;
+	u8 pcp;
+
+	ctc_decode_tag(tag, &tpid, &vid, &pcp);
+	memset(a, 0, sizeof(*a));
+	a->pop_tags = pop_tags;
+	a->push_outer = true;
+	a->new_outer_tpid_mode = (tpid == cpu_to_be16(ETH_P_8021Q)) ?
+				 XPON_TPID_ACT_8100 : XPON_TPID_ACT_CUSTOM;
+	a->new_outer_tpid = tpid;
+	a->new_outer_vid_mode = XPON_VID_ACT_VALUE;
+	a->new_outer_vid = vid;
+	a->new_outer_pcp_mode = XPON_PCP_ACT_VALUE;
+	a->new_outer_pcp = pcp;
+	a->new_outer_dei = XPON_DEI_ACT_SET_0;
+}
+
+static u8 ctc_apply_class_marking(struct xpon_device *xpon, u16 uni,
+				  const u8 *value, size_t len)
+{
+	u8 act, num, i;
+	size_t off = 2;
+
+	if (len < 1)
+		return CTC_BAD_PARAMETER;
+	act = value[0];
+	if (act == CTC_ACTION_CLEAR) {
+		xpon_epon_cls_clear_uni(xpon, uni);
+		return CTC_SET_OK;
+	}
+	if (len < 2)
+		return CTC_BAD_PARAMETER;
+	num = value[1];
+	if (act == CTC_ACTION_DEL) {
+		xpon_epon_cls_clear_uni(xpon, uni);
+		return CTC_SET_OK;
+	}
+	if (act != CTC_ACTION_ADD)
+		return CTC_BAD_PARAMETER;
+
+	for (i = 0; i < num; i++) {
+		struct xpon_epon_cls_rule cls = {};
+		u8 prec, rlen, q, pcp_mark, n_match, j;
+		size_t entry_end;
+
+		if (len - off < 2)
+			return CTC_BAD_PARAMETER;
+		prec = value[off++];
+		rlen = value[off++];
+		if (rlen < 3 || len - off < rlen)
+			return CTC_BAD_PARAMETER;
+		entry_end = off + rlen;
+		q = value[off++];
+		pcp_mark = value[off++];
+		n_match = value[off++];
+		if (n_match > XPON_MAX_CLS_MATCHES ||
+		    entry_end - off < (size_t)n_match * 8)
+			return CTC_BAD_PARAMETER;
+
+		cls.uni_id = uni;
+		cls.llid = XPON_WIRE_ID_ANY;
+		cls.precedence = prec;
+		cls.queue = min_t(u8, q, 7);
+		cls.pcp = (pcp_mark < 8) ? pcp_mark : XPON_PCP_PRESERVE;
+
+		for (j = 0; j < n_match; j++) {
+			struct xpon_match_entry *me = &cls.matches[cls.match_count];
+			u8 field = value[off];
+			const u8 *val = &value[off + 1];
+			u8 op = value[off + 7];
+
+			off += 8;
+			switch (op) {
+			case 0: me->op = XPON_MATCH_OP_NEVER; break;
+			case 1: me->op = XPON_MATCH_OP_EQ; break;
+			case 2: me->op = XPON_MATCH_OP_NEQ; break;
+			case 3: me->op = XPON_MATCH_OP_LT; break;
+			case 4: me->op = XPON_MATCH_OP_GT; break;
+			case 5: me->op = XPON_MATCH_OP_EXISTS; break;
+			case 6: me->op = XPON_MATCH_OP_NOT_EXIST; break;
+			case 7: me->op = XPON_MATCH_OP_ALWAYS; break;
+			default: return CTC_BAD_PARAMETER;
+			}
+			switch (field) {
+			case 0x00:
+				me->field = XPON_MATCH_DMAC;
+				memcpy(me->mac, val, ETH_ALEN);
+				break;
+			case 0x01:
+				me->field = XPON_MATCH_SMAC;
+				memcpy(me->mac, val, ETH_ALEN);
+				break;
+			case 0x02:
+				me->field = XPON_MATCH_OUTER_PCP;
+				me->v8 = val[5] & 0x7;
+				break;
+			case 0x03:
+				me->field = XPON_MATCH_OUTER_VID;
+				me->v16 = get_unaligned_be16(&val[4]) & 0xfff;
+				break;
+			case 0x04:
+				me->field = XPON_MATCH_ETHERTYPE;
+				me->be16 = cpu_to_be16(get_unaligned_be16(&val[4]));
+				break;
+			case 0x05:
+				me->field = XPON_MATCH_DIP4;
+				memcpy(&me->ip4, &val[2], 4);
+				break;
+			case 0x06:
+				me->field = XPON_MATCH_SIP4;
+				memcpy(&me->ip4, &val[2], 4);
+				break;
+			case 0x07:
+				me->field = XPON_MATCH_IP_PROTO;
+				me->v8 = val[5];
+				break;
+			case 0x08:
+				me->field = XPON_MATCH_DSCP4;
+				me->v8 = val[5] & 0x3f;
+				break;
+			case 0x09:
+				me->field = XPON_MATCH_DSCP6;
+				me->v8 = val[5] & 0x3f;
+				break;
+			case 0x0a:
+				me->field = XPON_MATCH_SPORT;
+				me->be16 = cpu_to_be16(get_unaligned_be16(&val[4]));
+				break;
+			case 0x0b:
+				me->field = XPON_MATCH_DPORT;
+				me->be16 = cpu_to_be16(get_unaligned_be16(&val[4]));
+				break;
+			case 0x0c:
+				me->field = XPON_MATCH_IP_VER;
+				me->v8 = val[5];
+				break;
+			case 0x0d:
+				me->field = XPON_MATCH_FLOWLABEL;
+				me->v32 = ((u32)val[3] << 16) |
+					  ((u32)val[4] << 8) | val[5];
+				break;
+			default:
+				continue;
+			}
+			cls.match_count++;
+		}
+		off = entry_end;
+		xpon_epon_cls_add(xpon, &cls, NULL);
+	}
+	return CTC_SET_OK;
+}
+
 static void ctc_clear_uni_vlan_rules(struct xpon_oam_ctx *ctx,
 				     struct oam_uni_cfg *uc)
 {
@@ -455,7 +631,8 @@ static u8 ctc_apply_vlan_uni(struct xpon_oam_ctx *ctx, u16 link_id, u16 uni,
 	if (mode != CTC_VLAN_TRANSPARENT && len < 5)
 		return CTC_BAD_PARAMETER;
 	if (mode != CTC_VLAN_TRANSPARENT && mode != CTC_VLAN_TAG &&
-	    mode != CTC_VLAN_TRANSLATION && mode != CTC_VLAN_TRUNK)
+	    mode != CTC_VLAN_TRANSLATION && mode != CTC_VLAN_N1_AGG &&
+	    mode != CTC_VLAN_TRUNK)
 		return CTC_NO_RESOURCE;
 
 	mutex_lock(&xpon->prov_lock);
@@ -465,9 +642,11 @@ static u8 ctc_apply_vlan_uni(struct xpon_oam_ctx *ctx, u16 link_id, u16 uni,
 	mutex_unlock(&xpon->prov_lock);
 
 	uc = &ctx->unis[uni - 1];
+	xpon_rule_batch_begin(xpon);
 	ctc_clear_uni_vlan_rules(ctx, uc);
 
 	if (mode == CTC_VLAN_TRANSPARENT) {
+		xpon_rule_batch_commit(xpon);
 		mutex_lock(&ctx->lock);
 		uc->vlan_mode = mode;
 		uc->vlan_def_tag = 0;
@@ -480,39 +659,26 @@ static u8 ctc_apply_vlan_uni(struct xpon_oam_ctx *ctx, u16 link_id, u16 uni,
 
 	rule.origin = XPON_UAPI_RULE_OAM;
 	rule.uni_id = uni;
+	rule.ani_id = XPON_ANI_ANY;
 	rule.wire_id = wire_id;
 	rule.priority = 100;
 
 	if (mode == CTC_VLAN_TAG) {
-		__be16 tpid;
-		u16 vid;
-		u8 pcp;
-
-		ctc_decode_tag(def_tag, &tpid, &vid, &pcp);
-
 		/* US untagged -> push default tag */
-		memset(&rule.match, 0xff, sizeof(rule.match));
-		rule.match.outer_tpid = 0;
-		rule.match.inner_tpid = 0;
-		rule.match.ethertype = 0;
+		memset(&rule.match, 0, sizeof(rule.match));
 		rule.match.tag_count = 0;
-		memset(&rule.action, 0, sizeof(rule.action));
-		rule.action.push_outer = true;
-		rule.action.new_outer_tpid = tpid;
-		rule.action.new_outer_vid = vid;
-		rule.action.new_outer_pcp = pcp;
+		rule.match.outer_vid = XPON_VID_ANY;
+		rule.match.outer_pcp = XPON_PCP_ANY;
+		rule.match.inner_vid = XPON_VID_ANY;
+		rule.match.inner_pcp = XPON_PCP_ANY;
+		ctc_fill_action_push(&rule.action, def_tag, 0);
 		rule.dir = XPON_UAPI_RULE_UPSTREAM;
 		rule.id = ctc_next_oam_rule_id(xpon);
 		if (!xpon_rule_apply(xpon, &rule) && new_cnt < ARRAY_SIZE(new_ids))
 			new_ids[new_cnt++] = rule.id;
 
 		/* DS matching default tag -> pop tag */
-		memset(&rule.match, 0xff, sizeof(rule.match));
-		rule.match.tag_count = 1;
-		rule.match.outer_tpid = tpid;
-		rule.match.outer_vid = vid;
-		rule.match.inner_tpid = 0;
-		rule.match.ethertype = 0;
+		ctc_fill_match_tag(&rule.match, def_tag, false);
 		memset(&rule.action, 0, sizeof(rule.action));
 		rule.action.pop_tags = 1;
 		rule.dir = XPON_UAPI_RULE_DOWNSTREAM;
@@ -524,28 +690,13 @@ static u8 ctc_apply_vlan_uni(struct xpon_oam_ctx *ctx, u16 link_id, u16 uni,
 		for (i = 0; i < n; i++) {
 			u32 old_tag = get_unaligned_be32(&value[5 + i * 8]);
 			u32 new_tag = get_unaligned_be32(&value[5 + i * 8 + 4]);
-			__be16 old_tpid, new_tpid;
-			u16 old_vid, new_vid;
-			u8 old_pcp, new_pcp;
 
 			old_tags[i] = old_tag;
 			new_tags[i] = new_tag;
-			ctc_decode_tag(old_tag, &old_tpid, &old_vid, &old_pcp);
-			ctc_decode_tag(new_tag, &new_tpid, &new_vid, &new_pcp);
 
 			/* US: old_vid -> new_vid */
-			memset(&rule.match, 0xff, sizeof(rule.match));
-			rule.match.tag_count = 1;
-			rule.match.outer_tpid = old_tpid;
-			rule.match.outer_vid = old_vid;
-			rule.match.inner_tpid = 0;
-			rule.match.ethertype = 0;
-			memset(&rule.action, 0, sizeof(rule.action));
-			rule.action.pop_tags = 1;
-			rule.action.push_outer = true;
-			rule.action.new_outer_tpid = new_tpid;
-			rule.action.new_outer_vid = new_vid;
-			rule.action.new_outer_pcp = new_pcp;
+			ctc_fill_match_tag(&rule.match, old_tag, false);
+			ctc_fill_action_push(&rule.action, new_tag, 1);
 			rule.dir = XPON_UAPI_RULE_UPSTREAM;
 			rule.id = ctc_next_oam_rule_id(xpon);
 			if (!xpon_rule_apply(xpon, &rule) &&
@@ -553,41 +704,98 @@ static u8 ctc_apply_vlan_uni(struct xpon_oam_ctx *ctx, u16 link_id, u16 uni,
 				new_ids[new_cnt++] = rule.id;
 
 			/* DS: new_vid -> old_vid */
-			memset(&rule.match, 0xff, sizeof(rule.match));
-			rule.match.tag_count = 1;
-			rule.match.outer_tpid = new_tpid;
-			rule.match.outer_vid = new_vid;
-			rule.match.inner_tpid = 0;
-			rule.match.ethertype = 0;
-			memset(&rule.action, 0, sizeof(rule.action));
-			rule.action.pop_tags = 1;
-			rule.action.push_outer = true;
-			rule.action.new_outer_tpid = old_tpid;
-			rule.action.new_outer_vid = old_vid;
-			rule.action.new_outer_pcp = old_pcp;
+			ctc_fill_match_tag(&rule.match, new_tag, false);
+			ctc_fill_action_push(&rule.action, old_tag, 1);
 			rule.dir = XPON_UAPI_RULE_DOWNSTREAM;
 			rule.id = ctc_next_oam_rule_id(xpon);
 			if (!xpon_rule_apply(xpon, &rule) &&
 			    new_cnt < ARRAY_SIZE(new_ids))
 				new_ids[new_cnt++] = rule.id;
 		}
+	} else if (mode == CTC_VLAN_N1_AGG) {
+		size_t off = 5;
+		u16 n_agg, t;
+
+		if (len < 7) {
+			xpon_rule_batch_commit(xpon);
+			return CTC_BAD_PARAMETER;
+		}
+		n_agg = get_unaligned_be16(&value[off]);
+		off += 2;
+		for (t = 0; t < n_agg; t++) {
+			u16 n_entries, j;
+			u32 target_tag, first_agg = 0;
+
+			if (len - off < 6)
+				break;
+			n_entries = get_unaligned_be16(&value[off]);
+			target_tag = get_unaligned_be32(&value[off + 2]);
+			off += 6;
+			for (j = 0; j < n_entries; j++) {
+				u32 agg_tag;
+
+				if (len - off < 4)
+					break;
+				agg_tag = get_unaligned_be32(&value[off]);
+				off += 4;
+				if (!j)
+					first_agg = agg_tag;
+				if (n < OAM_MAX_VLAN_RULES) {
+					old_tags[n] = agg_tag;
+					new_tags[n] = target_tag;
+					n++;
+				}
+				/* US: agg_tag -> target_tag */
+				ctc_fill_match_tag(&rule.match, agg_tag, false);
+				ctc_fill_action_push(&rule.action, target_tag, 1);
+				rule.dir = XPON_UAPI_RULE_UPSTREAM;
+				rule.id = ctc_next_oam_rule_id(xpon);
+				if (!xpon_rule_apply(xpon, &rule) &&
+				    new_cnt < ARRAY_SIZE(new_ids))
+					new_ids[new_cnt++] = rule.id;
+			}
+			if (n_entries && first_agg) {
+				/* DS: target_tag -> first_agg */
+				ctc_fill_match_tag(&rule.match, target_tag, false);
+				ctc_fill_action_push(&rule.action, first_agg, 1);
+				rule.dir = XPON_UAPI_RULE_DOWNSTREAM;
+				rule.id = ctc_next_oam_rule_id(xpon);
+				if (!xpon_rule_apply(xpon, &rule) &&
+				    new_cnt < ARRAY_SIZE(new_ids))
+					new_ids[new_cnt++] = rule.id;
+			}
+		}
 	} else if (mode == CTC_VLAN_TRUNK) {
+		/* Untagged default tag handling in trunk mode */
+		if (def_tag & 0xfff) {
+			memset(&rule.match, 0, sizeof(rule.match));
+			rule.match.tag_count = 0;
+			rule.match.outer_vid = XPON_VID_ANY;
+			rule.match.outer_pcp = XPON_PCP_ANY;
+			rule.match.inner_vid = XPON_VID_ANY;
+			rule.match.inner_pcp = XPON_PCP_ANY;
+			ctc_fill_action_push(&rule.action, def_tag, 0);
+			rule.dir = XPON_UAPI_RULE_UPSTREAM;
+			rule.id = ctc_next_oam_rule_id(xpon);
+			if (!xpon_rule_apply(xpon, &rule) &&
+			    new_cnt < ARRAY_SIZE(new_ids))
+				new_ids[new_cnt++] = rule.id;
+
+			ctc_fill_match_tag(&rule.match, def_tag, false);
+			memset(&rule.action, 0, sizeof(rule.action));
+			rule.action.pop_tags = 1;
+			rule.dir = XPON_UAPI_RULE_DOWNSTREAM;
+			rule.id = ctc_next_oam_rule_id(xpon);
+			if (!xpon_rule_apply(xpon, &rule) &&
+			    new_cnt < ARRAY_SIZE(new_ids))
+				new_ids[new_cnt++] = rule.id;
+		}
 		n = min_t(size_t, (len - 5) / 4, OAM_MAX_VLAN_RULES);
 		for (i = 0; i < n; i++) {
 			u32 trunk_tag = get_unaligned_be32(&value[5 + i * 4]);
-			__be16 tpid;
-			u16 vid;
-			u8 pcp;
 
 			old_tags[i] = trunk_tag;
-			ctc_decode_tag(trunk_tag, &tpid, &vid, &pcp);
-
-			memset(&rule.match, 0xff, sizeof(rule.match));
-			rule.match.tag_count = 1;
-			rule.match.outer_tpid = tpid;
-			rule.match.outer_vid = vid;
-			rule.match.inner_tpid = 0;
-			rule.match.ethertype = 0;
+			ctc_fill_match_tag(&rule.match, trunk_tag, false);
 			memset(&rule.action, 0, sizeof(rule.action));
 			rule.dir = XPON_UAPI_RULE_BIDIR;
 			rule.id = ctc_next_oam_rule_id(xpon);
@@ -596,6 +804,8 @@ static u8 ctc_apply_vlan_uni(struct xpon_oam_ctx *ctx, u16 link_id, u16 uni,
 				new_ids[new_cnt++] = rule.id;
 		}
 	}
+
+	xpon_rule_batch_commit(xpon);
 
 	mutex_lock(&ctx->lock);
 	uc->vlan_mode = mode;
@@ -614,6 +824,8 @@ static u8 ctc_apply_tcont_qos(struct xpon_oam_ctx *ctx, struct oam_link_ctx *lc,
 {
 	struct xpon_device *xpon = ctx->xpon;
 	struct xpon_tcont_qos qos = {};
+	struct xpon_llid_queue_cfg lq = {};
+	bool apply_lq = false;
 	u8 i;
 
 	mutex_lock(&xpon->prov_lock);
@@ -652,11 +864,25 @@ static u8 ctc_apply_tcont_qos(struct xpon_oam_ctx *ctx, struct oam_link_ctx *lc,
 		qos.cbs_bytes = cir_kbps ? min_t(u64, cir_kbps * 16ULL, U32_MAX) : 0;
 		qos.pbs_bytes = pir_kbps ? min_t(u64, pir_kbps * 32ULL, U32_MAX) : 0;
 	} else if (lc->queue_count) {
+		lq.link_id = link_id;
+		lq.sched_mode = XPON_QOS_SCHED_WRR;
+		lq.num_queues = min_t(u8, lc->queue_count, XPON_MAX_LLID_QUEUES);
+		apply_lq = true;
+
 		qos.mode = XPON_QOS_SCHED_WRR;
-		for (i = 0; i < 8; i++)
+		for (i = 0; i < 8; i++) {
 			qos.weights[i] = min_t(u16, lc->queue_weights[i], 255);
+			if (i < lq.num_queues) {
+				lq.queues[i].pri_queue = i;
+				lq.queues[i].hw_queue = i;
+				lq.queues[i].weight = qos.weights[i];
+			}
+		}
 	}
 	mutex_unlock(&ctx->lock);
+
+	if (apply_lq)
+		xpon_llid_queue_set(xpon, &lq);
 
 	if (xpon_tcont_set_qos(xpon, &qos) == -EOPNOTSUPP)
 		return CTC_SET_OK;
@@ -1317,8 +1543,15 @@ static u8 ctc_set_variable(struct xpon_oam_ctx *ctx, u16 link_id, u16 uni,
 
 		if (len < 1 || (value[0] && len < 10))
 			return CTC_BAD_PARAMETER;
-		mutex_lock(&ctx->lock);
 		for (i = start; i <= end; i++) {
+			struct xpon_meter_cfg meter = {
+				.meter_id = i, /* 1-based; 0 means unset */
+				.uni_id = i,
+				.vid = XPON_VID_ANY,
+				.dir = XPON_UAPI_RULE_UPSTREAM,
+			};
+
+			mutex_lock(&ctx->lock);
 			uc = &ctx->unis[i - 1];
 			uc->us_policing_active = value[0];
 			if (value[0]) {
@@ -1328,9 +1561,17 @@ static u8 ctc_set_variable(struct xpon_oam_ctx *ctx, u16 link_id, u16 uni,
 					     ((u32)value[5] << 8) | value[6];
 				uc->us_ebs = ((u32)value[7] << 16) |
 					     ((u32)value[8] << 8) | value[9];
+				meter.cir_kbps = uc->us_cir;
+				meter.pir_kbps = uc->us_cir;
+				meter.cbs_bytes = uc->us_cbs;
+				meter.pbs_bytes = uc->us_cbs + uc->us_ebs;
 			}
+			mutex_unlock(&ctx->lock);
+			if (value[0])
+				xpon_meter_set(xpon, &meter);
+			else
+				xpon_meter_del(xpon, meter.meter_id);
 		}
-		mutex_unlock(&ctx->lock);
 		return CTC_SET_OK;
 	}
 	if (branch == CTC_EXT_ATTR && leaf == CTC_LEAF_ETH_DS_RATELIMIT &&
@@ -1341,8 +1582,15 @@ static u8 ctc_set_variable(struct xpon_oam_ctx *ctx, u16 link_id, u16 uni,
 
 		if (len < 1 || (value[0] && len < 7))
 			return CTC_BAD_PARAMETER;
-		mutex_lock(&ctx->lock);
 		for (i = start; i <= end; i++) {
+			struct xpon_meter_cfg meter = {
+				.meter_id = 0x100 + i, /* 1-based DS range */
+				.uni_id = i,
+				.vid = XPON_VID_ANY,
+				.dir = XPON_UAPI_RULE_DOWNSTREAM,
+			};
+
+			mutex_lock(&ctx->lock);
 			uc = &ctx->unis[i - 1];
 			uc->ds_rl_active = value[0];
 			if (value[0]) {
@@ -1350,9 +1598,34 @@ static u8 ctc_set_variable(struct xpon_oam_ctx *ctx, u16 link_id, u16 uni,
 					     ((u32)value[2] << 8) | value[3];
 				uc->ds_pir = ((u32)value[4] << 16) |
 					     ((u32)value[5] << 8) | value[6];
+				meter.cir_kbps = uc->ds_cir;
+				meter.pir_kbps = max(uc->ds_pir, uc->ds_cir);
+				meter.cbs_bytes = min_t(u64,
+							(u64)meter.cir_kbps * 16ULL,
+							U32_MAX);
+				meter.pbs_bytes = min_t(u64,
+							(u64)meter.pir_kbps * 32ULL,
+							U32_MAX);
 			}
+			mutex_unlock(&ctx->lock);
+			if (value[0])
+				xpon_meter_set(xpon, &meter);
+			else
+				xpon_meter_del(xpon, meter.meter_id);
 		}
-		mutex_unlock(&ctx->lock);
+		return CTC_SET_OK;
+	}
+	if (branch == CTC_EXT_ATTR && leaf == CTC_LEAF_CLASS_MARKING &&
+	    uni && uni <= xpon->uni_count) {
+		u16 start = all_ports ? 1 : uni;
+		u16 end = all_ports ? xpon->uni_count : uni;
+		u8 ret = CTC_SET_OK;
+
+		for (i = start; i <= end; i++) {
+			ret = ctc_apply_class_marking(xpon, i, value, len);
+			if (ret != CTC_SET_OK)
+				return ret;
+		}
 		return CTC_SET_OK;
 	}
 	if (branch == CTC_EXT_ATTR && leaf == CTC_LEAF_VLAN &&

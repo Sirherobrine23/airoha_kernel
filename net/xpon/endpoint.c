@@ -45,17 +45,27 @@ static netdev_tx_t xpon_endpoint_xmit(struct sk_buff *skb,
 				      struct net_device *dev)
 {
 	struct xpon_endpoint *ep = netdev_priv(dev);
-	struct xpon_netdev_link *link = READ_ONCE(ep->xpon->netlink);
+	struct xpon_netdev_link *link;
 	unsigned int len = skb->len;
 	netdev_tx_t ret;
 
-	if (!xpon_endpoint_ready(ep) || !link || !link->ops->data_xmit) {
+	if (!xpon_endpoint_ready(ep)) {
+		dev_kfree_skb_any(skb);
+		dev->stats.tx_dropped++;
+		return NETDEV_TX_OK;
+	}
+
+	rcu_read_lock();
+	link = rcu_dereference(ep->xpon->netlink);
+	if (!link || !link->ops->data_xmit) {
+		rcu_read_unlock();
 		dev_kfree_skb_any(skb);
 		dev->stats.tx_dropped++;
 		return NETDEV_TX_OK;
 	}
 
 	ret = link->ops->data_xmit(link->netdev, skb, &ep->config);
+	rcu_read_unlock();
 	if (ret == NETDEV_TX_OK)
 		dev_sw_netstats_tx_add(dev, 1, len);
 	return ret;

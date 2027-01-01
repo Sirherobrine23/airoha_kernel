@@ -1108,10 +1108,15 @@ struct xpon_vlan_config {
 	u16 port_id;
 	u16 wire_id;
 	u16 priority;
-	struct xpon_vlan_rule upstream;
-	struct xpon_vlan_rule downstream;
+	u8 origin;
 	bool downstream_valid;
 	bool downstream_only;
+	/* Set when a rule uses fields/actions PPE cannot represent accurately. */
+	bool ppe_unsafe;
+	/* Guard entry only: SW fallback executes the rule, PPE skips the flow. */
+	bool sw_only;
+	struct xpon_vlan_rule upstream;
+	struct xpon_vlan_rule downstream;
 };
 
 struct airoha_xpon_oam_handler {
@@ -1208,6 +1213,7 @@ struct airoha_xpon_service_cfg {
 	u8 tcont;
 	u8 queue;
 	u8 pcp;
+	u8 origin;
 	bool vlan_valid;
 	bool pcp_valid;
 	bool default_service;
@@ -1229,18 +1235,12 @@ struct airoha_xpon_vlan_table {
 	u16 count;
 };
 
-/* Saved tag and checksum state for a NETDEV_TX_BUSY retry. */
-struct airoha_xpon_vlan_undo {
-	struct xpon_vlan_rule rule;
-	__be16 protocol;
-	__wsum csum;
-	u8 ip_summed;
-	bool accelerated;
-	u8 orig_tags;
-	__be16 orig_tpid[2];
-	u16 orig_tci[2];
-	u8 popped;
-	u8 pushed;
+/* Saved tag state for NETDEV_TX_BUSY rollback across HW and SW VLAN paths. */
+struct airoha_xpon_tx_undo {
+	struct xpon_vlan_undo hw_undo;
+	struct xpon_vlan_undo sw_undo;
+	bool hw_applied;
+	bool sw_applied;
 };
 
 struct airoha_xpon_vlan_packet {
@@ -1253,6 +1253,9 @@ int airoha_xpon_vlan_lookup_tags(const struct airoha_xpon_vlan_table *table,
 				 const struct airoha_xpon_vlan_packet *packet,
 				 u16 wire_id, bool downstream,
 				 struct xpon_vlan_config *config);
+bool airoha_xpon_vlan_ppe_unsafe(const struct airoha_xpon_vlan_table *table,
+				 bool tagged, __be16 proto, u16 tci,
+				 u16 wire_id, bool downstream);
 int airoha_xpon_vlan_validate(const struct xpon_vlan_config *configs, size_t count);
 int airoha_xpon_vlan_select(const struct airoha_xpon_vlan_table *table,
 			    struct sk_buff *skb, u16 wire_id, bool downstream,
@@ -1261,9 +1264,9 @@ int airoha_xpon_vlan_lookup(const struct airoha_xpon_vlan_table *table,
 			    __be16 tpid, u16 tci, u16 wire_id, bool downstream,
 			    struct xpon_vlan_config *config);
 int airoha_xpon_vlan_apply(struct sk_buff *skb, const struct xpon_vlan_rule *rule,
-			   struct airoha_xpon_vlan_undo *undo);
+			   struct xpon_vlan_undo *undo);
 int airoha_xpon_vlan_restore(struct sk_buff *skb,
-			     const struct airoha_xpon_vlan_undo *undo);
+			     const struct xpon_vlan_undo *undo);
 
 /* Caller serializes access to the classifier table. */
 const struct airoha_xpon_service_cfg *
@@ -1377,6 +1380,8 @@ struct airoha_gdm_dev {
 	spinlock_t xpon_service_lock;
 	struct airoha_xpon_service_table xpon_services;
 	struct airoha_xpon_vlan_table xpon_vlans;
+	/* Protected by flow_offload_mutex; batches PPE pause/flush across updates. */
+	u32 xpon_vlan_batch_depth;
 	/* ME 78: tag for untagged upstream frames, VID to strip downstream */
 	u16 xpon_tag_tci;
 	u16 xpon_strip_vid;

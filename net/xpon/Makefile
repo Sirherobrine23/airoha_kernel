@@ -11,6 +11,9 @@ xpon-y := \
 	transport.o \
 	endpoint.o \
 	rule.o \
+	match.o \
+	vlan.o \
+	mapping.o \
 	uni.o \
 	leds.o \
 	genl.o \
