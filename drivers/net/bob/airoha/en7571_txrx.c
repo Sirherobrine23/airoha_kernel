@@ -357,6 +357,24 @@ void en7571_load_tx_cal_data(struct en7571_priv *priv)
 		b[0] = imod & 0xff;
 		b[1] = (imod >> 8) & 0x0f;
 		lddla_wr(&priv->lddla, EN7571_P1_PWR_CTRL_CS2, b, 2);
+	} else if (priv->lddla.pon_mode == EN7571_PON_EPON) {
+		/*
+		 * GPON-profile calibration blobs leave flash 0x008 erased;
+		 * seed conservative open-loop bias/mod instead of floor values.
+		 */
+		u32 iav_imod = lddla_flash_read(&priv->lddla, EN7571_FL_IAV_IMOD);
+
+		if (iav_imod != EN7571_FLASH_ERASED) {
+			u32 ibias = 0x1f4;
+			u32 imod = iav_imod & EN7571_FL_IMOD_MASK;
+
+			b[0] = ibias & 0xff;
+			b[1] = (ibias >> 8) & 0x0f;
+			lddla_wr(&priv->lddla, EN7571_P0_PWR_CTRL_CS2, b, 2);
+			b[0] = imod & 0xff;
+			b[1] = (imod >> 8) & 0x0f;
+			lddla_wr(&priv->lddla, EN7571_P1_PWR_CTRL_CS2, b, 2);
+		}
 	}
 
 	/* TIA gain (bits 14-15) / bandwidth (bits 9-11) from flash 0x048. */
