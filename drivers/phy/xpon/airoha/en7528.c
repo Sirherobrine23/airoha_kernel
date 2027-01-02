@@ -112,8 +112,20 @@ static int airoha_en7528_xpon_phy_configure(struct airoha_xpon_phy *priv)
 	airoha_xpon_phy_write(priv, XPON_INT_STATUS_CLR, val);
 	airoha_xpon_phy_write(priv, XPON_INT_ENABLE, 0);
 
-	airoha_xpon_phy_rmw(priv, XPON_PHYFWREADY, XPON_PHYFWREADY_READY,
-			    XPON_PHYFWREADY_READY);
+	/*
+	 * Match stock EN7528 phy.ko/xpon.ko final PHY bring-up values.
+	 * EPON additionally programs the burst/timing shadow registers
+	 * from eponPhyInit().
+	 */
+	airoha_xpon_phy_write(priv, XPON_PHYSET1, 0x000e1309);
+	airoha_xpon_phy_rmw(priv, XPON_PHYSET3, BIT(1), BIT(1));
+	if (priv->submode == AIROHA_XPON_PHY_SUBMODE_EPON) {
+		airoha_xpon_phy_write(priv, 0x01d0, 0x00086100);
+		airoha_xpon_phy_write(priv, 0x01f0, 0x400000c8);
+		airoha_xpon_phy_write(priv, 0x01d4, 0x00000013);
+		airoha_xpon_phy_write(priv, 0x0204, 0x00000045);
+	}
+	airoha_xpon_phy_write(priv, XPON_PHYFWREADY, 0x00003c01);
 
 	return 0;
 }
