@@ -1097,6 +1097,37 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 			if (hops && hops->gpon_enable_us_fec)
 				hops->gpon_enable_us_fec(xpon);
 			ploam_gpon_set_state_locked(xpon, GPON_O5_OPERATION);
+			if (!p->omcc_valid &&
+			    p->onu_id != GPON_PLOAM_ONU_UNASSIGNED &&
+			    xpon->ops->set_omcc) {
+				u16 onu_id = p->onu_id;
+				int ret;
+
+				/*
+				 * ITU-T G.984.3 §5.5.1: the default OMCC GEM
+				 * port (Port-ID == ONU-ID) is established
+				 * automatically upon entering State O5.
+				 * Nokia/ALCL OLTs rely on this implicit OMCC
+				 * and omit PLOAM 0x0E (Configure_Port-ID).
+				 */
+				mutex_unlock(&p->lock);
+				ret = xpon->ops->set_omcc(xpon, onu_id, true);
+				if (!ret)
+					xpon_report_omcc(xpon, onu_id, onu_id,
+							 true);
+				mutex_lock(&p->lock);
+				if (!ret && p->state == GPON_O5_OPERATION &&
+				    p->onu_id == onu_id && !p->omcc_valid) {
+					p->omcc_gem_port = onu_id;
+					p->omcc_valid = true;
+					dev_info(xpon->parent,
+						 "xpon%u: GPON auto-initialized implicit OMCC GEM %u on O5\n",
+						 xpon->id, onu_id);
+					mutex_unlock(&p->lock);
+					xpon_omci_reconcile(xpon);
+					mutex_lock(&p->lock);
+				}
+			}
 		} else if (p->state == GPON_O5_OPERATION) {
 			u32 old_eqd = p->eqd;
 
@@ -1235,16 +1266,24 @@ void xpon_ploam_gpon_rx(struct xpon_device *xpon,
 		u16 port_id = ((u16)msg->content[1] << 4) |
 			      ((msg->content[2] >> 4) & 0x0f);
 		u16 onu_id = p->onu_id;
+		u16 old_port = p->omcc_gem_port;
+		bool had_omcc = p->omcc_valid;
 		int ret = 0;
 
 		if (msg->onu_id != p->onu_id || p->state != GPON_O5_OPERATION)
 			break;
 		mutex_unlock(&p->lock);
 
+		if (had_omcc && old_port != port_id && activate &&
+		    xpon->ops->set_omcc)
+			xpon->ops->set_omcc(xpon, old_port, false);
 		if (xpon->ops->set_omcc)
 			ret = xpon->ops->set_omcc(xpon, port_id, activate);
-		if (!ret)
+		if (!ret) {
+			if (had_omcc && old_port != port_id && activate)
+				xpon_report_omcc(xpon, onu_id, old_port, false);
 			xpon_report_omcc(xpon, onu_id, port_id, activate);
+		}
 
 		mutex_lock(&p->lock);
 		if (ret)
