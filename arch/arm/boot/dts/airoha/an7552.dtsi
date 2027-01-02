@@ -348,58 +348,68 @@
 		interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
-	pcm0: pcm@1fbd0000 {
-		compatible = "airoha,en7523-pcm";
-		reg = <0x1fbd0000 0x1000>;
-		reg-names = "pcm";
+	voice_bus: voice@1fbd0000 {
+		compatible = "airoha,en7523-voice-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x1fbd0000 0x3000>;
 
-		interrupts = <GIC_SPI 27 IRQ_TYPE_LEVEL_HIGH>;
-
-		resets = <&scuclk EN7523_PCM1_RST>;
-		reset-names = "pcm";
-
-		pinctrl-names = "default";
+		pinctrl-names = "pcm1", "pcm2";
 		pinctrl-0 = <&pcm1_pins>;
-
-		airoha,pcm-interface-control = <0xf5071306>;
-		airoha,tx-slot-config = <0x10301020 0x10501040
-					 0x10701060 0x10901080>;
-		airoha,rx-slot-config = <0x10301020 0x10501040
-					 0x10701060 0x10901080>;
-		airoha,dma-channel-mask = <0x0f>;
+		pinctrl-1 = <&pcm2_pins>;
 
 		status = "disabled";
-	};
 
-	zsi0: zsi@1fbd1000 {
-		compatible = "airoha,en7523-zsi";
-		reg = <0x1fbd1000 0x1000>;
-		reg-names = "zsi";
-		resets = <&scuclk EN7523_PCM1_ZSI_ISI_RST>;
-		reset-names = "zsi";
-		clocks = <&scuclk EN7523_CLK_SLIC>;
-		clock-names = "slic";
+		pcm0: pcm@0 {
+			compatible = "airoha,en7523-pcm";
+			reg = <0x0 0x1000>;
+			reg-names = "pcm";
 
-		#address-cells = <1>;
-		#size-cells = <0>;
-		airoha,zsi-gap-us = <5000>;
-		status = "disabled";
-	};
+			interrupts = <GIC_SPI 27 IRQ_TYPE_LEVEL_HIGH>;
 
-	isi0: spi@1fbd1000 {
-		compatible = "airoha,en7523-isi-spi";
-		reg = <0x1fbd1000 0x1000>;
-		reg-names = "isi";
-		resets = <&scuclk EN7523_PCM1_ZSI_ISI_RST>;
-		reset-names = "isi";
-		clocks = <&scuclk EN7523_CLK_SLIC>;
-		clock-names = "slic";
-		airoha,scu = <&scuclk>;
-		airoha,chip-scu = <&chip_scu>;
+			resets = <&scuclk EN7523_PCM1_RST>;
+			reset-names = "pcm";
 
-		#address-cells = <1>;
-		#size-cells = <0>;
-		status = "disabled";
+			airoha,pcm-interface-control = <0xf5071306>;
+			airoha,tx-slot-config = <0x10301020 0x10501040
+						 0x10701060 0x10901080>;
+			airoha,rx-slot-config = <0x10301020 0x10501040
+						 0x10701060 0x10901080>;
+			airoha,dma-channel-mask = <0x0f>;
+
+			status = "disabled";
+		};
+
+		zsi0: zsi@1000 {
+			compatible = "airoha,en7523-zsi";
+			reg = <0x1000 0x1000>;
+			reg-names = "zsi";
+			resets = <&scuclk EN7523_PCM1_ZSI_ISI_RST>;
+			reset-names = "zsi";
+			clocks = <&scuclk EN7523_CLK_SLIC>;
+			clock-names = "slic";
+
+			#address-cells = <1>;
+			#size-cells = <0>;
+			airoha,zsi-gap-us = <5000>;
+			status = "disabled";
+		};
+
+		isi0: spi@1000 {
+			compatible = "airoha,en7523-isi-spi";
+			reg = <0x1000 0x1000>;
+			reg-names = "isi";
+			resets = <&scuclk EN7523_PCM1_ZSI_ISI_RST>;
+			reset-names = "isi";
+			clocks = <&scuclk EN7523_CLK_SLIC>;
+			clock-names = "slic";
+			airoha,scu = <&scuclk>;
+			airoha,chip-scu = <&chip_scu>;
+
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
 	};
 
 	uart1: serial@1fbf0000 {

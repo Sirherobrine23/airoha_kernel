@@ -421,94 +421,104 @@
 			};
 		};
 
-		pcm0: pcm@1fbd0000 {
-			compatible = "econet,en7528-pcm";
-			reg = <0x1fbd0000 0x1000>;
-			reg-names = "pcm";
+		voice_bus: voice@1fbd0000 {
+			compatible = "econet,en7528-voice-bus";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0x0 0x1fbd0000 0x3000>;
 
-			interrupts = <GIC_SHARED 11 IRQ_TYPE_LEVEL_HIGH>;
-
-			resets = <&scuclk EN7528_PCM1_RST>;
-			reset-names = "pcm";
-
-			pinctrl-names = "default";
+			pinctrl-names = "pcm1", "pcm2", "pcm-spi";
 			pinctrl-0 = <&pcm1_pins>;
+			pinctrl-1 = <&pcm2_pins>;
+			pinctrl-2 = <&pcm_spi_pins>, <&pcm_spi_cs1_pins>;
 
-			airoha,chip-scu = <&chip_scu>;
-			airoha,pcm-interface-control = <0xf5071306>;
+			status = "disabled";
 
-			airoha,tx-slot-config = <0x10301020 0x10501040
-						 0x10701060 0x10901080>;
-			airoha,rx-slot-config = <0x10301020 0x10501040
-						 0x10701060 0x10901080>;
-			airoha,dma-channel-mask = <0xff>;
+			pcm0: pcm@0 {
+				compatible = "econet,en7528-pcm";
+				reg = <0x0 0x1000>;
+				reg-names = "pcm";
+
+				interrupts = <GIC_SHARED 11 IRQ_TYPE_LEVEL_HIGH>;
+
+				resets = <&scuclk EN7528_PCM1_RST>;
+				reset-names = "pcm";
+
+				airoha,chip-scu = <&chip_scu>;
+				airoha,pcm-interface-control = <0xf5071306>;
+
+				airoha,tx-slot-config = <0x10301020 0x10501040
+							 0x10701060 0x10901080>;
+				airoha,rx-slot-config = <0x10301020 0x10501040
+							 0x10701060 0x10901080>;
+				airoha,dma-channel-mask = <0xff>;
+				/*
+				 * Two independent DMA packing bugs on this SoC's
+				 * gen1 PCM engine, not the same thing: byte order
+				 * within a 16-bit sample vs. the order of the two
+				 * samples packed into each 32-bit DMA word. A board
+				 * needs whichever its own driver expects; both
+				 * default off here.
+				 */
+				/* airoha,pcm-big-endian; */
+				airoha,pcm-swap-samples;
+
+				status = "disabled";
+			};
+
+			pcm1: pcm@2000 {
+				compatible = "econet,en7528-pcm";
+				reg = <0x2000 0x1000>;
+				reg-names = "pcm";
+				interrupts = <GIC_SHARED 32 IRQ_TYPE_LEVEL_HIGH>;
+				resets = <&scuclk EN7528_PCM2_RST>;
+				reset-names = "pcm";
+				airoha,chip-scu = <&chip_scu>;
+				airoha,pcm-interface-control = <0xf5071306>;
+				airoha,pcm-swap-samples;
+				status = "disabled";
+			};
+
+			zsi0: zsi@1000 {
+				compatible = "econet,en7528-zsi";
+				reg = <0x1000 0x1000>;
+				reg-names = "zsi";
+
+				resets = <&scuclk EN7528_PCM1_ZSI_ISI_RST>;
+				reset-names = "zsi";
+				clocks = <&scuclk EN7523_CLK_SLIC>;
+				clock-names = "slic";
+
+				#address-cells = <1>;
+				#size-cells = <0>;
+				airoha,zsi-gap-us = <5000>;
+				status = "disabled";
+			};
+
 			/*
-			 * Two independent DMA packing bugs on this SoC's
-			 * gen1 PCM engine, not the same thing: byte order
-			 * within a 16-bit sample vs. the order of the two
-			 * samples packed into each 32-bit DMA word. A board
-			 * needs whichever its own driver expects; both
-			 * default off here.
+			 * ISI. Same wrapper as zsi0, same pins, same reset line --
+			 * ISI and ZSI are alternate framings of one physical block,
+			 * so a board enables at most one of the two at this address.
+			 * Chip-SCU clock-source/pinmux routing for the SLIC (chip
+			 * SCU 0x15c/0x130) lives in the SLIC driver, not here.
 			 */
-			/* airoha,pcm-big-endian; */
-			airoha,pcm-swap-samples;
+			isi0: spi@1000 {
+				compatible = "econet,en7528-isi-spi";
+				reg = <0x1000 0x1000>;
+				reg-names = "isi";
 
-			status = "disabled";
-		};
+				resets = <&scuclk EN7528_PCM1_ZSI_ISI_RST>,
+					 <&scuclk EN7528_PCM2_ZSI_ISI_RST>;
+				reset-names = "pcm1-isi", "pcm2-isi";
+				clocks = <&scuclk EN7523_CLK_SLIC>;
+				clock-names = "slic";
+				airoha,scu = <&scuclk>;
+				airoha,chip-scu = <&chip_scu>;
 
-		pcm1: pcm@1fbd2000 {
-			compatible = "econet,en7528-pcm";
-			reg = <0x1fbd2000 0x1000>;
-			reg-names = "pcm";
-			interrupts = <GIC_SHARED 32 IRQ_TYPE_LEVEL_HIGH>;
-			resets = <&scuclk EN7528_PCM2_RST>;
-			reset-names = "pcm";
-			pinctrl-names = "default";
-			pinctrl-0 = <&pcm2_pins>;
-			airoha,chip-scu = <&chip_scu>;
-			airoha,pcm-interface-control = <0xf5071306>;
-			airoha,pcm-swap-samples;
-			status = "disabled";
-		};
-
-		zsi0: zsi@1fbd1000 {
-			compatible = "econet,en7528-zsi";
-			reg = <0x1fbd1000 0x1000>;
-			reg-names = "zsi";
-
-			resets = <&scuclk EN7528_PCM1_ZSI_ISI_RST>;
-			reset-names = "zsi";
-
-			pinctrl-names = "default";
-			pinctrl-0 = <&pcm_spi_pins>, <&pcm_spi_cs1_pins>;
-
-			#address-cells = <1>;
-			#size-cells = <0>;
-			airoha,zsi-gap-us = <5000>;
-			status = "disabled";
-		};
-
-		/*
-		 * ISI. Same wrapper as zsi0, same pins, same reset line --
-		 * ISI and ZSI are alternate framings of one physical block,
-		 * so a board enables at most one of the two at this address.
-		 * Chip-SCU clock-source/pinmux routing for the SLIC (chip
-		 * SCU 0x15c/0x130) lives in the SLIC driver, not here.
-		 */
-		isi0: spi@1fbd1000 {
-			compatible = "econet,en7528-isi-spi";
-			reg = <0x1fbd1000 0x1000>;
-			reg-names = "isi";
-
-			resets = <&scuclk EN7528_PCM1_ZSI_ISI_RST>,
-				 <&scuclk EN7528_PCM2_ZSI_ISI_RST>;
-			reset-names = "pcm1-isi", "pcm2-isi";
-			airoha,scu = <&scuclk>;
-			airoha,chip-scu = <&chip_scu>;
-
-			#address-cells = <1>;
-			#size-cells = <0>;
-			status = "disabled";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
 		};
 
 		timer_hpt: timer@1fbf0400 {

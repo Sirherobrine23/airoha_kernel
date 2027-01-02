@@ -467,89 +467,94 @@
 			};
 		};
 
-		pcm0: pcm@1fbd0000 {
-			compatible = "econet,en751221-pcm";
-			reg = <0x1fbd0000 0x1000>;
-			reg-names = "pcm";
-
-			/* PCM1 input in the EN751221 interrupt controller. */
-			interrupts = <11>;
-
-			resets = <&scuclk EN751221_PCM1_RST>;
-			reset-names = "pcm";
-
-			pinctrl-names = "default";
-			pinctrl-0 = <&pcm1_pins>;
-
-			/* read back from stock firmware; see pcm_asterisk docs/01 */
-			airoha,pcm-interface-control = <0xf5071306>;
-
-			/*
-			 * 16-bit slots at bit offsets 32, 48, 64, 80, 96, 112,
-			 * 128, 144. Two slots per register; low half is the even
-			 * slot, high half the odd one.
-			 */
-			airoha,tx-slot-config = <0x10301020 0x10501040
-						 0x10701060 0x10901080>;
-			airoha,rx-slot-config = <0x10301020 0x10501040
-						 0x10701060 0x10901080>;
-			airoha,dma-channel-mask = <0xff>;
-
-			status = "disabled";
-		};
-
-		/* Second PCM instance. Present in silicon; rarely wired up. */
-		pcm1: pcm@1fbd2000 {
-			compatible = "econet,en751221-pcm";
-			reg = <0x1fbd2000 0x1000>;
-			reg-names = "pcm";
-			/* PCM2 input; hwirq 33 is in the controller's second bank. */
-			interrupts = <33>;
-			resets = <&scuclk EN751221_PCM2_RST>;
-			reset-names = "pcm";
-			pinctrl-names = "default";
-			pinctrl-0 = <&pcm2_pins>;
-			airoha,pcm-interface-control = <0xf5071306>;
-			status = "disabled";
-		};
-
-		/*
-		 * ZSI: the SLIC control channel multiplexed over the PCM bus.
-		 * It rides the pcm2 pins, so a board that enables this cannot
-		 * also mux pcm2 on pcm1 above.
-		 */
-		zsi0: zsi@1fbd1000 {
-			compatible = "econet,en751221-zsi";
-			reg = <0x1fbd1000 0x1000>;
-			reg-names = "zsi";
-
-			airoha,scu = <&scuclk>;
-			airoha,chip-scu = <&chip_scu>;
-			resets = <&scuclk EN751221_PCM1_ZSI_ISI_RST>;
-			reset-names = "zsi";
-
-			/*
-			 * Temporary compatibility path: the current MIPS clock provider
-			 * has no SLIC clock. These raw offsets are verified on EN751221
-			 * only and the driver rejects this property on other SoCs.
-			 */
-			airoha,legacy-scu-programming;
-
-			pinctrl-names = "default";
-			pinctrl-0 = <&pcm_spi_pins>;
-
+		voice_bus: voice@1fbd0000 {
+			compatible = "econet,en751221-voice-bus";
 			#address-cells = <1>;
-			#size-cells = <0>;
+			#size-cells = <1>;
+			ranges = <0x0 0x1fbd0000 0x3000>;
 
-			/*
-			 * Inter-byte gap. The wrapper acknowledges a byte as soon
-			 * as it has sent it, but the SLIC still has to clock it
-			 * over the 8 kHz bus. Below about 2000 us the SLIC
-			 * mis-parses profile streams.
-			 */
-			airoha,zsi-gap-us = <5000>;
+			pinctrl-names = "pcm1", "pcm2", "pcm-spi";
+			pinctrl-0 = <&pcm1_pins>;
+			pinctrl-1 = <&pcm2_pins>;
+			pinctrl-2 = <&pcm_spi_pins>;
 
 			status = "disabled";
+
+			pcm0: pcm@0 {
+				compatible = "econet,en751221-pcm";
+				reg = <0x0 0x1000>;
+				reg-names = "pcm";
+
+				/* PCM1 input in the EN751221 interrupt controller. */
+				interrupts = <11>;
+
+				resets = <&scuclk EN751221_PCM1_RST>;
+				reset-names = "pcm";
+
+				/* read back from stock firmware; see pcm_asterisk docs/01 */
+				airoha,pcm-interface-control = <0xf5071306>;
+
+				/*
+				 * 16-bit slots at bit offsets 32, 48, 64, 80, 96, 112,
+				 * 128, 144. Two slots per register; low half is the even
+				 * slot, high half the odd one.
+				 */
+				airoha,tx-slot-config = <0x10301020 0x10501040
+							 0x10701060 0x10901080>;
+				airoha,rx-slot-config = <0x10301020 0x10501040
+							 0x10701060 0x10901080>;
+				airoha,dma-channel-mask = <0xff>;
+
+				status = "disabled";
+			};
+
+			/* Second PCM instance. Present in silicon; rarely wired up. */
+			pcm1: pcm@2000 {
+				compatible = "econet,en751221-pcm";
+				reg = <0x2000 0x1000>;
+				reg-names = "pcm";
+				/* PCM2 input; hwirq 33 is in the controller's second bank. */
+				interrupts = <33>;
+				resets = <&scuclk EN751221_PCM2_RST>;
+				reset-names = "pcm";
+				airoha,pcm-interface-control = <0xf5071306>;
+				status = "disabled";
+			};
+
+			/*
+			 * ZSI: the SLIC control channel multiplexed over the PCM bus.
+			 * voice_bus owns the shared pinmux.
+			 */
+			zsi0: zsi@1000 {
+				compatible = "econet,en751221-zsi";
+				reg = <0x1000 0x1000>;
+				reg-names = "zsi";
+
+				airoha,scu = <&scuclk>;
+				airoha,chip-scu = <&chip_scu>;
+				resets = <&scuclk EN751221_PCM1_ZSI_ISI_RST>;
+				reset-names = "zsi";
+
+				/*
+				 * Temporary compatibility path: the current MIPS clock provider
+				 * has no SLIC clock. These raw offsets are verified on EN751221
+				 * only and the driver rejects this property on other SoCs.
+				 */
+				airoha,legacy-scu-programming;
+
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				/*
+				 * Inter-byte gap. The wrapper acknowledges a byte as soon
+				 * as it has sent it, but the SLIC still has to clock it
+				 * over the 8 kHz bus. Below about 2000 us the SLIC
+				 * mis-parses profile streams.
+				 */
+				airoha,zsi-gap-us = <5000>;
+
+				status = "disabled";
+			};
 		};
 
 		xpon_phy: phy@1faf0000 {
